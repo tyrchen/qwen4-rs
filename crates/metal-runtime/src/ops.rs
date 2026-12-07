@@ -62,8 +62,12 @@ pub struct NativePipelines {
     pub qsa_qk_rope_kv: ComputePipeline,
     /// Causal GQA dense SDPA + fused output `mul_sigmoid` gate.
     pub qsa_dense_sdpa_gated: ComputePipeline,
+    /// Prefill GQA-8 shared-KV dense SDPA + fused output `mul_sigmoid` gate (`S >= 8`).
+    pub qsa_dense_sdpa_prefill_gqa8: ComputePipeline,
     /// Zero-copy sparse indexed GQA SDPA + fused output `mul_sigmoid` gate.
     pub qsa_indexed_sdpa_gated: ComputePipeline,
+    /// Prefill GQA-8 shared-KV sparse indexed SDPA + fused output `mul_sigmoid` gate (`S >= 8`).
+    pub qsa_indexed_sdpa_prefill_gqa8: ComputePipeline,
     /// Fused PLE 64-bit n-gram hash + 16-head 4-bit lookup + rolling tail update.
     pub ple_hash_lookup: ComputePipeline,
     /// Fused PLE key/query RMSNorm + signed-sqrt gate + conv RMSNorm.
@@ -142,7 +146,9 @@ impl NativePipelines {
             moe_combine_shared: ctx.pipeline("moe_combine_shared_native")?,
             qsa_qk_rope_kv: ctx.pipeline("qsa_qk_norm_rope_kv_write_native")?,
             qsa_dense_sdpa_gated: ctx.pipeline("qsa_dense_sdpa_gated_native")?,
+            qsa_dense_sdpa_prefill_gqa8: ctx.pipeline("qsa_dense_sdpa_prefill_gqa8_native")?,
             qsa_indexed_sdpa_gated: ctx.pipeline("qsa_indexed_sdpa_gated_native")?,
+            qsa_indexed_sdpa_prefill_gqa8: ctx.pipeline("qsa_indexed_sdpa_prefill_gqa8_native")?,
             ple_hash_lookup: ctx.pipeline("ple_ngram_hash_lookup_native")?,
             ple_gate_norm: ctx.pipeline("ple_gate_norm_native")?,
             ple_short_conv_add: ctx.pipeline("ple_short_conv_add_native")?,
@@ -948,14 +954,24 @@ pub fn encode_qsa_dense_gated(
         (32, 1, 1),
     )?;
 
-    batch.set_pipeline(&pipes.qsa_dense_sdpa_gated)?;
+    let use_gqa8 = params.s >= 8 && params.hq == params.hk * 8 && params.d == 256;
+    if use_gqa8 {
+        batch.set_pipeline(&pipes.qsa_dense_sdpa_prefill_gqa8)?;
+    } else {
+        batch.set_pipeline(&pipes.qsa_dense_sdpa_gated)?;
+    }
     batch.set_buffer(0, q_buf)?;
     batch.set_buffer(1, k_cache)?;
     batch.set_buffer(2, v_cache)?;
     batch.set_buffer(3, proj_all)?;
     batch.set_buffer(4, gated_out)?;
     batch.set_bytes(5, &params)?;
-    batch.dispatch_threadgroups((1, params.hq as usize, params.s as usize), (256, 1, 1))
+    let grid_y = if use_gqa8 {
+        params.hk as usize
+    } else {
+        params.hq as usize
+    };
+    batch.dispatch_threadgroups((1, grid_y, params.s as usize), (256, 1, 1))
 }
 
 /// Uniform parameters for PLE n-gram hash + 16-head lookup.
@@ -1666,9 +1682,14 @@ pub fn encode_qsa_indexed_gated(
     batch.set_bytes(2, &idx_params)?;
     batch.dispatch_threadgroups((idx_params.s as usize, 1, 1), (256, 1, 1))?;
 
-    // 4. Zero-copy Flash-Decoding sparse GQA SDPA + fused `mul_sigmoid` gate
+    // 4. Zero-copy sparse GQA SDPA + fused `mul_sigmoid` gate (GQA-8 shared-KV for `S >= 8`!)
     let sel_k = (idx_params.block_topk + 1) * idx_params.r;
-    batch.set_pipeline(&pipes.qsa_indexed_sdpa_gated)?;
+    let use_gqa8 = qsa_params.s >= 8 && qsa_params.hq == qsa_params.hk * 8 && qsa_params.d == 256;
+    if use_gqa8 {
+        batch.set_pipeline(&pipes.qsa_indexed_sdpa_prefill_gqa8)?;
+    } else {
+        batch.set_pipeline(&pipes.qsa_indexed_sdpa_gated)?;
+    }
     batch.set_buffer(0, q_buf)?;
     batch.set_buffer(1, k_cache)?;
     batch.set_buffer(2, v_cache)?;
@@ -1682,10 +1703,12 @@ pub fn encode_qsa_indexed_gated(
             sel_k,
         },
     )?;
-    batch.dispatch_threadgroups(
-        (1, qsa_params.hq as usize, qsa_params.s as usize),
-        (256, 1, 1),
-    )
+    let grid_y = if use_gqa8 {
+        qsa_params.hk as usize
+    } else {
+        qsa_params.hq as usize
+    };
+    batch.dispatch_threadgroups((1, grid_y, qsa_params.s as usize), (256, 1, 1))
 }
 
 #[cfg(test)]
@@ -2284,6 +2307,150 @@ mod tests {
             max_err <= 5e-2 && mean_err <= 5e-3,
             "sorted grouped MoE prefill diverged from QMV reference: max_err={max_err} \
              mean_err={mean_err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_match_flash_decoding_for_gqa8_prefill_qsa() -> Result<()> {
+        let ctx = MetalContext::new()?;
+        let pipes = NativePipelines::load(&ctx)?;
+        let (s, hq, hk, d, max_ctx) = (16_u32, 16_u32, 2_u32, 256_u32, 128_u32);
+        let in_stride = hq * 2 * d + 2 * hk * d;
+        let q = random::normal::<f32>(&[s as i32, hq as i32, d as i32], None, Some(0.3), None)?
+            .as_dtype(Dtype::Bfloat16)?;
+        let kc = random::normal::<f32>(
+            &[hk as i32, max_ctx as i32, d as i32],
+            None,
+            Some(0.3),
+            None,
+        )?
+        .as_dtype(Dtype::Bfloat16)?;
+        let vc = random::normal::<f32>(
+            &[hk as i32, max_ctx as i32, d as i32],
+            None,
+            Some(0.3),
+            None,
+        )?
+        .as_dtype(Dtype::Bfloat16)?;
+        let proj = random::normal::<f32>(&[s as i32, in_stride as i32], None, Some(0.3), None)?
+            .as_dtype(Dtype::Bfloat16)?;
+        transforms::eval([&q, &kc, &vc, &proj])?;
+
+        let q_buf = ctx.buffer_from_slice(&to_u16(&q)?)?;
+        let kc_buf = ctx.buffer_from_slice(&to_u16(&kc)?)?;
+        let vc_buf = ctx.buffer_from_slice(&to_u16(&vc)?)?;
+        let proj_buf = ctx.buffer_from_slice(&to_u16(&proj)?)?;
+        let out_ref = ctx.alloc_buffer((s * hq * d) as usize * 2, StorageMode::Shared)?;
+        let out_gqa8 = ctx.alloc_buffer((s * hq * d) as usize * 2, StorageMode::Shared)?;
+
+        let params = QsaParams {
+            s,
+            hq,
+            hk,
+            d,
+            in_stride,
+            k_off: hq * 2 * d,
+            v_off: hq * 2 * d + hk * d,
+            rotary_dim: 64,
+            offset: 48,
+            max_ctx,
+            eps: 1e-6,
+            log_theta_inv: -2.0 * 1_000_000.0_f32.log2() / 64.0,
+            scale: (d as f32).sqrt().recip(),
+        };
+
+        let mut batch = ctx.begin_batch()?;
+        batch.set_pipeline(&pipes.qsa_dense_sdpa_gated)?;
+        batch.set_buffer(0, q_buf.view())?;
+        batch.set_buffer(1, kc_buf.view())?;
+        batch.set_buffer(2, vc_buf.view())?;
+        batch.set_buffer(3, proj_buf.view())?;
+        batch.set_buffer(4, out_ref.view())?;
+        batch.set_bytes(5, &params)?;
+        batch.dispatch_threadgroups((1, hq as usize, s as usize), (256, 1, 1))?;
+
+        batch.set_pipeline(&pipes.qsa_dense_sdpa_prefill_gqa8)?;
+        batch.set_buffer(0, q_buf.view())?;
+        batch.set_buffer(1, kc_buf.view())?;
+        batch.set_buffer(2, vc_buf.view())?;
+        batch.set_buffer(3, proj_buf.view())?;
+        batch.set_buffer(4, out_gqa8.view())?;
+        batch.set_bytes(5, &params)?;
+        batch.dispatch_threadgroups((1, hk as usize, s as usize), (256, 1, 1))?;
+        batch.commit_and_wait()?;
+
+        let mut max_dense = 0.0_f32;
+        for (a, b) in out_ref
+            .to_vec::<u16>()?
+            .iter()
+            .zip(out_gqa8.to_vec::<u16>()?.iter())
+        {
+            let e = (bf16::from_bits(*a).to_f32() - bf16::from_bits(*b).to_f32()).abs();
+            max_dense = max_dense.max(e);
+        }
+        assert!(
+            max_dense <= 2e-2,
+            "dense GQA-8 QSA diverged from Flash-Decoding: max_err={max_dense}"
+        );
+
+        let sel_k = 36_u32;
+        let mut idx_host = Vec::with_capacity((s * sel_k) as usize);
+        for tok in 0..s {
+            for j in 0..sel_k {
+                idx_host.push(if j < 30 {
+                    ((tok * 3 + j) % (48 + tok + 1)) as i32
+                } else {
+                    -1
+                });
+            }
+        }
+        let idx_buf = ctx.buffer_from_slice(&idx_host)?;
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct QsaSparseParams {
+            base: QsaParams,
+            sel_k: u32,
+        }
+        let sp = QsaSparseParams {
+            base: params,
+            sel_k,
+        };
+
+        let mut batch = ctx.begin_batch()?;
+        batch.set_pipeline(&pipes.qsa_indexed_sdpa_gated)?;
+        batch.set_buffer(0, q_buf.view())?;
+        batch.set_buffer(1, kc_buf.view())?;
+        batch.set_buffer(2, vc_buf.view())?;
+        batch.set_buffer(3, proj_buf.view())?;
+        batch.set_buffer(4, idx_buf.view())?;
+        batch.set_buffer(5, out_ref.view())?;
+        batch.set_bytes(6, &sp)?;
+        batch.dispatch_threadgroups((1, hq as usize, s as usize), (256, 1, 1))?;
+
+        batch.set_pipeline(&pipes.qsa_indexed_sdpa_prefill_gqa8)?;
+        batch.set_buffer(0, q_buf.view())?;
+        batch.set_buffer(1, kc_buf.view())?;
+        batch.set_buffer(2, vc_buf.view())?;
+        batch.set_buffer(3, proj_buf.view())?;
+        batch.set_buffer(4, idx_buf.view())?;
+        batch.set_buffer(5, out_gqa8.view())?;
+        batch.set_bytes(6, &sp)?;
+        batch.dispatch_threadgroups((1, hk as usize, s as usize), (256, 1, 1))?;
+        batch.commit_and_wait()?;
+
+        let mut max_sparse = 0.0_f32;
+        for (a, b) in out_ref
+            .to_vec::<u16>()?
+            .iter()
+            .zip(out_gqa8.to_vec::<u16>()?.iter())
+        {
+            let e = (bf16::from_bits(*a).to_f32() - bf16::from_bits(*b).to_f32()).abs();
+            max_sparse = max_sparse.max(e);
+        }
+        assert!(
+            max_sparse <= 2e-2,
+            "sparse GQA-8 QSA diverged from Flash-Decoding: max_err={max_sparse}"
         );
         Ok(())
     }
