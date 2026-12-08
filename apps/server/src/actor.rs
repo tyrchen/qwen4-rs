@@ -969,19 +969,34 @@ fn dispatch_or_enqueue(
                 if !completed {
                     return Err("snapshot cancelled".to_owned());
                 }
-                update_gpu_metrics(model, metrics, peak_gpu_bytes);
                 let id = requested_id.unwrap_or_else(StateId::generate);
                 let tokens = usize::try_from(cache.processed_tokens).unwrap_or(token_ids.len());
-                // Bridge (opt-out): also seed the automatic prefix cache so plain
-                // (non-`state_id`) requests with the same header hit this prefill
-                // immediately. Skipped when `share_to_prefix_cache` is false.
+                // Bridge (opt-in): also seed the automatic prefix cache as a protected
+                // `SystemHeader` so plain (non-`state_id`) requests sharing the same header hit
+                // this prefill immediately without eviction thrashing under concurrent agents.
                 if share_to_prefix_cache {
-                    if let Ok(cloned) = model.clone_cache(&cache) {
-                        prefix_cache.insert(token_ids.clone(), cloned);
+                    prefix_cache.make_room_for(token_ids.len());
+                    match model.clone_cache(&cache) {
+                        Ok(cloned) => {
+                            prefix_cache.insert(
+                                token_ids.clone(),
+                                cloned,
+                                PrefixKind::SystemHeader,
+                                None,
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                state_id = %id,
+                                error = %e,
+                                "failed to clone snapshot cache into automatic prefix cache"
+                            );
+                        }
                     }
                 }
                 state_pool.insert(id.clone(), cache, tokens);
                 metrics.set_active_states(state_pool.len());
+                update_gpu_metrics(model, metrics, peak_gpu_bytes);
                 Ok(SnapshotResult {
                     state_id: id,
                     tokens,

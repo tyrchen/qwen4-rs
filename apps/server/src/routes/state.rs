@@ -38,11 +38,11 @@ pub(crate) struct SnapshotRequest {
     tools: Vec<ToolDefinition>,
     #[serde(default)]
     reasoning_effort: Option<ReasoningEffort>,
-    /// When `true`, also seed the automatic prefix cache with this snapshot
-    /// so plain (non-`state_id`) requests with the same header hit it
-    /// immediately. Defaults to `false` (snapshot only enters the state pool,
-    /// matching the pre-existing behavior) to avoid the extra GPU clone for
-    /// continuation-only callers.
+    /// When `true`, also seed the automatic prefix cache (`SystemHeader`) with this snapshot so
+    /// plain (non-`state_id`) requests with the same header hit it immediately. Defaults to
+    /// `false` (state-pool-only semantics, avoiding the extra GPU clone). Callers must pass the
+    /// same `model` / `reasoning_effort` as subsequent plain requests so rendered header tokens
+    /// match exactly.
     #[serde(default)]
     share_to_prefix_cache: bool,
 }
