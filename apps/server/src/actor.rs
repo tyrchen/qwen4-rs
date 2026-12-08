@@ -688,13 +688,6 @@ fn run_metal_thread(
 
     let mut state_pool = StatePool::new(cfg.max_states);
     let mut prefix_cache = PrefixCache::new(cfg.max_prefix_cache);
-    // Restore persisted snapshots (if configured) so prefilled headers survive restarts.
-    if cfg.snapshot_persist {
-        if let Some(dir) = &cfg.snapshot_cache_dir {
-            restore_persisted_snapshots(&model, &cfg, dir, &mut state_pool, &mut prefix_cache);
-            metrics.set_active_states(state_pool.len());
-        }
-    }
     let mut pending_gens: VecDeque<GenerateCommand> = VecDeque::new();
 
     while !shutdown.load(Ordering::Relaxed) {
@@ -705,7 +698,6 @@ fn run_metal_thread(
             dispatch_or_enqueue(
                 first,
                 &model,
-                &cfg,
                 &metrics,
                 &mut peak_gpu_bytes,
                 &mut state_pool,
@@ -717,7 +709,6 @@ fn run_metal_thread(
             dispatch_or_enqueue(
                 cmd,
                 &model,
-                &cfg,
                 &metrics,
                 &mut peak_gpu_bytes,
                 &mut state_pool,
@@ -751,7 +742,6 @@ fn run_metal_thread(
 fn dispatch_or_enqueue(
     cmd: ActorCommand,
     model: &MetalQwen4Model,
-    cfg: &ServerConfig,
     metrics: &ServerMetrics,
     peak_gpu_bytes: &mut usize,
     state_pool: &mut StatePool,
@@ -791,23 +781,6 @@ fn dispatch_or_enqueue(
                 if share_to_prefix_cache {
                     if let Ok(cloned) = model.clone_cache(&cache) {
                         prefix_cache.insert(token_ids.clone(), cloned);
-                    }
-                }
-                // Persist to disk when configured so the snapshot survives restarts.
-                if cfg.snapshot_persist {
-                    if let Some(dir) = &cfg.snapshot_cache_dir {
-                        let path = dir.join(format!("{}.qwc", id.as_str()));
-                        let fingerprint = snapshot_fingerprint(&cfg.model_dir);
-                        if let Err(e) = cache.save_to_disk(
-                            model.ctx(),
-                            model.pipes(),
-                            &model.config().text_config,
-                            &path,
-                            &fingerprint,
-                            &token_ids,
-                        ) {
-                            tracing::warn!(error = %e, state_id = %id, "snapshot persist failed");
-                        }
                     }
                 }
                 state_pool.insert_with_tokens(id.clone(), cache, tokens, token_ids);
@@ -1131,101 +1104,3 @@ fn run_generate(
     }
 }
 
-/// Computes a stable fingerprint of the loaded model directory (config.json
-/// size + a cheap FNV-1a hash of its bytes) used to validate persisted
-/// snapshot caches across restarts. Returns `"unknown"` if the config cannot
-/// be read (snapshots saved with that fingerprint will simply never match a
-/// later readable fingerprint, which is the safe failure mode).
-fn snapshot_fingerprint(model_dir: &std::path::Path) -> String {
-    let path = model_dir.join("config.json");
-    let Ok(bytes) = std::fs::read(&path) else {
-        return "unknown".to_owned();
-    };
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in &bytes {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{}:{}", bytes.len(), hash)
-}
-
-/// Reloads every persisted snapshot in `dir` into the state pool and the
-/// automatic prefix cache. Files whose fingerprint does not match the
-/// currently loaded model, whose token sequence is empty, or which fail to
-/// load are skipped (and logged); a bad snapshot never blocks startup.
-fn restore_persisted_snapshots(
-    model: &MetalQwen4Model,
-    cfg: &ServerConfig,
-    dir: &std::path::Path,
-    state_pool: &mut StatePool,
-    prefix_cache: &mut PrefixCache,
-) {
-    let fingerprint = snapshot_fingerprint(&cfg.model_dir);
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) => {
-            tracing::warn!(error = %e, dir = %dir.display(), "snapshot cache dir unreadable; skipping restore");
-            return;
-        }
-    };
-    let mut restored = 0usize;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_none_or(|x| x != "qwc") {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let Ok(state_id) = StateId::parse(stem.to_owned()) else {
-            continue;
-        };
-        let (meta, token_ids) = match MetalModelCache::read_snapshot_meta(&path) {
-            Ok(Some(v)) => v,
-            Ok(None) => continue,
-            Err(e) => {
-                tracing::warn!(error = %e, path = %path.display(), "snapshot meta read failed; skipping");
-                continue;
-            }
-        };
-        if meta.fingerprint != fingerprint {
-            tracing::warn!(
-                path = %path.display(),
-                saved = %meta.fingerprint,
-                current = %fingerprint,
-                "snapshot fingerprint mismatch; skipping"
-            );
-            continue;
-        }
-        if token_ids.is_empty() {
-            continue;
-        }
-        let target_max_ctx = u32::try_from(token_ids.len() + 64)
-            .unwrap_or(4096)
-            .next_power_of_two()
-            .clamp(2048, 131_072);
-        match MetalModelCache::load_from_disk(
-            model.ctx(),
-            model.pipes(),
-            &model.config().text_config,
-            model.primary_eos_id(),
-            &path,
-            target_max_ctx,
-        ) {
-            Ok(cache) => {
-                let tokens = usize::try_from(cache.processed_tokens).unwrap_or(token_ids.len());
-                if let Ok(cloned) = model.clone_cache(&cache) {
-                    prefix_cache.insert(token_ids.clone(), cloned);
-                }
-                state_pool.insert_with_tokens(state_id, cache, tokens, token_ids);
-                restored += 1;
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, path = %path.display(), "snapshot load failed; skipping");
-            }
-        }
-    }
-    if restored > 0 {
-        tracing::info!(restored, dir = %dir.display(), "restored persisted snapshots");
-    }
-}
