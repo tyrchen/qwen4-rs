@@ -353,10 +353,6 @@ struct StateEntry {
     cache: MetalModelCache,
     tokens: usize,
     created_at: Instant,
-    /// Full token sequence that produced `cache` (base tokens for continuations).
-    /// Retained so continuation generations can write the complete sequence back
-    /// into the automatic prefix cache.
-    token_ids: Vec<u32>,
 }
 
 struct StatePool {
@@ -376,18 +372,7 @@ impl StatePool {
         }
     }
 
-    #[allow(dead_code)]
     fn insert(&mut self, id: StateId, cache: MetalModelCache, tokens: usize) {
-        self.insert_with_tokens(id, cache, tokens, Vec::new());
-    }
-
-    fn insert_with_tokens(
-        &mut self,
-        id: StateId,
-        cache: MetalModelCache,
-        tokens: usize,
-        token_ids: Vec<u32>,
-    ) {
         self.lru.retain(|k| k != &id);
         if let Some(prev) = self.entries.remove(&id) {
             self.total_tokens = self.total_tokens.saturating_sub(prev.tokens);
@@ -411,7 +396,6 @@ impl StatePool {
                 cache,
                 tokens,
                 created_at: Instant::now(),
-                token_ids,
             },
         );
         self.lru.push_back(id);
@@ -421,16 +405,15 @@ impl StatePool {
         &mut self,
         model: &MetalQwen4Model,
         id: &StateId,
-    ) -> std::result::Result<Option<(MetalModelCache, usize, Vec<u32>)>, String> {
+    ) -> std::result::Result<Option<(MetalModelCache, usize)>, String> {
         let Some(entry) = self.entries.get(id) else {
             return Ok(None);
         };
         let forked = model.clone_cache(&entry.cache).map_err(|e| e.to_string())?;
         let tokens = entry.tokens;
-        let token_ids = entry.token_ids.clone();
         self.lru.retain(|k| k != id);
         self.lru.push_back(id.clone());
-        Ok(Some((forked, tokens, token_ids)))
+        Ok(Some((forked, tokens)))
     }
 
     fn remove(&mut self, id: &StateId) -> bool {
@@ -783,7 +766,7 @@ fn dispatch_or_enqueue(
                         prefix_cache.insert(token_ids.clone(), cloned);
                     }
                 }
-                state_pool.insert_with_tokens(id.clone(), cache, tokens, token_ids);
+                state_pool.insert(id.clone(), cache, tokens);
                 metrics.set_active_states(state_pool.len());
                 Ok(SnapshotResult {
                     state_id: id,
@@ -800,7 +783,7 @@ fn dispatch_or_enqueue(
         } => {
             let start = Instant::now();
             let res = match state_pool.fork_one(model, &source_id) {
-                Ok(Some((base_cache, tokens, base_token_ids))) => {
+                Ok(Some((base_cache, tokens))) => {
                     let mut forked_ids = Vec::with_capacity(count);
                     let mut err_msg: Option<String> = None;
                     let mut base_opt = Some(base_cache);
@@ -822,7 +805,7 @@ fn dispatch_or_enqueue(
                             break;
                         };
                         let new_id = StateId::generate();
-                        state_pool.insert_with_tokens(new_id.clone(), c, tokens, base_token_ids.clone());
+                        state_pool.insert(new_id.clone(), c, tokens);
                         forked_ids.push(new_id);
                     }
                     if let Some(msg) = err_msg {
@@ -868,7 +851,7 @@ fn resolve_initial_cache(
 ) -> Option<(MetalModelCache, usize, usize)> {
     if let Some(ref base_id) = req.base_state_id {
         match state_pool.fork_one(model, base_id) {
-            Ok(Some((forked, base_tokens, _))) => {
+            Ok(Some((forked, base_tokens))) => {
                 let projected = base_tokens
                     .saturating_add(req.prompt_ids.len())
                     .saturating_add(req.params.max_tokens);
@@ -943,23 +926,17 @@ fn finalize_generation(
     update_gpu_metrics(model, metrics, peak_gpu_bytes);
 
     let cached_len = usize::try_from(cache.processed_tokens).unwrap_or(0);
-    // For continuations, the full sequence is base tokens + incremental prompt +
-    // generated ids; base token ids are recovered from the state pool entry.
-    let base_token_ids: Vec<u32> = req
-        .base_state_id
-        .as_ref()
-        .and_then(|id| state_pool.entries.get(id))
-        .map_or_else(Vec::new, |e| e.token_ids.clone());
-    let exact_prefix_len = base_token_ids
+    let exact_prefix_len = req
+        .prompt_ids
         .len()
-        .saturating_add(req.prompt_ids.len())
         .saturating_add(stats.cached_generated_ids.len());
-    let should_prefix_cache = stats.finish_reason != FinishReason::Cancelled
+    let should_prefix_cache = req.base_state_id.is_none()
+        && stats.finish_reason != FinishReason::Cancelled
         && cached_len >= MIN_AUTO_PREFIX_HIT
         && exact_prefix_len == cached_len;
+
     if should_prefix_cache {
         let mut full_ids = Vec::with_capacity(exact_prefix_len);
-        full_ids.extend_from_slice(&base_token_ids);
         full_ids.extend_from_slice(&req.prompt_ids);
         full_ids.extend_from_slice(&stats.cached_generated_ids);
         if req.save_state {
@@ -1007,10 +984,7 @@ fn finalize_generation(
         if finalized_ok {
             let final_tokens = usize::try_from(cache.processed_tokens).unwrap_or(0);
             let id = req.requested_state_id.unwrap_or_else(StateId::generate);
-            let mut saved_token_ids = base_token_ids.clone();
-            saved_token_ids.extend_from_slice(&req.prompt_ids);
-            saved_token_ids.extend_from_slice(&tail_to_feed);
-            state_pool.insert_with_tokens(id.clone(), cache, final_tokens, saved_token_ids);
+            state_pool.insert(id.clone(), cache, final_tokens);
             metrics.set_active_states(state_pool.len());
             Some(id)
         } else {
@@ -1103,4 +1077,3 @@ fn run_generate(
         }
     }
 }
-
