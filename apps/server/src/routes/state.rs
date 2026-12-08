@@ -38,11 +38,12 @@ pub(crate) struct SnapshotRequest {
     tools: Vec<ToolDefinition>,
     #[serde(default)]
     reasoning_effort: Option<ReasoningEffort>,
-    /// When `true` (default), also seed the automatic prefix cache with this
-    /// snapshot so plain (non-`state_id`) requests with the same header hit it
-    /// immediately. Set `false` for continuation-only snapshots to save the
-    /// extra GPU clone.
-    #[serde(default = "default_true")]
+    /// When `true`, also seed the automatic prefix cache with this snapshot
+    /// so plain (non-`state_id`) requests with the same header hit it
+    /// immediately. Defaults to `false` (snapshot only enters the state pool,
+    /// matching the pre-existing behavior) to avoid the extra GPU clone for
+    /// continuation-only callers.
+    #[serde(default)]
     share_to_prefix_cache: bool,
 }
 
@@ -53,9 +54,6 @@ pub(crate) struct ForkRequest {
     count: usize,
 }
 
-const fn default_true() -> bool {
-    true
-}
 const fn default_fork_count() -> usize {
     1
 }
