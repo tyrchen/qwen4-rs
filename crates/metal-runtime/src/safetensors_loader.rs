@@ -91,7 +91,8 @@ impl OwnedQuantWeight {
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::InvalidArgs`] if `max_rows == 0 || max_rows > self.out_dim`.
+    /// Returns [`MetalError::InvalidArgs`] if `max_rows == 0 || max_rows > self.out_dim`,
+    /// `self.group_size == 0`, or the computed byte sizes overflow `usize`.
     pub fn slice_rows_view(&self, max_rows: u32) -> Result<QuantWeightView<'_>> {
         if max_rows == 0 || max_rows > self.out_dim {
             return Err(MetalError::InvalidArgs {
@@ -102,8 +103,35 @@ impl OwnedQuantWeight {
                 ),
             });
         }
-        let w_bytes = ((max_rows as usize) * (self.in_dim as usize) * (self.bits as usize)) / 8;
-        let sb_bytes = (max_rows as usize) * ((self.in_dim / self.group_size) as usize) * 2;
+        let groups_per_row =
+            self.in_dim
+                .checked_div(self.group_size)
+                .ok_or_else(|| MetalError::InvalidArgs {
+                    kernel: "OwnedQuantWeight::slice_rows_view",
+                    reason: "group_size must be non-zero".to_owned(),
+                })?;
+        let w_bits = (max_rows as usize)
+            .checked_mul(self.in_dim as usize)
+            .and_then(|v| v.checked_mul(self.bits as usize))
+            .ok_or_else(|| MetalError::InvalidArgs {
+                kernel: "OwnedQuantWeight::slice_rows_view",
+                reason: format!(
+                    "weight byte size overflow for max_rows={max_rows}, in_dim={}, bits={}",
+                    self.in_dim, self.bits
+                ),
+            })?;
+        let w_bytes = w_bits / 8;
+        let sb_bytes = (max_rows as usize)
+            .checked_mul(groups_per_row as usize)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| MetalError::InvalidArgs {
+                kernel: "OwnedQuantWeight::slice_rows_view",
+                reason: format!(
+                    "scale/bias byte size overflow for max_rows={max_rows}, in_dim={}, \
+                     group_size={}",
+                    self.in_dim, self.group_size
+                ),
+            })?;
         Ok(QuantWeightView {
             w_q: self.w_q.slice(0, w_bytes)?,
             scales: self.scales.slice(0, sb_bytes)?,
@@ -936,7 +964,51 @@ mod tests {
     };
 
     use super::OwnedQuantWeight;
-    use crate::{MetalContext, QuantPipelines, StorageMode, encode_qmv_or_qmm};
+    use crate::{MetalContext, MetalError, QuantPipelines, StorageMode, encode_qmv_or_qmm};
+
+    #[test]
+    fn test_should_reject_zero_group_size_and_overflow_in_slice_rows_view() -> Result<()> {
+        let ctx = MetalContext::new()?;
+        let make_weight = |out_dim, in_dim, bits, group_size| -> Result<OwnedQuantWeight> {
+            Ok(OwnedQuantWeight {
+                w_q: ctx.alloc_buffer(64, StorageMode::Shared)?,
+                scales: ctx.alloc_buffer(64, StorageMode::Shared)?,
+                biases: ctx.alloc_buffer(64, StorageMode::Shared)?,
+                out_dim,
+                in_dim,
+                bits,
+                group_size,
+            })
+        };
+
+        let zero_group = make_weight(16, 64, 4, 0)?;
+        assert!(matches!(
+            zero_group.slice_rows_view(4),
+            Err(MetalError::InvalidArgs {
+                kernel: "OwnedQuantWeight::slice_rows_view",
+                ..
+            })
+        ));
+
+        let weight_overflow = make_weight(u32::MAX, u32::MAX, 8, 64)?;
+        assert!(matches!(
+            weight_overflow.slice_rows_view(u32::MAX),
+            Err(MetalError::InvalidArgs {
+                kernel: "OwnedQuantWeight::slice_rows_view",
+                ..
+            })
+        ));
+
+        let scale_bias_overflow = make_weight(u32::MAX, u32::MAX, 1, 1)?;
+        assert!(matches!(
+            scale_bias_overflow.slice_rows_view(u32::MAX),
+            Err(MetalError::InvalidArgs {
+                kernel: "OwnedQuantWeight::slice_rows_view",
+                ..
+            })
+        ));
+        Ok(())
+    }
 
     #[test]
     fn test_should_requantize_8bit_to_6bit_4bit_3bit_on_gpu_accurately() -> Result<()> {
