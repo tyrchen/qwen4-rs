@@ -102,7 +102,7 @@ impl ChunkedKvCache {
     /// Rewinds the active cache length to `new_offset` in O(1) without copying buffers
     /// (used for Lightning MTP speculative rejection rollback).
     pub fn trim_to(&mut self, new_offset: i32) {
-        self.offset = new_offset.clamp(0, self.offset);
+        self.offset = new_offset.clamp(0, self.offset.max(0));
     }
 
     /// Appends `new_keys` and `new_values` (`[B, H, S, D]`) and returns active views
@@ -284,11 +284,11 @@ impl IndexerCache {
 
     /// Rewinds the indexer cache to `new_offset` in O(1) (for Lightning MTP rollback).
     pub fn trim_to(&mut self, new_offset: i32) {
-        let target = new_offset.clamp(0, self.offset);
+        let target = new_offset.clamp(0, self.offset.max(0));
         self.offset = target;
         self.n_blocks = target / self.compress_ratio.max(1);
         if let Some(ref raw) = self.recent_raw_k {
-            let keep = (target - self.recent_start).max(0);
+            let keep = target.saturating_sub(self.recent_start).max(0);
             let cur_len = *raw.shape().get(1).unwrap_or(&0);
             if keep == 0 {
                 self.recent_raw_k = None;
@@ -584,7 +584,7 @@ impl VerifyTrace {
         if accepted >= self.verify_len {
             return Ok(());
         }
-        cache.processed_tokens = self.prev_processed + accepted;
+        cache.processed_tokens = self.prev_processed.saturating_add(accepted);
 
         for (layer_cache, maybe_trace) in cache.layers.iter_mut().zip(self.layers) {
             let Some(trace) = maybe_trace else {
@@ -592,7 +592,7 @@ impl VerifyTrace {
             };
             match (layer_cache, trace) {
                 (LayerCache::Qsa { kv, indexer }, LayerVerifyTrace::Qsa { prev_offset }) => {
-                    let target = prev_offset + accepted;
+                    let target = prev_offset.saturating_add(accepted);
                     kv.trim_to(target);
                     indexer.trim_to(target);
                 }
@@ -601,10 +601,10 @@ impl VerifyTrace {
                     // partial reject; zero concat cost on full accept).
                     let acc_qkv = t.conv_qkv_src.try_index((.., ..accepted, ..t.conv_dim))?;
                     let conv_cat = ops::concatenate(&[&t.prev_conv_state, &acc_qkv], 1)?;
-                    let total_c = t.conv_keep + accepted;
+                    let total_c = t.conv_keep.saturating_add(accepted);
                     dn.conv_state = Some(
                         conv_cat
-                            .try_index((.., (total_c - t.conv_keep)..total_c, ..))?
+                            .try_index((.., total_c.saturating_sub(t.conv_keep)..total_c, ..))?
                             .contiguous()?,
                     );
                     // Replay only the `accepted` steps from `prev_state` using packed Metal kernel.
@@ -628,12 +628,16 @@ impl VerifyTrace {
                     if let Some(ple) = t.ple {
                         dn.ple_conv_state = Some(
                             ple.conv_full
-                                .try_index((.., accepted..(accepted + ple.conv_keep), ..))?
+                                .try_index((
+                                    ..,
+                                    accepted..accepted.saturating_add(ple.conv_keep),
+                                    ..,
+                                ))?
                                 .contiguous()?,
                         );
                         dn.ple_ngram_tail = Some(
                             ple.ngram_history
-                                .try_index((.., accepted..(accepted + ple.ngram_keep)))?
+                                .try_index((.., accepted..accepted.saturating_add(ple.ngram_keep)))?
                                 .contiguous()?,
                         );
                     }
@@ -892,6 +896,36 @@ mod tests {
         idx_neg_ratio.reserve_tokens(i32::MAX, -4);
         assert_eq!(idx_neg_ratio.reserved_blocks, max_block_aligned);
         assert_eq!(idx_neg_ratio.compress_ratio, 1);
+    }
+
+    #[test]
+    fn test_should_not_panic_on_negative_offset_or_zero_ratio_in_trim_to() {
+        let mut kv = ChunkedKvCache::new();
+        kv.offset = -5;
+        kv.trim_to(10);
+        assert_eq!(kv.offset(), 0);
+        kv.offset = -5;
+        kv.trim_to(-10);
+        assert_eq!(kv.offset(), 0);
+
+        let mut idx = IndexerCache::new();
+        idx.offset = -8;
+        idx.compress_ratio = 0;
+        idx.trim_to(4);
+        assert_eq!(idx.offset(), 0);
+        assert_eq!(idx.n_blocks(), 0);
+
+        idx.offset = 12;
+        idx.compress_ratio = 0;
+        idx.trim_to(8);
+        assert_eq!(idx.offset(), 8);
+        assert_eq!(idx.n_blocks(), 8);
+
+        idx.offset = 12;
+        idx.compress_ratio = -4;
+        idx.trim_to(8);
+        assert_eq!(idx.offset(), 8);
+        assert_eq!(idx.n_blocks(), 8);
     }
 
     #[test]
