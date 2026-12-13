@@ -17,7 +17,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use qwen4_rs_backend::Backend;
+use qwen4_rs_backend::{Backend, KernelLibrary, Qwen4Backend};
 use qwen4_rs_core::{ServerConfig, VERSION, default_aliases};
 use qwen4_rs_engine::DefaultBackend;
 use qwen4_rs_server::{
@@ -574,12 +574,15 @@ fn cmd_doctor(args: DoctorArgs) -> Result<()> {
                 "  GPU memory    : {:.1} GiB working set",
                 dev.recommended_max_working_set_bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
             )?;
+            let lib_kb = dev
+                .load_qwen4_library()
+                .map(|lib| lib.library_bytes() / 1024)
+                .unwrap_or(0);
             writeln!(
                 out,
-                "  Engine        : {} ({} KB embedded kernel library, native bf16 {}, matrix \
-                 units {})",
+                "  Engine        : {} ({lib_kb} KB embedded kernel library, native bf16 {}, \
+                 matrix units {})",
                 DefaultBackend::NAME,
-                dev.kernel_library_bytes() / 1024,
                 yes_no(caps.has_native_bf16),
                 yes_no(caps.has_matrix_units),
             )?;

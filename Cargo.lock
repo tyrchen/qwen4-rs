@@ -1871,28 +1871,24 @@ dependencies = [
 name = "qwen4-rs-backend"
 version = "0.5.5"
 dependencies = [
+ "anyhow",
  "half",
+ "qwen4-rs-conformance",
+ "qwen4-rs-reference",
  "safetensors",
  "serde",
  "serde_json",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-metal-build",
  "thiserror",
  "tracing",
 ]
 
 [[package]]
-name = "qwen4-rs-backend-cuda"
-version = "0.5.5"
-dependencies = [
- "anyhow",
- "cudarc",
- "qwen4-rs-backend",
- "qwen4-rs-conformance",
- "tracing",
-]
-
-[[package]]
 name = "qwen4-rs-cli"
-version = "0.5.5"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1945,34 +1941,17 @@ dependencies = [
  "anyhow",
  "half",
  "qwen4-rs-backend",
- "qwen4-rs-backend-cuda",
  "qwen4-rs-conformance",
  "qwen4-rs-core",
- "qwen4-rs-metal-runtime",
  "qwen4-rs-reference",
  "serde",
  "serde_json",
+ "tensa-cuda",
+ "tensa-metal",
  "thiserror",
  "tokenizers 0.23.2",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "qwen4-rs-metal-runtime"
-version = "0.5.5"
-dependencies = [
- "anyhow",
- "dispatch2",
- "half",
- "objc2",
- "objc2-foundation",
- "objc2-metal",
- "qwen4-rs-backend",
- "qwen4-rs-conformance",
- "qwen4-rs-reference",
- "thiserror",
- "tracing",
 ]
 
 [[package]]
@@ -2813,6 +2792,64 @@ dependencies = [
  "rustix",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "tensa"
+version = "0.1.0"
+dependencies = [
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+]
+
+[[package]]
+name = "tensa-conformance"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tensa-core",
+]
+
+[[package]]
+name = "tensa-core"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "tensa-cuda"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cudarc",
+ "tensa-conformance",
+ "tensa-core",
+ "tracing",
+]
+
+[[package]]
+name = "tensa-metal"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dispatch2",
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+ "tensa-conformance",
+ "tensa-core",
+ "tracing",
+]
+
+[[package]]
+name = "tensa-metal-build"
+version = "0.1.0"
 
 [[package]]
 name = "thiserror"
