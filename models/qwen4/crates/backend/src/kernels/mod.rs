@@ -151,9 +151,6 @@ pub struct Qwen4Kernels<B: Backend> {
     /// Optional SM80+ BF16 Tensor Core fused `hc_scale_silu + hc.up + hc_post_mix + inject`
     /// (`[8b/6b/4b]`) for `S >= 5`, loaded when `LaunchTuning::tc_cb_qmm` is set.
     pub hc_up_post_mix_tc: Option<[B::Kernel; 3]>,
-    /// Optional dedicated SM80+ `BM=32` Tensor Core grouped MoE `(gate_up_tc, down_tc)` for
-    /// `total_cnt >= 5`, launched concurrently with the slim SIMT grouped MoE kernels.
-    pub moe_grouped_tc: Option<(B::Kernel, B::Kernel)>,
     /// Optional fused MoE `router + top-k softmax` (`S <= 16`), loaded when
     /// `LaunchTuning::fuse_moe_router_topk` is set.
     pub moe_router_topk_fused: Option<B::Kernel>,
@@ -222,20 +219,14 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
         } else {
             (None, None)
         };
-        let (hc_up_post_mix_tc, moe_grouped_tc) = if tuning.tc_cb_qmm {
-            (
-                Some([
-                    lib.kernel("hc_up_post_mix_tc_8b")?,
-                    lib.kernel("hc_up_post_mix_tc_6b")?,
-                    lib.kernel("hc_up_post_mix_tc_4b")?,
-                ]),
-                Some((
-                    lib.kernel("moe_grouped_gate_up_tc_4b")?,
-                    lib.kernel("moe_grouped_down_tc_4b")?,
-                )),
-            )
+        let hc_up_post_mix_tc = if tuning.tc_cb_qmm {
+            Some([
+                lib.kernel("hc_up_post_mix_tc_8b")?,
+                lib.kernel("hc_up_post_mix_tc_6b")?,
+                lib.kernel("hc_up_post_mix_tc_4b")?,
+            ])
         } else {
-            (None, None)
+            None
         };
         let (moe_router_topk_fused, moe_router_done) = if tuning.fuse_moe_router_topk {
             (
@@ -376,7 +367,6 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             hc_inject_norm_down,
             hc_up_post_mix_presilu,
             hc_up_post_mix_tc,
-            moe_grouped_tc,
             moe_router_topk_fused,
             moe_down_shared_combine,
             argmax_bf16_multiblock,
@@ -1690,26 +1680,6 @@ impl<B: Backend> Qwen4Kernels<B> {
         };
         batch
             .dispatch_threadgroups(((params.i as usize).div_ceil(gu_bn), 1, grid_z), (32, 4, 1))?;
-        if params.s >= 5
-            && let Some((ref gu_tc, _)) = self.moe_grouped_tc
-        {
-            batch.set_kernel(gu_tc)?;
-            batch.set_buffer(0, x)?;
-            batch.set_buffer(1, expert_offsets)?;
-            batch.set_buffer(2, sorted_slots)?;
-            batch.set_buffer(3, gate_w)?;
-            batch.set_buffer(4, gate_s)?;
-            batch.set_buffer(5, gate_b)?;
-            batch.set_buffer(6, up_w)?;
-            batch.set_buffer(7, up_s)?;
-            batch.set_buffer(8, up_b)?;
-            batch.set_buffer(9, inter_buf)?;
-            batch.set_bytes(10, &params)?;
-            batch.dispatch_threadgroups(
-                ((params.i as usize).div_ceil(gu_bn), 1, grid_z),
-                (32, 4, 1),
-            )?;
-        }
         batch.barrier()?;
 
         // 3. Expert-grouped tiled `down_proj` (`TM=32, BN=64, BK=64`).
@@ -1726,24 +1696,6 @@ impl<B: Backend> Qwen4Kernels<B> {
         let dn_bn = self.quant.tuning().grouped_moe_down_bn.max(1) as usize;
         batch
             .dispatch_threadgroups(((params.d as usize).div_ceil(dn_bn), 1, grid_z), (32, 4, 1))?;
-        if params.s >= 5
-            && let Some((_, ref dn_tc)) = self.moe_grouped_tc
-        {
-            batch.set_kernel(dn_tc)?;
-            batch.set_buffer(0, inter_buf)?;
-            batch.set_buffer(1, expert_offsets)?;
-            batch.set_buffer(2, sorted_slots)?;
-            batch.set_buffer(3, top_weights)?;
-            batch.set_buffer(4, down_w)?;
-            batch.set_buffer(5, down_s)?;
-            batch.set_buffer(6, down_b)?;
-            batch.set_buffer(7, expert_out_buf)?;
-            batch.set_bytes(8, &params)?;
-            batch.dispatch_threadgroups(
-                ((params.d as usize).div_ceil(dn_bn), 1, grid_z),
-                (32, 4, 1),
-            )?;
-        }
         batch.barrier()?;
 
         // 4. Vectorized `bfloat4` reduction across `top_k` slots + `sigmoid(shared_gate) *

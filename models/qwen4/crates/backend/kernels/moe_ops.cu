@@ -686,8 +686,19 @@ __device__ __forceinline__ void grouped_gate_up_swiglu_4b(
     constexpr uint CW = q4q::DefaultCw<4>::value;  // 32 weights = 16 bytes
     __shared__ uint s_slots[CHUNK_SLOTS];
     __shared__ uint s_toks[CHUNK_SLOTS];
-    __shared__ float s_g_part[4][CHUNK_SLOTS];
-    __shared__ float s_u_part[4][CHUNK_SLOTS];
+    union SharedBuf {
+        struct {
+            float g_part[4][CHUNK_SLOTS];
+            float u_part[4][CHUNK_SLOTS];
+        } simt;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        struct {
+            uint4 sA[2][4][16 * 4];  // 8 KiB
+            uint4 sB[2][4][16 * 4];  // 8 KiB (rows 0..7 = gate, 8..15 = up)
+        } tc;
+#endif
+    };
+    __shared__ SharedBuf s_buf;
 
     const uint num_active = expert_offsets[p.E + 1u];
     if (tgid.z >= num_active) {
@@ -700,26 +711,18 @@ __device__ __forceinline__ void grouped_gate_up_swiglu_4b(
     if (total_cnt == 0u) {
         return;  // block-uniform
     }
-    const uint K = p.D;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    // Experts with `total_cnt >= 5` are handled concurrently by the dedicated `BM=32` Tensor Core
-    // kernel `moe_grouped_gate_up_tc_4b` so this SIMT kernel stays at < 1.3 KiB SMEM & max occupancy!
-    if (p.S >= 5u && total_cnt >= 5u && (K & 127u) == 0u && p.G >= 16u) {
-        return;
-    }
-#endif
 
     const uint lane = thread_index_in_simdgroup();
     const uint sg_idx = simdgroup_index_in_threadgroup();
     const uint tid = sg_idx * 32u + lane;
     const uint block_col0 = tgid.x * 8u;
     const uint col0 = block_col0 + sg_idx * 2u;
+    const uint K = p.D;
     const uint g_shift = ctz(p.G);
     const size_t expert_row_base = static_cast<size_t>(expert) * static_cast<size_t>(p.I);
 
     // Zero-barrier fast path for the common `total_cnt == 1` case (~75% of active experts at batch <= 16):
-    // reads `x[tok0]` ONCE across 2 gate rows + 2 up rows (`NR = 4`, `U = 2` -> 8 uint4 loads in
-    // flight covering K = 2048 in a single unrolled pass, zero SMEM/barriers!).
+    // reads `x[tok0]` ONCE across 2 gate rows + 2 up rows (`NR = 4`, 4x MLP, zero SMEM/barriers).
     if (total_cnt == 1u) {
         if (col0 >= p.I) {
             return;
@@ -735,7 +738,7 @@ __device__ __forceinline__ void grouped_gate_up_swiglu_4b(
             q4q::row_of<4>(up_w, up_s, up_b, r1, K, g_shift),
         };
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        q4q::rows_dot<4, CW, 4, 2, 32>(rows, q4q::XBf16{x + static_cast<size_t>(tok0) * K}, K, g_shift, lane, acc);
+        q4q::rows_dot<4, CW, 4, 1, 32>(rows, q4q::XBf16{x + static_cast<size_t>(tok0) * K}, K, g_shift, lane, acc);
         const float gv0 = q4q::subgroup_sum<32>(acc[0]);
         const float uv0 = q4q::subgroup_sum<32>(acc[1]);
         const float gv1 = q4q::subgroup_sum<32>(acc[2]);
@@ -751,6 +754,144 @@ __device__ __forceinline__ void grouped_gate_up_swiglu_4b(
         }
         return;
     }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    // SM80+ BF16 Tensor Core path for `total_cnt >= 5` (hot concurrent experts, same-prompt batches,
+    // and prefill): BM=16, BN=8 (8 gate + 8 up = 16 B-rows), BK=128, 2-stage double-buffered SMEM.
+    if (total_cnt >= 5u && (K & 127u) == 0u && p.G >= 16u) {
+        if (block_col0 >= p.I) {
+            return;
+        }
+        constexpr uint TC_BM = 16u;
+        constexpr uint TC_BK = 128u;
+        const uint n_groups = K >> g_shift;
+        const size_t row_stride_bytes = static_cast<size_t>(K) >> 1;
+        const uint k_tiles = K >> 7;
+
+        const uint b_row = tid >> 3;         // 0..15 (0..7 gate, 8..15 up)
+        const uint b_k8 = tid & 7u;          // 0..7 (16 elements per thread)
+        const uint k_chunk = b_k8 >> 1;      // 0..3
+        const uint b_half = b_k8 & 1u;       // 0..1
+        const uint c4_0 = b_half << 1;       // 0 or 2
+        const uint c4_1 = c4_0 + 1u;         // 1 or 3
+
+        const uint local_col = b_row & 7u;
+        const bool is_up = (b_row >= 8u);
+        const uint gn = block_col0 + local_col;
+        const bool b_valid = gn < p.I;
+        const size_t w_row_idx = expert_row_base + static_cast<size_t>(b_valid ? gn : 0u);
+        const uchar* b_wr = (is_up ? up_w : gate_w) + w_row_idx * row_stride_bytes;
+        const bfloat* b_sr = (is_up ? up_s : gate_s) + w_row_idx * static_cast<size_t>(n_groups);
+        const bfloat* b_br = (is_up ? up_b : gate_b) + w_row_idx * static_cast<size_t>(n_groups);
+
+        const uint mat = lane >> 3;
+        const uint lane8 = lane & 7u;
+        const uint a_row_off = lane8 + ((mat & 1u) << 3);
+        const uint a_c4_off = mat >> 1;
+        const uint b_row_off = lane8 + ((mat >> 1) << 3);
+        const uint b_c4_off = mat & 1u;
+        const uint gid = lane >> 2;
+        const uint tid4 = lane & 3u;
+        const uint out_r = tid >> 3;
+        const uint out_c = tid & 7u;
+
+        for (uint m0 = start; m0 < end; m0 += TC_BM) {
+            const uint cnt = min(TC_BM, end - m0);
+            if (tid < cnt) {
+                const uint slot = sorted_slots[m0 + tid];
+                s_slots[tid] = slot;
+                s_toks[tid] = slot / p.top_k;
+            }
+            threadgroup_barrier_all();
+
+            const bfloat* a_row_ptr =
+                (b_row < cnt) ? (x + static_cast<size_t>(s_toks[b_row]) * static_cast<size_t>(K)) : nullptr;
+
+            auto load_stage = [&](uint stage, uint kt) {
+                const uint gk = kt * TC_BK + (b_k8 << 4);
+                if (a_row_ptr != nullptr) {
+                    const uint4* xp = reinterpret_cast<const uint4*>(a_row_ptr + gk);
+                    s_buf.tc.sA[stage][k_chunk][moe_swizzle_c4(b_row, c4_0)] = __ldg(xp);
+                    s_buf.tc.sA[stage][k_chunk][moe_swizzle_c4(b_row, c4_1)] = __ldg(xp + 1);
+                } else {
+                    s_buf.tc.sA[stage][k_chunk][moe_swizzle_c4(b_row, c4_0)] = make_uint4(0u, 0u, 0u, 0u);
+                    s_buf.tc.sA[stage][k_chunk][moe_swizzle_c4(b_row, c4_1)] = make_uint4(0u, 0u, 0u, 0u);
+                }
+                if (b_valid) {
+                    const uint g_idx = gk >> g_shift;
+                    const float sc = q4q::ldg_bf16(b_sr + g_idx);
+                    const float bi = q4q::ldg_bf16(b_br + g_idx);
+                    uint4 q0, q1;
+                    moe_dequant_16_4b_bf16_u4x2(b_wr, gk, sc, bi, q0, q1);
+                    s_buf.tc.sB[stage][k_chunk][moe_swizzle_c4(b_row, c4_0)] = q0;
+                    s_buf.tc.sB[stage][k_chunk][moe_swizzle_c4(b_row, c4_1)] = q1;
+                } else {
+                    s_buf.tc.sB[stage][k_chunk][moe_swizzle_c4(b_row, c4_0)] = make_uint4(0u, 0u, 0u, 0u);
+                    s_buf.tc.sB[stage][k_chunk][moe_swizzle_c4(b_row, c4_1)] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            };
+
+            float c_gate[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float c_up[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+            load_stage(0u, 0u);
+            threadgroup_barrier_all();
+
+            for (uint kt = 0u; kt < k_tiles; ++kt) {
+                const uint cur = kt & 1u;
+                const uint nxt = cur ^ 1u;
+
+                uint b0[4], b1[4], a0[4], a1[4];
+                q4_ldmatrix_x4(b0, s_buf.tc.sB[cur][sg_idx] + moe_swizzle_c4(b_row_off, b_c4_off));
+                q4_ldmatrix_x4(b1, s_buf.tc.sB[cur][sg_idx] + moe_swizzle_c4(b_row_off, 2u + b_c4_off));
+                q4_ldmatrix_x4(a0, s_buf.tc.sA[cur][sg_idx] + moe_swizzle_c4(a_row_off, a_c4_off));
+                q4_ldmatrix_x4(a1, s_buf.tc.sA[cur][sg_idx] + moe_swizzle_c4(a_row_off, 2u + a_c4_off));
+
+                const uint b0_gate[2] = {b0[0], b0[1]};
+                const uint b0_up[2] = {b0[2], b0[3]};
+                const uint b1_gate[2] = {b1[0], b1[1]};
+                const uint b1_up[2] = {b1[2], b1[3]};
+
+                q4_mma_m16n8k16_bf16(c_gate, a0, b0_gate, c_gate);
+                q4_mma_m16n8k16_bf16(c_up, a0, b0_up, c_up);
+                q4_mma_m16n8k16_bf16(c_gate, a1, b1_gate, c_gate);
+                q4_mma_m16n8k16_bf16(c_up, a1, b1_up, c_up);
+
+                if (kt + 1u < k_tiles) {
+                    load_stage(nxt, kt + 1u);
+                }
+                threadgroup_barrier_all();
+            }
+
+            // 4-warp intra-CTA K-reduction reusing `s_buf.tc.sA` (4 KiB <= 8 KiB).
+            float* smem_red = reinterpret_cast<float*>(s_buf.tc.sA);
+            const uint warp_base = sg_idx * 256u;
+            const uint r0 = gid;
+            const uint r1 = gid + 8u;
+            const uint cc = tid4 * 2u;
+            smem_red[warp_base + r0 * 16u + cc] = c_gate[0];
+            smem_red[warp_base + r0 * 16u + cc + 1u] = c_gate[1];
+            smem_red[warp_base + r1 * 16u + cc] = c_gate[2];
+            smem_red[warp_base + r1 * 16u + cc + 1u] = c_gate[3];
+            smem_red[warp_base + r0 * 16u + 8u + cc] = c_up[0];
+            smem_red[warp_base + r0 * 16u + 8u + cc + 1u] = c_up[1];
+            smem_red[warp_base + r1 * 16u + 8u + cc] = c_up[2];
+            smem_red[warp_base + r1 * 16u + 8u + cc + 1u] = c_up[3];
+            threadgroup_barrier_all();
+
+            if (out_r < cnt && (block_col0 + out_c) < p.I) {
+                const uint gi = out_r * 16u + out_c;
+                const uint ui = gi + 8u;
+                const float gv = (smem_red[gi] + smem_red[256u + gi]) + (smem_red[512u + gi] + smem_red[768u + gi]);
+                const float uv = (smem_red[ui] + smem_red[256u + ui]) + (smem_red[512u + ui] + smem_red[768u + ui]);
+                inter_out[static_cast<size_t>(s_slots[out_r]) * static_cast<size_t>(p.I) + block_col0 + out_c] =
+                    bfloat(q4_silu(gv) * uv);
+            }
+            threadgroup_barrier_all();
+        }
+        return;
+    }
+#endif
 
     // Multi-token expert (`2 <= total_cnt <= 4` or fallback): stage up to 32 slots in SMEM, read
     // each weight chunk ONCE across all `cnt` tokens, keeping register pressure <= 48 regs.
@@ -775,6 +916,8 @@ __device__ __forceinline__ void grouped_gate_up_swiglu_4b(
                 const q4q::Row u_row = q4q::row_of<4>(up_w, up_s, up_b, w_row_idx, K, g_shift);
 
                 if (K == 2048u && cnt <= 4u) {
+                    // Ultra-fast register-only path for `2 <= cnt <= 4`: processes K in two
+                    // 1024-wide halves -> only 8 weight regs live at once!
                     float ga[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                     float ua[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
@@ -816,9 +959,11 @@ __device__ __forceinline__ void grouped_gate_up_swiglu_4b(
                         }
                     }
                 } else {
+                    // General K / pre-SM80 fallback: accumulate per-token partial sums in SMEM
+                    // across 1024-wide K steps so every weight byte is still loaded ONLY ONCE!
                     if (lane < cnt) {
-                        s_g_part[sg_idx][lane] = 0.0f;
-                        s_u_part[sg_idx][lane] = 0.0f;
+                        s_buf.simt.g_part[sg_idx][lane] = 0.0f;
+                        s_buf.simt.u_part[sg_idx][lane] = 0.0f;
                     }
                     simdgroup_barrier_all();
                     for (uint kb = 0u; kb < K; kb += 32u * CW) {
@@ -846,15 +991,15 @@ __device__ __forceinline__ void grouped_gate_up_swiglu_4b(
                             const float gp = q4q::subgroup_sum<32>(valid ? fmaf(gd, gs, xs * gb) : 0.0f);
                             const float up = q4q::subgroup_sum<32>(valid ? fmaf(ud, us, xs * ub) : 0.0f);
                             if (lane == 0u) {
-                                s_g_part[sg_idx][t] += gp;
-                                s_u_part[sg_idx][t] += up;
+                                s_buf.simt.g_part[sg_idx][t] += gp;
+                                s_buf.simt.u_part[sg_idx][t] += up;
                             }
                         }
                     }
                     simdgroup_barrier_all();
                     if (lane < cnt) {
-                        const float gv = s_g_part[sg_idx][lane];
-                        const float uv = s_u_part[sg_idx][lane];
+                        const float gv = s_buf.simt.g_part[sg_idx][lane];
+                        const float uv = s_buf.simt.u_part[sg_idx][lane];
                         inter_out[static_cast<size_t>(s_slots[lane]) * p.I + col] = bfloat(q4_silu(gv) * uv);
                     }
                 }
@@ -864,203 +1009,10 @@ __device__ __forceinline__ void grouped_gate_up_swiglu_4b(
     }
 }
 
-// 5b-TC. Dedicated SM80+ BF16 Tensor Core grouped gate + up + SwiGLU for `total_cnt >= 5`
-// (`BM = 32`, `BN = 8` [8 gate + 8 up = 16 B-rows], `BK = 128`, 2-stage double-buffered SMEM).
-// Reads weights ONLY ONCE for up to 32 tokens and executes concurrently with `grouped_gate_up_swiglu_4b`!
-__device__ __forceinline__ void grouped_gate_up_tc_4b(
-    const bfloat* __restrict__ x, const uint* __restrict__ expert_offsets, const uint* __restrict__ sorted_slots,
-    const uchar* __restrict__ gate_w, const bfloat* __restrict__ gate_s, const bfloat* __restrict__ gate_b,
-    const uchar* __restrict__ up_w, const bfloat* __restrict__ up_s, const bfloat* __restrict__ up_b,
-    bfloat* __restrict__ inter_out, const MoeParams& p, const uint3 tgid) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr uint TC_BM = 32u;
-    constexpr uint TC_BK = 128u;
-    constexpr uint M_TILES = 2u;
-    __shared__ uint s_slots[TC_BM];
-    __shared__ uint s_toks[TC_BM];
-    __shared__ uint4 sA[2][4][TC_BM * 4];  // 16 KiB
-    __shared__ uint4 sB[2][4][16 * 4];     // 8 KiB (0..7 = gate, 8..15 = up)
-
-    const uint num_active = expert_offsets[p.E + 1u];
-    if (tgid.z >= num_active) {
-        return;
-    }
-    const uint expert = expert_offsets[p.E + 2u + tgid.z];
-    const uint start = expert_offsets[expert];
-    const uint end = expert_offsets[expert + 1u];
-    const uint total_cnt = end - start;
-    const uint K = p.D;
-    const uint block_col0 = tgid.x * 8u;
-    if (total_cnt < 5u || (K & 127u) != 0u || p.G < 16u || block_col0 >= p.I) {
-        return;
-    }
-
-    const uint lane = thread_index_in_simdgroup();
-    const uint sg_idx = simdgroup_index_in_threadgroup();
-    const uint tid = sg_idx * 32u + lane;
-    const uint g_shift = ctz(p.G);
-    const uint n_groups = K >> g_shift;
-    const size_t row_stride_bytes = static_cast<size_t>(K) >> 1;
-    const size_t expert_row_base = static_cast<size_t>(expert) * static_cast<size_t>(p.I);
-    const uint k_tiles = K >> 7;
-
-    const uint b_row = tid >> 3;     // 0..15 (0..7 gate, 8..15 up)
-    const uint b_k8 = tid & 7u;      // 0..7
-    const uint k_chunk = b_k8 >> 1;  // 0..3
-    const uint b_half = b_k8 & 1u;   // 0..1
-    const uint c4_0 = b_half << 1;
-    const uint c4_1 = c4_0 + 1u;
-
-    const uint local_col = b_row & 7u;
-    const bool is_up = (b_row >= 8u);
-    const uint gn = block_col0 + local_col;
-    const bool b_valid = gn < p.I;
-    const size_t w_row_idx = expert_row_base + static_cast<size_t>(b_valid ? gn : 0u);
-    const uchar* b_wr = (is_up ? up_w : gate_w) + w_row_idx * row_stride_bytes;
-    const bfloat* b_sr = (is_up ? up_s : gate_s) + w_row_idx * static_cast<size_t>(n_groups);
-    const bfloat* b_br = (is_up ? up_b : gate_b) + w_row_idx * static_cast<size_t>(n_groups);
-
-    const uint mat = lane >> 3;
-    const uint lane8 = lane & 7u;
-    const uint a_row_off = lane8 + ((mat & 1u) << 3);
-    const uint a_c4_off = mat >> 1;
-    const uint b_row_off = lane8 + ((mat >> 1) << 3);
-    const uint b_c4_off = mat & 1u;
-    const uint gid = lane >> 2;
-    const uint tid4 = lane & 3u;
-    const uint out_r0 = tid >> 3;
-    const uint out_c = tid & 7u;
-
-    for (uint m0 = start; m0 < end; m0 += TC_BM) {
-        const uint cnt = min(TC_BM, end - m0);
-        if (tid < cnt) {
-            const uint slot = sorted_slots[m0 + tid];
-            s_slots[tid] = slot;
-            s_toks[tid] = slot / p.top_k;
-        }
-        threadgroup_barrier_all();
-
-        const bfloat* a_ptr0 =
-            (b_row < cnt) ? (x + static_cast<size_t>(s_toks[b_row]) * static_cast<size_t>(K)) : nullptr;
-        const bfloat* a_ptr1 =
-            (b_row + 16u < cnt) ? (x + static_cast<size_t>(s_toks[b_row + 16u]) * static_cast<size_t>(K)) : nullptr;
-
-        auto load_stage = [&](uint stage, uint kt) {
-            const uint gk = kt * TC_BK + (b_k8 << 4);
-            if (a_ptr0 != nullptr) {
-                const uint4* xp = reinterpret_cast<const uint4*>(a_ptr0 + gk);
-                sA[stage][k_chunk][moe_swizzle_c4(b_row, c4_0)] = __ldg(xp);
-                sA[stage][k_chunk][moe_swizzle_c4(b_row, c4_1)] = __ldg(xp + 1);
-            } else {
-                sA[stage][k_chunk][moe_swizzle_c4(b_row, c4_0)] = make_uint4(0u, 0u, 0u, 0u);
-                sA[stage][k_chunk][moe_swizzle_c4(b_row, c4_1)] = make_uint4(0u, 0u, 0u, 0u);
-            }
-            if (a_ptr1 != nullptr) {
-                const uint4* xp = reinterpret_cast<const uint4*>(a_ptr1 + gk);
-                sA[stage][k_chunk][moe_swizzle_c4(b_row + 16u, c4_0)] = __ldg(xp);
-                sA[stage][k_chunk][moe_swizzle_c4(b_row + 16u, c4_1)] = __ldg(xp + 1);
-            } else {
-                sA[stage][k_chunk][moe_swizzle_c4(b_row + 16u, c4_0)] = make_uint4(0u, 0u, 0u, 0u);
-                sA[stage][k_chunk][moe_swizzle_c4(b_row + 16u, c4_1)] = make_uint4(0u, 0u, 0u, 0u);
-            }
-            if (b_valid) {
-                const uint g_idx = gk >> g_shift;
-                const float sc = q4q::ldg_bf16(b_sr + g_idx);
-                const float bi = q4q::ldg_bf16(b_br + g_idx);
-                uint4 q0, q1;
-                moe_dequant_16_4b_bf16_u4x2(b_wr, gk, sc, bi, q0, q1);
-                sB[stage][k_chunk][moe_swizzle_c4(b_row, c4_0)] = q0;
-                sB[stage][k_chunk][moe_swizzle_c4(b_row, c4_1)] = q1;
-            } else {
-                sB[stage][k_chunk][moe_swizzle_c4(b_row, c4_0)] = make_uint4(0u, 0u, 0u, 0u);
-                sB[stage][k_chunk][moe_swizzle_c4(b_row, c4_1)] = make_uint4(0u, 0u, 0u, 0u);
-            }
-        };
-
-        float c_gate[M_TILES][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-        float c_up[M_TILES][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-
-        load_stage(0u, 0u);
-        threadgroup_barrier_all();
-
-        for (uint kt = 0u; kt < k_tiles; ++kt) {
-            const uint cur = kt & 1u;
-            const uint nxt = cur ^ 1u;
-
-            uint b0[4], b1[4];
-            q4_ldmatrix_x4(b0, sB[cur][sg_idx] + moe_swizzle_c4(b_row_off, b_c4_off));
-            q4_ldmatrix_x4(b1, sB[cur][sg_idx] + moe_swizzle_c4(b_row_off, 2u + b_c4_off));
-            const uint b0_gate[2] = {b0[0], b0[1]};
-            const uint b0_up[2] = {b0[2], b0[3]};
-            const uint b1_gate[2] = {b1[0], b1[1]};
-            const uint b1_up[2] = {b1[2], b1[3]};
-
-            uint a0[M_TILES][4], a1[M_TILES][4];
-#pragma unroll
-            for (uint mi = 0u; mi < M_TILES; ++mi) {
-                q4_ldmatrix_x4(a0[mi], sA[cur][sg_idx] + moe_swizzle_c4(mi * 16u + a_row_off, a_c4_off));
-                q4_ldmatrix_x4(a1[mi], sA[cur][sg_idx] + moe_swizzle_c4(mi * 16u + a_row_off, 2u + a_c4_off));
-            }
-#pragma unroll
-            for (uint mi = 0u; mi < M_TILES; ++mi) {
-                q4_mma_m16n8k16_bf16(c_gate[mi], a0[mi], b0_gate, c_gate[mi]);
-                q4_mma_m16n8k16_bf16(c_up[mi], a0[mi], b0_up, c_up[mi]);
-                q4_mma_m16n8k16_bf16(c_gate[mi], a1[mi], b1_gate, c_gate[mi]);
-                q4_mma_m16n8k16_bf16(c_up[mi], a1[mi], b1_up, c_up[mi]);
-            }
-
-            if (kt + 1u < k_tiles) {
-                load_stage(nxt, kt + 1u);
-            }
-            threadgroup_barrier_all();
-        }
-
-        // 4-warp intra-CTA K-reduction reusing `sA` (8 KiB <= 16 KiB).
-        float* smem_red = reinterpret_cast<float*>(sA);
-        constexpr uint WARP_STRIDE = TC_BM * 16u;  // 512 floats
-        const uint warp_base = sg_idx * WARP_STRIDE;
-        const uint cc = tid4 * 2u;
-#pragma unroll
-        for (uint mi = 0u; mi < M_TILES; ++mi) {
-            const uint r0 = mi * 16u + gid;
-            const uint r1 = r0 + 8u;
-            smem_red[warp_base + r0 * 16u + cc] = c_gate[mi][0];
-            smem_red[warp_base + r0 * 16u + cc + 1u] = c_gate[mi][1];
-            smem_red[warp_base + r1 * 16u + cc] = c_gate[mi][2];
-            smem_red[warp_base + r1 * 16u + cc + 1u] = c_gate[mi][3];
-            smem_red[warp_base + r0 * 16u + 8u + cc] = c_up[mi][0];
-            smem_red[warp_base + r0 * 16u + 8u + cc + 1u] = c_up[mi][1];
-            smem_red[warp_base + r1 * 16u + 8u + cc] = c_up[mi][2];
-            smem_red[warp_base + r1 * 16u + 8u + cc + 1u] = c_up[mi][3];
-        }
-        threadgroup_barrier_all();
-
-        if ((block_col0 + out_c) < p.I) {
-#pragma unroll
-            for (uint mi = 0u; mi < M_TILES; ++mi) {
-                const uint r = mi * 16u + out_r0;
-                if (r < cnt) {
-                    const uint gi = r * 16u + out_c;
-                    const uint ui = gi + 8u;
-                    const float gv = (smem_red[gi] + smem_red[WARP_STRIDE + gi]) +
-                                     (smem_red[2u * WARP_STRIDE + gi] + smem_red[3u * WARP_STRIDE + gi]);
-                    const float uv = (smem_red[ui] + smem_red[WARP_STRIDE + ui]) +
-                                     (smem_red[2u * WARP_STRIDE + ui] + smem_red[3u * WARP_STRIDE + ui]);
-                    inter_out[static_cast<size_t>(s_slots[r]) * static_cast<size_t>(p.I) + block_col0 + out_c] =
-                        bfloat(q4_silu(gv) * uv);
-                }
-            }
-        }
-        threadgroup_barrier_all();
-    }
-#else
-    (void)x; (void)expert_offsets; (void)sorted_slots; (void)gate_w; (void)gate_s; (void)gate_b;
-    (void)up_w; (void)up_s; (void)up_b; (void)inter_out; (void)p; (void)tgid;
-#endif
-}
-
-// 5c. Expert-grouped 4-bit down_proj scaled by routing weight (`total_cnt <= 4` on SM80+):
-// slim < 512B SMEM for maximum A100 occupancy (8+ blocks/SM), zero-barrier `cnt == 1` fast path.
+// 5c. Expert-grouped 4-bit down_proj scaled by routing weight: compact active-expert dispatch,
+// 8 half-warps x 4 rows/half-warp = BN = 32 output cols/block (64 blocks/expert = 8x fewer blocks!),
+// zero-barrier `cnt == 1` fast path, and SM80+ 2-stage double-buffered BF16 Tensor Core path
+// (`BM=16, BN=32, BK=64`, zero intra-CTA K-reduction) for `cnt >= 5`.
 // Grid: (ceil(D/32), 1, min(E, S*top_k)), Block: (32, 4, 1).
 __device__ __forceinline__ void grouped_down_4b(
     const bfloat* __restrict__ inter, const uint* __restrict__ expert_offsets, const uint* __restrict__ sorted_slots,
@@ -1072,6 +1024,10 @@ __device__ __forceinline__ void grouped_down_4b(
     constexpr uint NR = 4u;
     __shared__ uint s_slots[CHUNK_SLOTS];
     __shared__ float s_w[CHUNK_SLOTS];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ uint4 sA[2][2][16 * 4];  // 4 KiB (2 stages x 2 k32-slices x 16 rows x 32 bf16)
+    __shared__ uint4 sB[2][2][32 * 4];  // 8 KiB (2 stages x 2 k32-slices x 32 rows x 32 bf16)
+#endif
 
     const uint num_active = expert_offsets[p.E + 1u];
     if (tgid.z >= num_active) {
@@ -1084,14 +1040,6 @@ __device__ __forceinline__ void grouped_down_4b(
     if (total_cnt == 0u) {
         return;  // block-uniform
     }
-    const uint K = p.I;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    // Experts with `total_cnt >= 5` are handled concurrently by the dedicated `BM=32` Tensor Core
-    // kernel `moe_grouped_down_tc_4b` so this SIMT kernel stays at < 512B SMEM & max occupancy!
-    if (p.S >= 5u && total_cnt >= 5u && (K & 63u) == 0u && p.G >= 16u) {
-        return;
-    }
-#endif
 
     const uint lane = thread_index_in_simdgroup();
     const uint sg_idx = simdgroup_index_in_threadgroup();
@@ -1100,6 +1048,7 @@ __device__ __forceinline__ void grouped_down_4b(
     const uint sl = lane & 15u;     // 0..15 lane within half-warp
     const uint block_col0 = tgid.x * (8u * NR);
     const uint col0 = block_col0 + hw_idx * NR;
+    const uint K = p.I;
     const uint g_shift = ctz(p.G);
     const size_t expert_row_base = static_cast<size_t>(expert) * static_cast<size_t>(p.D);
 
@@ -1140,6 +1089,150 @@ __device__ __forceinline__ void grouped_down_4b(
         }
         return;
     }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    // SM80+ BF16 Tensor Core path for `total_cnt >= 5`: BM=16, BN=32 (4 warps x 8 N-cols), BK=64,
+    // 2-stage double-buffered SMEM (12 KiB), ZERO intra-CTA K-reduction!
+    if (total_cnt >= 5u && (K & 63u) == 0u && p.G >= 16u) {
+        if (block_col0 >= p.D) {
+            return;
+        }
+        constexpr uint TC_BM = 16u;
+        constexpr uint TC_BK = 64u;
+        const uint n_groups = K >> g_shift;
+        const size_t row_stride_bytes = static_cast<size_t>(K) >> 1;
+        const uint k_tiles = K >> 6;
+        const bool out_aligned4 = ((p.D & 1u) == 0u) && ((reinterpret_cast<size_t>(expert_out) & 3u) == 0u);
+
+        // A loader: 128 threads -> 16 rows x 8 uint4 (8 bf16/thread, 1 vectorized uint4 load!)
+        const uint a_row = tid >> 3;        // 0..15
+        const uint a_c8 = tid & 7u;         // 0..7
+        const uint a_ks = a_c8 >> 2;        // 0 or 1
+        const uint a_c4 = a_c8 & 3u;        // 0..3
+
+        // B loader: 128 threads -> 32 rows x 4 threads/row (16 4-bit weights = 8B -> 2 uint4/thread)
+        const uint b_row = tid >> 2;        // 0..31
+        const uint b_k4 = tid & 3u;         // 0..3
+        const uint b_ks = b_k4 >> 1;        // 0 or 1
+        const uint b_half = b_k4 & 1u;      // 0 or 1
+        const uint b_c4_0 = b_half << 1;    // 0 or 2
+        const uint b_c4_1 = b_c4_0 + 1u;    // 1 or 3
+
+        const uint gn_b = block_col0 + b_row;
+        const bool b_valid = gn_b < p.D;
+        const size_t w_row_idx = expert_row_base + static_cast<size_t>(b_valid ? gn_b : 0u);
+        const uchar* b_wr = down_w + w_row_idx * row_stride_bytes;
+        const bfloat* b_sr = down_s + w_row_idx * static_cast<size_t>(n_groups);
+        const bfloat* b_br = down_b + w_row_idx * static_cast<size_t>(n_groups);
+
+        const uint warp_n = sg_idx * 8u;
+        const uint mat = lane >> 3;
+        const uint lane8 = lane & 7u;
+        const uint a_row_off = lane8 + ((mat & 1u) << 3);
+        const uint a_c4_off = mat >> 1;
+        const uint b_row_off = warp_n + lane8;
+        const uint b_c4_off = mat;
+        const uint gid = lane >> 2;
+        const uint tid4 = lane & 3u;
+
+        for (uint m0 = start; m0 < end; m0 += TC_BM) {
+            const uint cnt = min(TC_BM, end - m0);
+            if (tid < cnt) {
+                const uint slot = sorted_slots[m0 + tid];
+                s_slots[tid] = slot;
+                s_w[tid] = top_weights[slot];
+            }
+            threadgroup_barrier_all();
+
+            const bfloat* a_row_ptr =
+                (a_row < cnt) ? (inter + static_cast<size_t>(s_slots[a_row]) * static_cast<size_t>(K)) : nullptr;
+
+            auto load_stage = [&](uint stage, uint kt) {
+                const uint k_base = kt * TC_BK;
+                if (a_row_ptr != nullptr) {
+                    const uint gk_a = k_base + (a_c8 << 3);
+                    sA[stage][a_ks][moe_swizzle_c4(a_row, a_c4)] =
+                        __ldg(reinterpret_cast<const uint4*>(a_row_ptr + gk_a));
+                } else {
+                    sA[stage][a_ks][moe_swizzle_c4(a_row, a_c4)] = make_uint4(0u, 0u, 0u, 0u);
+                }
+                if (b_valid) {
+                    const uint gk_b = k_base + (b_k4 << 4);
+                    const uint g_idx = gk_b >> g_shift;
+                    const float sc = q4q::ldg_bf16(b_sr + g_idx);
+                    const float bi = q4q::ldg_bf16(b_br + g_idx);
+                    uint4 q0, q1;
+                    moe_dequant_16_4b_bf16_u4x2(b_wr, gk_b, sc, bi, q0, q1);
+                    sB[stage][b_ks][moe_swizzle_c4(b_row, b_c4_0)] = q0;
+                    sB[stage][b_ks][moe_swizzle_c4(b_row, b_c4_1)] = q1;
+                } else {
+                    sB[stage][b_ks][moe_swizzle_c4(b_row, b_c4_0)] = make_uint4(0u, 0u, 0u, 0u);
+                    sB[stage][b_ks][moe_swizzle_c4(b_row, b_c4_1)] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            };
+
+            float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            load_stage(0u, 0u);
+            threadgroup_barrier_all();
+
+            for (uint kt = 0u; kt < k_tiles; ++kt) {
+                const uint cur = kt & 1u;
+                const uint nxt = cur ^ 1u;
+#pragma unroll
+                for (uint ks = 0u; ks < 2u; ++ks) {
+                    uint b[4], a0[4], a1[4];
+                    q4_ldmatrix_x4(b, sB[cur][ks] + moe_swizzle_c4(b_row_off, b_c4_off));
+                    q4_ldmatrix_x4(a0, sA[cur][ks] + moe_swizzle_c4(a_row_off, a_c4_off));
+                    q4_ldmatrix_x4(a1, sA[cur][ks] + moe_swizzle_c4(a_row_off, 2u + a_c4_off));
+                    const uint b_lo[2] = {b[0], b[1]};
+                    const uint b_hi[2] = {b[2], b[3]};
+                    q4_mma_m16n8k16_bf16(c, a0, b_lo, c);
+                    q4_mma_m16n8k16_bf16(c, a1, b_hi, c);
+                }
+                if (kt + 1u < k_tiles) {
+                    load_stage(nxt, kt + 1u);
+                }
+                threadgroup_barrier_all();
+            }
+
+            const uint r0 = gid;
+            const uint r1 = gid + 8u;
+            const uint gn = block_col0 + warp_n + tid4 * 2u;
+            if (r0 < cnt) {
+                const float wt0 = s_w[r0];
+                bfloat* dst = expert_out + static_cast<size_t>(s_slots[r0]) * static_cast<size_t>(p.D) + gn;
+                if (gn + 1u < p.D) {
+                    const uint packed = q4_f32x2_to_bf16x2(c[0] * wt0, c[1] * wt0);
+                    if (out_aligned4) {
+                        *reinterpret_cast<uint*>(dst) = packed;
+                    } else {
+                        dst[0].bits = static_cast<ushort>(packed & 0xffffu);
+                        dst[1].bits = static_cast<ushort>(packed >> 16);
+                    }
+                } else if (gn < p.D) {
+                    dst[0] = bfloat(c[0] * wt0);
+                }
+            }
+            if (r1 < cnt) {
+                const float wt1 = s_w[r1];
+                bfloat* dst = expert_out + static_cast<size_t>(s_slots[r1]) * static_cast<size_t>(p.D) + gn;
+                if (gn + 1u < p.D) {
+                    const uint packed = q4_f32x2_to_bf16x2(c[2] * wt1, c[3] * wt1);
+                    if (out_aligned4) {
+                        *reinterpret_cast<uint*>(dst) = packed;
+                    } else {
+                        dst[0].bits = static_cast<ushort>(packed & 0xffffu);
+                        dst[1].bits = static_cast<ushort>(packed >> 16);
+                    }
+                } else if (gn < p.D) {
+                    dst[0] = bfloat(c[2] * wt1);
+                }
+            }
+            threadgroup_barrier_all();
+        }
+        return;
+    }
+#endif
 
     // Multi-token expert (`2 <= total_cnt <= 4` or fallback): load all 4 `K = 512` rows ONCE in
     // registers (`4 uint4` = 16 regs + 8 scale/bias regs) and multiply across all `cnt` slots.
@@ -1241,190 +1334,6 @@ __device__ __forceinline__ void grouped_down_4b(
         }
         threadgroup_barrier_all();
     }
-}
-
-// 5c-TC. Dedicated SM80+ BF16 Tensor Core grouped down_proj for `total_cnt >= 5` (`BM = 32`,
-// `BN = 32` [4 warps x 8 N-cols], `BK = 64`, 2-stage SMEM 16 KiB, ZERO intra-CTA K-reduction!).
-// Reads weights ONLY ONCE for up to 32 tokens and executes concurrently with `grouped_down_4b`!
-__device__ __forceinline__ void grouped_down_tc_4b(
-    const bfloat* __restrict__ inter, const uint* __restrict__ expert_offsets, const uint* __restrict__ sorted_slots,
-    const float* __restrict__ top_weights, const uchar* __restrict__ down_w, const bfloat* __restrict__ down_s,
-    const bfloat* __restrict__ down_b, bfloat* __restrict__ expert_out, const MoeParams& p, const uint3 tgid) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr uint TC_BM = 32u;
-    constexpr uint TC_BK = 64u;
-    constexpr uint M_TILES = 2u;
-    __shared__ uint s_slots[TC_BM];
-    __shared__ float s_w[TC_BM];
-    __shared__ uint4 sA[2][2][TC_BM * 4];  // 8 KiB
-    __shared__ uint4 sB[2][2][32 * 4];     // 8 KiB
-
-    const uint num_active = expert_offsets[p.E + 1u];
-    if (tgid.z >= num_active) {
-        return;
-    }
-    const uint expert = expert_offsets[p.E + 2u + tgid.z];
-    const uint start = expert_offsets[expert];
-    const uint end = expert_offsets[expert + 1u];
-    const uint total_cnt = end - start;
-    const uint K = p.I;
-    const uint block_col0 = tgid.x * 32u;
-    if (total_cnt < 5u || (K & 63u) != 0u || p.G < 16u || block_col0 >= p.D) {
-        return;
-    }
-
-    const uint lane = thread_index_in_simdgroup();
-    const uint sg_idx = simdgroup_index_in_threadgroup();
-    const uint tid = sg_idx * 32u + lane;
-    const uint g_shift = ctz(p.G);
-    const uint n_groups = K >> g_shift;
-    const size_t row_stride_bytes = static_cast<size_t>(K) >> 1;
-    const size_t expert_row_base = static_cast<size_t>(expert) * static_cast<size_t>(p.D);
-    const uint k_tiles = K >> 6;
-    const bool out_aligned4 = ((p.D & 1u) == 0u) && ((reinterpret_cast<size_t>(expert_out) & 3u) == 0u);
-
-    const uint a_r0 = tid >> 3;        // 0..15
-    const uint a_c8 = tid & 7u;        // 0..7
-    const uint a_ks = a_c8 >> 2;       // 0 or 1
-    const uint a_c4 = a_c8 & 3u;       // 0..3
-
-    const uint b_row = tid >> 2;       // 0..31
-    const uint b_k4 = tid & 3u;        // 0..3
-    const uint b_ks = b_k4 >> 1;       // 0 or 1
-    const uint b_half = b_k4 & 1u;     // 0 or 1
-    const uint b_c4_0 = b_half << 1;
-    const uint b_c4_1 = b_c4_0 + 1u;
-
-    const uint gn_b = block_col0 + b_row;
-    const bool b_valid = gn_b < p.D;
-    const size_t w_row_idx = expert_row_base + static_cast<size_t>(b_valid ? gn_b : 0u);
-    const uchar* b_wr = down_w + w_row_idx * row_stride_bytes;
-    const bfloat* b_sr = down_s + w_row_idx * static_cast<size_t>(n_groups);
-    const bfloat* b_br = down_b + w_row_idx * static_cast<size_t>(n_groups);
-
-    const uint warp_n = sg_idx * 8u;
-    const uint mat = lane >> 3;
-    const uint lane8 = lane & 7u;
-    const uint a_row_off = lane8 + ((mat & 1u) << 3);
-    const uint a_c4_off = mat >> 1;
-    const uint b_row_off = warp_n + lane8;
-    const uint b_c4_off = mat;
-    const uint gid = lane >> 2;
-    const uint tid4 = lane & 3u;
-
-    for (uint m0 = start; m0 < end; m0 += TC_BM) {
-        const uint cnt = min(TC_BM, end - m0);
-        if (tid < cnt) {
-            const uint slot = sorted_slots[m0 + tid];
-            s_slots[tid] = slot;
-            s_w[tid] = top_weights[slot];
-        }
-        threadgroup_barrier_all();
-
-        const bfloat* a_ptr0 =
-            (a_r0 < cnt) ? (inter + static_cast<size_t>(s_slots[a_r0]) * static_cast<size_t>(K)) : nullptr;
-        const bfloat* a_ptr1 =
-            (a_r0 + 16u < cnt) ? (inter + static_cast<size_t>(s_slots[a_r0 + 16u]) * static_cast<size_t>(K)) : nullptr;
-
-        auto load_stage = [&](uint stage, uint kt) {
-            const uint k_base = kt * TC_BK;
-            const uint gk_a = k_base + (a_c8 << 3);
-            if (a_ptr0 != nullptr) {
-                sA[stage][a_ks][moe_swizzle_c4(a_r0, a_c4)] = __ldg(reinterpret_cast<const uint4*>(a_ptr0 + gk_a));
-            } else {
-                sA[stage][a_ks][moe_swizzle_c4(a_r0, a_c4)] = make_uint4(0u, 0u, 0u, 0u);
-            }
-            if (a_ptr1 != nullptr) {
-                sA[stage][a_ks][moe_swizzle_c4(a_r0 + 16u, a_c4)] =
-                    __ldg(reinterpret_cast<const uint4*>(a_ptr1 + gk_a));
-            } else {
-                sA[stage][a_ks][moe_swizzle_c4(a_r0 + 16u, a_c4)] = make_uint4(0u, 0u, 0u, 0u);
-            }
-            if (b_valid) {
-                const uint gk_b = k_base + (b_k4 << 4);
-                const uint g_idx = gk_b >> g_shift;
-                const float sc = q4q::ldg_bf16(b_sr + g_idx);
-                const float bi = q4q::ldg_bf16(b_br + g_idx);
-                uint4 q0, q1;
-                moe_dequant_16_4b_bf16_u4x2(b_wr, gk_b, sc, bi, q0, q1);
-                sB[stage][b_ks][moe_swizzle_c4(b_row, b_c4_0)] = q0;
-                sB[stage][b_ks][moe_swizzle_c4(b_row, b_c4_1)] = q1;
-            } else {
-                sB[stage][b_ks][moe_swizzle_c4(b_row, b_c4_0)] = make_uint4(0u, 0u, 0u, 0u);
-                sB[stage][b_ks][moe_swizzle_c4(b_row, b_c4_1)] = make_uint4(0u, 0u, 0u, 0u);
-            }
-        };
-
-        float c[M_TILES][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-        load_stage(0u, 0u);
-        threadgroup_barrier_all();
-
-        for (uint kt = 0u; kt < k_tiles; ++kt) {
-            const uint cur = kt & 1u;
-            const uint nxt = cur ^ 1u;
-#pragma unroll
-            for (uint ks = 0u; ks < 2u; ++ks) {
-                uint b[4];
-                q4_ldmatrix_x4(b, sB[cur][ks] + moe_swizzle_c4(b_row_off, b_c4_off));
-                const uint b_lo[2] = {b[0], b[1]};
-                const uint b_hi[2] = {b[2], b[3]};
-#pragma unroll
-                for (uint mi = 0u; mi < M_TILES; ++mi) {
-                    uint a0[4], a1[4];
-                    q4_ldmatrix_x4(a0, sA[cur][ks] + moe_swizzle_c4(mi * 16u + a_row_off, a_c4_off));
-                    q4_ldmatrix_x4(a1, sA[cur][ks] + moe_swizzle_c4(mi * 16u + a_row_off, 2u + a_c4_off));
-                    q4_mma_m16n8k16_bf16(c[mi], a0, b_lo, c[mi]);
-                    q4_mma_m16n8k16_bf16(c[mi], a1, b_hi, c[mi]);
-                }
-            }
-            if (kt + 1u < k_tiles) {
-                load_stage(nxt, kt + 1u);
-            }
-            threadgroup_barrier_all();
-        }
-
-        const uint gn = block_col0 + warp_n + tid4 * 2u;
-#pragma unroll
-        for (uint mi = 0u; mi < M_TILES; ++mi) {
-            const uint r0 = mi * 16u + gid;
-            const uint r1 = r0 + 8u;
-            if (r0 < cnt) {
-                const float wt0 = s_w[r0];
-                bfloat* dst = expert_out + static_cast<size_t>(s_slots[r0]) * static_cast<size_t>(p.D) + gn;
-                if (gn + 1u < p.D) {
-                    const uint packed = q4_f32x2_to_bf16x2(c[mi][0] * wt0, c[mi][1] * wt0);
-                    if (out_aligned4) {
-                        *reinterpret_cast<uint*>(dst) = packed;
-                    } else {
-                        dst[0].bits = static_cast<ushort>(packed & 0xffffu);
-                        dst[1].bits = static_cast<ushort>(packed >> 16);
-                    }
-                } else if (gn < p.D) {
-                    dst[0] = bfloat(c[mi][0] * wt0);
-                }
-            }
-            if (r1 < cnt) {
-                const float wt1 = s_w[r1];
-                bfloat* dst = expert_out + static_cast<size_t>(s_slots[r1]) * static_cast<size_t>(p.D) + gn;
-                if (gn + 1u < p.D) {
-                    const uint packed = q4_f32x2_to_bf16x2(c[mi][2] * wt1, c[mi][3] * wt1);
-                    if (out_aligned4) {
-                        *reinterpret_cast<uint*>(dst) = packed;
-                    } else {
-                        dst[0].bits = static_cast<ushort>(packed & 0xffffu);
-                        dst[1].bits = static_cast<ushort>(packed >> 16);
-                    }
-                } else if (gn < p.D) {
-                    dst[0] = bfloat(c[mi][2] * wt1);
-                }
-            }
-        }
-        threadgroup_barrier_all();
-    }
-#else
-    (void)inter; (void)expert_offsets; (void)sorted_slots; (void)top_weights;
-    (void)down_w; (void)down_s; (void)down_b; (void)expert_out; (void)p; (void)tgid;
-#endif
 }
 
 // 5d. Sum of the top_k expert outputs + sigmoid(shared gate) * shared_out, 4 columns per thread.
@@ -1647,7 +1556,7 @@ Q4_KERNEL moe_bucket_sort_native(Q4_GRID_PARAM, const int* __restrict__ top_idx,
     moe_detail::bucket_sort(top_idx, expert_offsets, sorted_slots, p);
 }
 
-Q4_KERNEL_BOUNDS(128, 8) moe_grouped_gate_up_swiglu_4b(Q4_GRID_PARAM, const bfloat* __restrict__ x,
+Q4_KERNEL_BOUNDS(128, 6) moe_grouped_gate_up_swiglu_4b(Q4_GRID_PARAM, const bfloat* __restrict__ x,
                                         const uint* __restrict__ expert_offsets, const uint* __restrict__ sorted_slots,
                                         const uchar* __restrict__ gate_w, const bfloat* __restrict__ gate_s,
                                         const bfloat* __restrict__ gate_b, const uchar* __restrict__ up_w,
@@ -1658,18 +1567,7 @@ Q4_KERNEL_BOUNDS(128, 8) moe_grouped_gate_up_swiglu_4b(Q4_GRID_PARAM, const bflo
                                           inter_out, p, threadgroup_position_in_grid());
 }
 
-Q4_KERNEL_BOUNDS(128, 6) moe_grouped_gate_up_tc_4b(Q4_GRID_PARAM, const bfloat* __restrict__ x,
-                                        const uint* __restrict__ expert_offsets, const uint* __restrict__ sorted_slots,
-                                        const uchar* __restrict__ gate_w, const bfloat* __restrict__ gate_s,
-                                        const bfloat* __restrict__ gate_b, const uchar* __restrict__ up_w,
-                                        const bfloat* __restrict__ up_s, const bfloat* __restrict__ up_b,
-                                        bfloat* __restrict__ inter_out, const moe_detail::MoeParams p) {
-    (void)q4_threads_per_grid;
-    moe_detail::grouped_gate_up_tc_4b(x, expert_offsets, sorted_slots, gate_w, gate_s, gate_b, up_w, up_s, up_b,
-                                      inter_out, p, threadgroup_position_in_grid());
-}
-
-Q4_KERNEL_BOUNDS(128, 8) moe_grouped_down_4b(Q4_GRID_PARAM, const bfloat* __restrict__ inter, const uint* __restrict__ expert_offsets,
+Q4_KERNEL_BOUNDS(128, 6) moe_grouped_down_4b(Q4_GRID_PARAM, const bfloat* __restrict__ inter, const uint* __restrict__ expert_offsets,
                               const uint* __restrict__ sorted_slots, const float* __restrict__ top_weights,
                               const uchar* __restrict__ down_w, const bfloat* __restrict__ down_s,
                               const bfloat* __restrict__ down_b, bfloat* __restrict__ expert_out,
@@ -1677,16 +1575,6 @@ Q4_KERNEL_BOUNDS(128, 8) moe_grouped_down_4b(Q4_GRID_PARAM, const bfloat* __rest
     (void)q4_threads_per_grid;  // dispatch_threadgroups: every thread is inside the grid
     moe_detail::grouped_down_4b(inter, expert_offsets, sorted_slots, top_weights, down_w, down_s, down_b, expert_out, p,
                                 threadgroup_position_in_grid());
-}
-
-Q4_KERNEL_BOUNDS(128, 6) moe_grouped_down_tc_4b(Q4_GRID_PARAM, const bfloat* __restrict__ inter, const uint* __restrict__ expert_offsets,
-                              const uint* __restrict__ sorted_slots, const float* __restrict__ top_weights,
-                              const uchar* __restrict__ down_w, const bfloat* __restrict__ down_s,
-                              const bfloat* __restrict__ down_b, bfloat* __restrict__ expert_out,
-                              const moe_detail::MoeParams p) {
-    (void)q4_threads_per_grid;
-    moe_detail::grouped_down_tc_4b(inter, expert_offsets, sorted_slots, top_weights, down_w, down_s, down_b, expert_out,
-                                   p, threadgroup_position_in_grid());
 }
 
 Q4_KERNEL moe_combine_shared_native(Q4_GRID_PARAM, const bfloat* __restrict__ expert_out,
