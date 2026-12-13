@@ -263,25 +263,49 @@ __device__ __forceinline__ void qmm_small_m_impl(const bfloat* __restrict__ x, c
                 const q4q::Raw raw = q4q::load_raw<BITS, CW>(rptr.w + byte);
                 const float sc = q4q::ldg_bf16(rptr.s + g_idx);
                 const float bi = q4q::ldg_bf16(rptr.b + g_idx);
-                for (uint m = 0u; m < m_cnt; ++m) {
-                    const q4q::XBf16 xm{x + static_cast<size_t>(m0 + m) * static_cast<size_t>(K)};
-                    float dot = 0.0f;
-                    float xs = 0.0f;
+                if (m_cnt <= 8u) {
 #pragma unroll
-                    for (uint s8 = 0u; s8 < CW / 8u; ++s8) {
-                        float xv[8];
-                        xs += xm.load8(k_idx + s8 * 8u, xv);
-                        dot += q4q::dot8_raw<BITS>(raw, s8, xv);
+                    for (uint m = 0u; m < 8u; ++m) {
+                        if (m < m_cnt) {
+                            const q4q::XBf16 xm{x + static_cast<size_t>(m0 + m) * static_cast<size_t>(K)};
+                            float dot = 0.0f;
+                            float xs = 0.0f;
+#pragma unroll
+                            for (uint s8 = 0u; s8 < CW / 8u; ++s8) {
+                                float xv[8];
+                                xs += xm.load8(k_idx + s8 * 8u, xv);
+                                dot += q4q::dot8_raw<BITS>(raw, s8, xv);
+                            }
+                            acc[m] += fmaf(dot, sc, xs * bi);
+                        }
                     }
-                    acc[m] += fmaf(dot, sc, xs * bi);
+                } else {
+#pragma unroll
+                    for (uint m = 0u; m < 16u; ++m) {
+                        if (m < m_cnt) {
+                            const q4q::XBf16 xm{x + static_cast<size_t>(m0 + m) * static_cast<size_t>(K)};
+                            float dot = 0.0f;
+                            float xs = 0.0f;
+#pragma unroll
+                            for (uint s8 = 0u; s8 < CW / 8u; ++s8) {
+                                float xv[8];
+                                xs += xm.load8(k_idx + s8 * 8u, xv);
+                                dot += q4q::dot8_raw<BITS>(raw, s8, xv);
+                            }
+                            acc[m] += fmaf(dot, sc, xs * bi);
+                        }
+                    }
                 }
             }
         }
 
-        for (uint m = 0u; m < m_cnt; ++m) {
-            const float total = q4q::subgroup_sum<32>(acc[m]);
-            if (lane == 0u) {
-                y[static_cast<size_t>(m0 + m) * static_cast<size_t>(p.N) + row] = bfloat(total);
+#pragma unroll
+        for (uint m = 0u; m < 16u; ++m) {
+            if (m < m_cnt) {
+                const float total = q4q::subgroup_sum<32>(acc[m]);
+                if (lane == 0u) {
+                    y[static_cast<size_t>(m0 + m) * static_cast<size_t>(p.N) + row] = bfloat(total);
+                }
             }
         }
     }
@@ -333,33 +357,60 @@ __device__ __forceinline__ void qmm_splitk_small_m_impl(
                 const q4q::Raw raw = q4q::load_raw<BITS, CW>(rptr.w + byte);
                 const float sc = q4q::ldg_bf16(rptr.s + g_idx);
                 const float bi = q4q::ldg_bf16(rptr.b + g_idx);
-                for (uint m = 0u; m < m_cnt; ++m) {
-                    const q4q::XBf16 xm{x + static_cast<size_t>(m0 + m) * static_cast<size_t>(K)};
-                    float dot = 0.0f;
-                    float xs = 0.0f;
+                if (m_cnt <= 8u) {
 #pragma unroll
-                    for (uint s8 = 0u; s8 < CW / 8u; ++s8) {
-                        float xv[8];
-                        xs += xm.load8(k_idx + s8 * 8u, xv);
-                        dot += q4q::dot8_raw<BITS>(raw, s8, xv);
+                    for (uint m = 0u; m < 8u; ++m) {
+                        if (m < m_cnt) {
+                            const q4q::XBf16 xm{x + static_cast<size_t>(m0 + m) * static_cast<size_t>(K)};
+                            float dot = 0.0f;
+                            float xs = 0.0f;
+#pragma unroll
+                            for (uint s8 = 0u; s8 < CW / 8u; ++s8) {
+                                float xv[8];
+                                xs += xm.load8(k_idx + s8 * 8u, xv);
+                                dot += q4q::dot8_raw<BITS>(raw, s8, xv);
+                            }
+                            acc[m] += fmaf(dot, sc, xs * bi);
+                        }
                     }
-                    acc[m] += fmaf(dot, sc, xs * bi);
+                } else {
+#pragma unroll
+                    for (uint m = 0u; m < 16u; ++m) {
+                        if (m < m_cnt) {
+                            const q4q::XBf16 xm{x + static_cast<size_t>(m0 + m) * static_cast<size_t>(K)};
+                            float dot = 0.0f;
+                            float xs = 0.0f;
+#pragma unroll
+                            for (uint s8 = 0u; s8 < CW / 8u; ++s8) {
+                                float xv[8];
+                                xs += xm.load8(k_idx + s8 * 8u, xv);
+                                dot += q4q::dot8_raw<BITS>(raw, s8, xv);
+                            }
+                            acc[m] += fmaf(dot, sc, xs * bi);
+                        }
+                    }
                 }
             }
         }
 
-        for (uint m = 0u; m < m_cnt; ++m) {
-            const float total = q4q::subgroup_sum<32>(acc[m]);
-            if (lane == 0u) {
-                partial[m][warp] = total;
+#pragma unroll
+        for (uint m = 0u; m < 16u; ++m) {
+            if (m < m_cnt) {
+                const float total = q4q::subgroup_sum<32>(acc[m]);
+                if (lane == 0u) {
+                    partial[m][warp] = total;
+                }
             }
         }
         threadgroup_barrier_all();
         if (warp == 0u) {
-            for (uint m = 0u; m < m_cnt; ++m) {
-                const float sum = simd_sum(lane < warps ? partial[m][lane] : 0.0f);
-                if (lane == 0u) {
-                    y[static_cast<size_t>(m0 + m) * static_cast<size_t>(p.N) + row] = bfloat(sum);
+#pragma unroll
+            for (uint m = 0u; m < 16u; ++m) {
+                if (m < m_cnt) {
+                    const float sum = simd_sum(lane < warps ? partial[m][lane] : 0.0f);
+                    if (lane == 0u) {
+                        y[static_cast<size_t>(m0 + m) * static_cast<size_t>(p.N) + row] = bfloat(sum);
+                    }
                 }
             }
         }

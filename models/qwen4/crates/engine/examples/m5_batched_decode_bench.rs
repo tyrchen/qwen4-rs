@@ -24,6 +24,30 @@ const PROMPTS: &[&str] = &[
      engines.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
     "<|im_start|>user\nCompare Apple Metal 4 NAX matrix units with NVIDIA Ampere Tensor Cores for \
      quantized LLM decoding.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nDescribe how Raft achieves consensus during leader election and log \
+     replication.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nWrite a short Python snippet to parse a CSV file and compute column \
+     averages.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nWhat are the trade-offs between LSM-trees and B+ trees for write-heavy \
+     workloads?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nSummarize the causes and mitigations of HTTP/2 rapid reset denial of \
+     service attacks.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nExplain how copy-on-write snapshots work in APFS and ZFS \
+     filesystems.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nGive three practical tips for profiling memory bandwidth bottlenecks on \
+     GPUs.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nHow does TLS 1.3 reduce handshake latency compared to TLS \
+     1.2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nWrite an SQL query using window functions to rank top three sales per \
+     region.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nExplain the role of rotary positional embeddings in modern transformer \
+     architectures.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nWhy does continuous batching improve LLM serving throughput over static \
+     batching?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nCompare mutexes, read-write locks, and lock-free atomic ring buffers in \
+     Rust.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nOutline the steps a Linux kernel takes when handling a page \
+     fault.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
 ];
 
 fn prefill_and_first_token(
@@ -202,10 +226,15 @@ fn main() -> Result<()> {
         let per_user_tps = (steps as f64) / elapsed;
         let agg_tps = ((b * steps) as f64) / elapsed;
 
-        // Check parity against solo B=1 reference across all B slots (first `parity_steps` tokens)
+        // Check parity against solo B=1 reference across all B slots (step 1 + first
+        // `parity_steps`)
+        let mut step1_diffs = 0usize;
         let mut mismatches = 0usize;
         for (slot_idx, hist) in history.iter().enumerate() {
             let pid = slot_idx % refs.len();
+            if hist.get(1) != refs[pid].get(1) {
+                step1_diffs += 1;
+            }
             for step_i in 0..=parity_steps {
                 if hist.get(step_i) != refs[pid].get(step_i) {
                     mismatches += 1;
@@ -214,7 +243,12 @@ fn main() -> Result<()> {
         }
         println!(
             " batch={b:<2} | {ms_per_step:6.2} ms/step | per-user={per_user_tps:6.1} tok/s | \
-             aggregate={agg_tps:7.1} tok/s | parity_16={}",
+             aggregate={agg_tps:7.1} tok/s | step1={} | parity_16={}",
+            if step1_diffs == 0 {
+                "EXACT".to_owned()
+            } else {
+                format!("{step1_diffs}_DIFF")
+            },
             if mismatches == 0 {
                 "EXACT".to_owned()
             } else {

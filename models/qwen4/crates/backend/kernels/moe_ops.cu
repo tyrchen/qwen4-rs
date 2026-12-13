@@ -662,7 +662,7 @@ __device__ __forceinline__ void grouped_gate_up_swiglu_4b(
     const uint lane = thread_index_in_simdgroup();
     const uint sg_idx = simdgroup_index_in_threadgroup();
     const uint tid = sg_idx * 32u + lane;
-    const uint n_block = tgid.x * GROUPED_BN;
+    const uint col = tgid.x * 4u + sg_idx;
     const uint K = p.D;
     const uint g_shift = ctz(p.G);
     const size_t expert_row_base = static_cast<size_t>(expert) * static_cast<size_t>(p.I);
@@ -676,11 +676,7 @@ __device__ __forceinline__ void grouped_gate_up_swiglu_4b(
         }
         threadgroup_barrier_all();
 
-        for (uint r = sg_idx; r < GROUPED_BN; r += 4u) {
-            const uint col = n_block + r;
-            if (col >= p.I) {
-                break;
-            }
+        if (col < p.I) {
             const size_t w_row_idx = expert_row_base + static_cast<size_t>(col);
             const q4q::Row g_row = q4q::row_of<4>(gate_w, gate_s, gate_b, w_row_idx, K, g_shift);
             const q4q::Row u_row = q4q::row_of<4>(up_w, up_s, up_b, w_row_idx, K, g_shift);
@@ -777,7 +773,7 @@ __device__ __forceinline__ void grouped_down_4b(
     const uint tid = sg_idx * 32u + lane;
     const uint hw_idx = tid >> 4;   // 0..7 (8 half-warps per block)
     const uint sl = lane & 15u;     // 0..15 lane within half-warp
-    const uint n_block = tgid.x * GROUPED_BN;
+    const uint col = tgid.x * 8u + hw_idx;
     const uint K = p.I;
     const uint g_shift = ctz(p.G);
     const size_t expert_row_base = static_cast<size_t>(expert) * static_cast<size_t>(p.D);
@@ -791,11 +787,7 @@ __device__ __forceinline__ void grouped_down_4b(
         }
         threadgroup_barrier_all();
 
-        for (uint r = hw_idx; r < GROUPED_BN; r += 8u) {
-            const uint col = n_block + r;
-            if (col >= p.D) {
-                break;
-            }
+        if (col < p.D) {
             const q4q::Row d_row =
                 q4q::row_of<4>(down_w, down_s, down_b, expert_row_base + static_cast<size_t>(col), K, g_shift);
 

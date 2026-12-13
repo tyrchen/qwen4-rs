@@ -43,6 +43,12 @@ pub struct LaunchTuning {
     /// Maximum output width `N` for `qmm_splitk_small_m` (`0` disables; `512` on wide CUDA GPUs
     /// covers `hc.down` N=260 and `shared_gate` N=1 across all `M >= 5`).
     pub splitk_small_m_max_n: u32,
+    /// Output rows per threadgroup for `moe_grouped_gate_up_swiglu_4b` (`64` on Metal NAX, `4` on
+    /// CUDA register-resident warp-per-row grouped MoE).
+    pub grouped_moe_gate_up_bn: u32,
+    /// Output rows per threadgroup for `moe_grouped_down_4b` (`64` on Metal NAX, `8` on CUDA
+    /// register-resident half-warp-per-row grouped MoE).
+    pub grouped_moe_down_bn: u32,
 }
 
 /// Output rows each SIMD group computes in Qwen4's warp-per-rows decode kernels.
@@ -121,6 +127,8 @@ mod metal_impl {
             tiled_qmm_min_n: 0,
             small_m_nr: 2,
             splitk_small_m_max_n: 0,
+            grouped_moe_gate_up_bn: 64,
+            grouped_moe_down_bn: 64,
         }
     }
 
@@ -224,6 +232,8 @@ mod cuda_impl {
                 tiled_qmm_min_n: 4096,
                 small_m_nr: 1,
                 splitk_small_m_max_n: 512,
+                grouped_moe_gate_up_bn: 4,
+                grouped_moe_down_bn: 8,
             }
         }
     }

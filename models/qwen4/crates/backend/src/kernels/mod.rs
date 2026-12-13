@@ -1530,8 +1530,9 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_buffer(8, up_b)?;
         batch.set_buffer(9, inter_buf)?;
         batch.set_bytes(10, &params)?;
+        let gu_bn = self.quant.tuning().grouped_moe_gate_up_bn.max(1) as usize;
         batch.dispatch_threadgroups(
-            ((params.i as usize).div_ceil(64), 1, params.e as usize),
+            ((params.i as usize).div_ceil(gu_bn), 1, params.e as usize),
             (32, 4, 1),
         )?;
         batch.barrier()?;
@@ -1547,8 +1548,9 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_buffer(6, down_b)?;
         batch.set_buffer(7, expert_out_buf)?;
         batch.set_bytes(8, &params)?;
+        let dn_bn = self.quant.tuning().grouped_moe_down_bn.max(1) as usize;
         batch.dispatch_threadgroups(
-            ((params.d as usize).div_ceil(64), 1, params.e as usize),
+            ((params.d as usize).div_ceil(dn_bn), 1, params.e as usize),
             (32, 4, 1),
         )?;
         batch.barrier()?;
