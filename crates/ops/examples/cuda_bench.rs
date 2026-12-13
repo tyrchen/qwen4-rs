@@ -46,8 +46,12 @@ fn main() {
 
     // 1. BF16 GEMV (decode shape: M=1, K=4096, N=4096 & K=2048, N=12288)
     for &(k, n) in &[(2048usize, 2048usize), (4096, 4096), (2048, 12288)] {
-        let x_bf: Vec<u16> = (0..k).map(|i| bf16::from_f32(((i % 17) as f32 - 8.0) * 0.05).to_bits()).collect();
-        let w_bf: Vec<u16> = (0..n * k).map(|i| bf16::from_f32(((i % 13) as f32 - 6.0) * 0.03).to_bits()).collect();
+        let x_bf: Vec<u16> = (0..k)
+            .map(|i| bf16::from_f32(((i % 17) as f32 - 8.0) * 0.05).to_bits())
+            .collect();
+        let w_bf: Vec<u16> = (0..n * k)
+            .map(|i| bf16::from_f32(((i % 13) as f32 - 6.0) * 0.03).to_bits())
+            .collect();
         let x = rt.buffer_from_slice(&x_bf).unwrap();
         let w = rt.buffer_from_slice(&w_bf).unwrap();
         let y = rt.alloc_buffer(n * 2).unwrap();
@@ -56,14 +60,18 @@ fn main() {
         // Warmup
         for _ in 0..10 {
             let b = rt.begin_batch().unwrap();
-            bf16_ops.linear_bf16(&b, x.as_slice(), &w, None, y.as_slice(), 1, k, n, true).unwrap();
+            bf16_ops
+                .linear_bf16(&b, x.as_slice(), &w, None, y.as_slice(), 1, k, n, true)
+                .unwrap();
             b.commit_and_wait().unwrap();
         }
         let iters = 200;
         let t0 = Instant::now();
         let b = rt.begin_batch().unwrap();
         for _ in 0..iters {
-            bf16_ops.linear_bf16(&b, x.as_slice(), &w, None, y.as_slice(), 1, k, n, true).unwrap();
+            bf16_ops
+                .linear_bf16(&b, x.as_slice(), &w, None, y.as_slice(), 1, k, n, true)
+                .unwrap();
         }
         b.commit_and_wait().unwrap();
         let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
@@ -73,21 +81,29 @@ fn main() {
     }
 
     // 2. BF16 GEMM (prefill/vision/DiT shapes)
-    for &(m, k, n) in &[(512usize, 2048usize, 2048usize), (1024, 2048, 4096), (2048, 4096, 4096)] {
+    for &(m, k, n) in &[
+        (512usize, 2048usize, 2048usize),
+        (1024, 2048, 4096),
+        (2048, 4096, 4096),
+    ] {
         let x = rt.alloc_buffer(m * k * 2).unwrap();
         let w = rt.alloc_buffer(n * k * 2).unwrap();
         let y = rt.alloc_buffer(m * n * 2).unwrap();
         let _res = wire(&[&x, &w, &y]);
         for _ in 0..5 {
             let b = rt.begin_batch().unwrap();
-            bf16_ops.linear_bf16(&b, x.as_slice(), &w, None, y.as_slice(), m, k, n, true).unwrap();
+            bf16_ops
+                .linear_bf16(&b, x.as_slice(), &w, None, y.as_slice(), m, k, n, true)
+                .unwrap();
             b.commit_and_wait().unwrap();
         }
         let iters = 50;
         let t0 = Instant::now();
         let b = rt.begin_batch().unwrap();
         for _ in 0..iters {
-            bf16_ops.linear_bf16(&b, x.as_slice(), &w, None, y.as_slice(), m, k, n, true).unwrap();
+            bf16_ops
+                .linear_bf16(&b, x.as_slice(), &w, None, y.as_slice(), m, k, n, true)
+                .unwrap();
         }
         b.commit_and_wait().unwrap();
         let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
@@ -110,31 +126,94 @@ fn main() {
         // M=1 QMV
         for _ in 0..10 {
             let b = rt.begin_batch().unwrap();
-            bf16_ops.linear_affine_quantized(&b, x.subslice(0, k * 2).unwrap(), &wq, &sc, &zr, None, y.subslice(0, n * 2).unwrap(), 1, k, n, gs, bits).unwrap();
+            bf16_ops
+                .linear_affine_quantized(
+                    &b,
+                    x.subslice(0, k * 2).unwrap(),
+                    &wq,
+                    &sc,
+                    &zr,
+                    None,
+                    y.subslice(0, n * 2).unwrap(),
+                    1,
+                    k,
+                    n,
+                    gs,
+                    bits,
+                )
+                .unwrap();
             b.commit_and_wait().unwrap();
         }
         let iters = 200;
         let t0 = Instant::now();
         let b = rt.begin_batch().unwrap();
         for _ in 0..iters {
-            bf16_ops.linear_affine_quantized(&b, x.subslice(0, k * 2).unwrap(), &wq, &sc, &zr, None, y.subslice(0, n * 2).unwrap(), 1, k, n, gs, bits).unwrap();
+            bf16_ops
+                .linear_affine_quantized(
+                    &b,
+                    x.subslice(0, k * 2).unwrap(),
+                    &wq,
+                    &sc,
+                    &zr,
+                    None,
+                    y.subslice(0, n * 2).unwrap(),
+                    1,
+                    k,
+                    n,
+                    gs,
+                    bits,
+                )
+                .unwrap();
         }
         b.commit_and_wait().unwrap();
         let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
         let bytes = (n * packed_k + n * ng * 4 + k * 2 + n * 2) as f64;
-        println!("qmv_{bits}b     M=1    K={k:<5} N={n:<5} : {us:7.2} us | {:7.1} GB/s", bytes / (us * 1e3));
+        println!(
+            "qmv_{bits}b     M=1    K={k:<5} N={n:<5} : {us:7.2} us | {:7.1} GB/s",
+            bytes / (us * 1e3)
+        );
 
         // M=512 QMM
         for _ in 0..5 {
             let b = rt.begin_batch().unwrap();
-            bf16_ops.linear_affine_quantized(&b, x.as_slice(), &wq, &sc, &zr, None, y.as_slice(), 512, k, n, gs, bits).unwrap();
+            bf16_ops
+                .linear_affine_quantized(
+                    &b,
+                    x.as_slice(),
+                    &wq,
+                    &sc,
+                    &zr,
+                    None,
+                    y.as_slice(),
+                    512,
+                    k,
+                    n,
+                    gs,
+                    bits,
+                )
+                .unwrap();
             b.commit_and_wait().unwrap();
         }
         let iters = 50;
         let t0 = Instant::now();
         let b = rt.begin_batch().unwrap();
         for _ in 0..iters {
-            bf16_ops.linear_affine_quantized(&b, x.as_slice(), &wq, &sc, &zr, None, y.as_slice(), 512, k, n, gs, bits).unwrap();
+            bf16_ops
+                .linear_affine_quantized(
+                    &b,
+                    x.as_slice(),
+                    &wq,
+                    &sc,
+                    &zr,
+                    None,
+                    y.as_slice(),
+                    512,
+                    k,
+                    n,
+                    gs,
+                    bits,
+                )
+                .unwrap();
         }
         b.commit_and_wait().unwrap();
         let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
@@ -187,11 +266,18 @@ fn main() {
         b.commit_and_wait().unwrap();
         let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
         let bytes = (n * k + k + n) as f64 * 4.0;
-        println!("f32_gemv   M=1    K={k:<5} N={n:<5} : {us:7.2} us | {:7.1} GB/s", bytes / (us * 1e3));
+        println!(
+            "f32_gemv   M=1    K={k:<5} N={n:<5} : {us:7.2} us | {:7.1} GB/s",
+            bytes / (us * 1e3)
+        );
 
         // f32_gemm_nax (64x64x16 register-blocked exact IEEE FP32)
         let f32_pso = f32_ops.f32_gemm_nax().unwrap_or_else(|| f32_ops.f32_gemm());
-        let f32_tile = if f32_ops.f32_gemm_nax().is_some() { 64 } else { 32 };
+        let f32_tile = if f32_ops.f32_gemm_nax().is_some() {
+            64
+        } else {
+            32
+        };
         for _ in 0..5 {
             let b = rt.begin_batch().unwrap();
             b.set_pipeline(f32_pso);
@@ -236,19 +322,26 @@ fn main() {
         let _res = wire(&[&x, &w, &y]);
         for _ in 0..10 {
             let b = rt.begin_batch().unwrap();
-            bf16_ops.rmsnorm_bf16(&b, x.as_slice(), &w, y.as_slice(), rows, d, 1e-6).unwrap();
+            bf16_ops
+                .rmsnorm_bf16(&b, x.as_slice(), &w, y.as_slice(), rows, d, 1e-6)
+                .unwrap();
             b.commit_and_wait().unwrap();
         }
         let iters = 200;
         let t0 = Instant::now();
         let b = rt.begin_batch().unwrap();
         for _ in 0..iters {
-            bf16_ops.rmsnorm_bf16(&b, x.as_slice(), &w, y.as_slice(), rows, d, 1e-6).unwrap();
+            bf16_ops
+                .rmsnorm_bf16(&b, x.as_slice(), &w, y.as_slice(), rows, d, 1e-6)
+                .unwrap();
         }
         b.commit_and_wait().unwrap();
         let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
         let bytes = (2 * rows * d + d) as f64 * 2.0;
-        println!("rmsnorm    R={rows:<4} D={d:<5}         : {us:7.2} us | {:7.1} GB/s", bytes / (us * 1e3));
+        println!(
+            "rmsnorm    R={rows:<4} D={d:<5}         : {us:7.2} us | {:7.1} GB/s",
+            bytes / (us * 1e3)
+        );
     }
 
     let _ = Placement::Device;

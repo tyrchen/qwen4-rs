@@ -923,7 +923,8 @@ mod tests {
                     let got = bf16::from_bits(y_out[r * n + c]).to_f32();
                     assert!(
                         (got - ref_val).abs() < 6e-2,
-                        "CUDA BF16 GEMM ({m}x{k}x{n}) mismatch at ({r},{c}): got={got} ref={ref_val}"
+                        "CUDA BF16 GEMM ({m}x{k}x{n}) mismatch at ({r},{c}): got={got} \
+                         ref={ref_val}"
                     );
                 }
             }
@@ -997,7 +998,8 @@ mod tests {
                         let tol = 0.15 + ref_val.abs() * 0.02;
                         assert!(
                             (got - ref_val).abs() < tol,
-                            "CUDA Q{bits} ({m}x{k}x{n}) mismatch at ({r},{c}): got={got} ref={ref_val}"
+                            "CUDA Q{bits} ({m}x{k}x{n}) mismatch at ({r},{c}): got={got} \
+                             ref={ref_val}"
                         );
                     }
                 }

@@ -1,9 +1,7 @@
 //! Portable pure-Rust WSOLA + resampling time-stretch/pitch-shift fallback for non-macOS hosts
 //! (e.g. Linux CUDA servers) where Apple `AudioToolbox.framework` is unavailable.
 
-use crate::{
-    AuTimePitchError, MAX_PITCH_SEMITONES, MAX_SPEED, MIN_PITCH_SEMITONES, MIN_SPEED,
-};
+use crate::{AuTimePitchError, MAX_PITCH_SEMITONES, MAX_SPEED, MIN_PITCH_SEMITONES, MIN_SPEED};
 
 /// Portable time-scale and pitch-shift processor for non-macOS hosts.
 #[derive(Debug)]
@@ -136,9 +134,7 @@ fn wsola_stretch(input: &[f32], target_len: usize, sample_rate: u32) -> Vec<f32>
     }
 
     let hann: Vec<f32> = (0..win)
-        .map(|i| {
-            0.5 - 0.5 * (2.0 * std::f32::consts::PI * (i as f32) / (win as f32)).cos()
-        })
+        .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * (i as f32) / (win as f32)).cos())
         .collect();
 
     let mut out = vec![0.0_f32; target_len + win];
