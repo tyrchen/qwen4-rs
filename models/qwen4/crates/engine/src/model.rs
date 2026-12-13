@@ -4913,6 +4913,31 @@ pub(crate) fn encode_hc_block<'a, B: Backend>(
         batch.barrier()?;
         return Ok(h_view);
     }
+    if pipes.can_fuse_hc_up_post_mix_tc(
+        norm_p.s,
+        norm_p.hc,
+        norm_p.d,
+        lowrank,
+        hc.up.bits,
+        hc.up.group_size,
+    ) {
+        pipes.hc_up_post_mix_tc(
+            batch,
+            hc_down_v,
+            normed_v,
+            hc.up.as_view(),
+            mixed_v,
+            inject_out_v,
+            norm_p.s,
+            norm_p.hc,
+            norm_p.d,
+            lowrank,
+            hc.down.out_dim,
+            hc.emit_inject,
+        )?;
+        batch.barrier()?;
+        return Ok(h_view);
+    }
     let mix_p = HcMixParams {
         s: norm_p.s,
         hc: norm_p.hc,
