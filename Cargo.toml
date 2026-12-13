@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/*", "models/qwen4/crates/*", "apps/*"]
-exclude = ["vendors", "apps/web"]
+exclude = ["vendors", "apps/studio"]
 resolver = "3"
 
 [workspace.package]
@@ -60,6 +60,8 @@ tensa-core = { version = "0.1.0", path = "crates/core" }
 tensa-cuda = { version = "0.1.0", path = "crates/cuda" }
 tensa-metal = { version = "0.1.0", path = "crates/metal" }
 tensa-metal-build = { version = "0.1.0", path = "crates/metal-build" }
+tensa-runtime = { version = "0.1.0", path = "crates/runtime" }
+tensa-server = { version = "0.1.0", path = "crates/server" }
 
 # qwen4 model crates (preserve crates.io package names & independent versions)
 qwen4-rs-backend = { version = "0.5.5", path = "models/qwen4/crates/backend" }

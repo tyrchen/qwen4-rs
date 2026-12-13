@@ -1,0 +1,34 @@
+[package]
+name = "tensa-server"
+description = "Unified HTTP/SSE/UDS API server and runtime control plane for tensa (OpenAI/Anthropic compatible + multimodal jobs, artifacts, and model lifecycle)"
+categories = ["web-programming::http-server", "science"]
+keywords = ["tensa", "server", "api", "sse", "inference"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[dependencies]
+axum.workspace = true
+futures-util.workspace = true
+mime_guess.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tensa-core.workspace = true
+tensa-runtime.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "net", "signal"] }
+tower-http.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+tempfile = "3.27.0"
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

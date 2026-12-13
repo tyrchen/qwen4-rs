@@ -2803,6 +2803,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "qwen4-rs-backend",
+ "qwen4-rs-engine",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tensa",
+ "tensa-core",
+ "tensa-runtime",
+ "tensa-server",
+ "tokio",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "tensa-conformance"
 version = "0.1.0"
 dependencies = [
@@ -2850,6 +2871,42 @@ dependencies = [
 [[package]]
 name = "tensa-metal-build"
 version = "0.1.0"
+
+[[package]]
+name = "tensa-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "tensa-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "futures-util",
+ "mime_guess",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-runtime",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tower-http 0.7.1",
+ "tracing",
+]
 
 [[package]]
 name = "thiserror"
