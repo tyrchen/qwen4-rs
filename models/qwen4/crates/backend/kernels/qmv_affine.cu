@@ -231,21 +231,21 @@ __device__ __forceinline__ void qmm_fixed_m_impl(const bfloat* __restrict__ x, c
 }
 
 // Generic small-M / narrow-N kernel on CUDA (NR = 1 row/warp -> N/4 blocks, saturating 108-SM
-// GPUs for N = 1024..2048 across M = 5..32). Processes M in chunks of 16 so weights are read once
-// per 16 tokens while keeping accumulators register-resident.
+// GPUs for N = 1024..2048 across M = 5..32). Uses 128-bit q4q::load_raw __ldg chunks so weights
+// are read once per 16 tokens in exact q4q summation order.
 template <int BITS>
 __device__ __forceinline__ void qmm_small_m_impl(const bfloat* __restrict__ x, const uchar* __restrict__ w_q,
                                                  const bfloat* __restrict__ scales, const bfloat* __restrict__ biases,
                                                  bfloat* __restrict__ y, const QuantParams& p, uint lane, uint sg_id) {
+    constexpr uint CW = q4q::DefaultCw<BITS>::value;
+    constexpr uint STEP = 32u * CW;
     const uint row = sg_id;
     if (row >= p.N) {
         return;
     }
     const uint K = p.K;
     const uint g_shift = group_shift(p.G);
-    const uint n_groups = K >> g_shift;
-    RowPtrs<BITS> rptr;
-    rptr.init(w_q, scales, biases, p, row, n_groups);
+    const q4q::Row rptr = q4q::row_of<BITS>(w_q, scales, biases, row, K, g_shift);
 
     for (uint m0 = 0u; m0 < p.M; m0 += 16u) {
         const uint m_cnt = min(16u, p.M - m0);
@@ -255,40 +255,31 @@ __device__ __forceinline__ void qmm_small_m_impl(const bfloat* __restrict__ x, c
             acc[m] = 0.0f;
         }
 
-        for (uint k_base = 0u; k_base < K; k_base += 256u) {
-            const uint k_idx = k_base + lane * 8u;
+        for (uint kb = 0u; kb < K; kb += STEP) {
+            const uint k_idx = kb + lane * CW;
             if (k_idx < K) {
                 const uint g_idx = k_idx >> g_shift;
-                float wv[8];
-                load_8_weights<BITS>(rptr.w, k_idx, wv);
-                const float sc = rptr.s[g_idx];
-                const float bi = rptr.b[g_idx];
-                if (m_cnt <= 8u) {
+                const size_t byte = (static_cast<size_t>(k_idx) * static_cast<size_t>(BITS)) >> 3;
+                const q4q::Raw raw = q4q::load_raw<BITS, CW>(rptr.w + byte);
+                const float sc = q4q::ldg_bf16(rptr.s + g_idx);
+                const float bi = q4q::ldg_bf16(rptr.b + g_idx);
+                for (uint m = 0u; m < m_cnt; ++m) {
+                    const q4q::XBf16 xm{x + static_cast<size_t>(m0 + m) * static_cast<size_t>(K)};
+                    float dot = 0.0f;
+                    float xs = 0.0f;
 #pragma unroll
-                    for (uint m = 0u; m < 8u; ++m) {
-                        if (m < m_cnt) {
-                            float xv[8];
-                            load_x8(x + static_cast<size_t>(m0 + m) * static_cast<size_t>(K) + k_idx, xv);
-                            const float xs = sum8(xv);
-                            acc[m] = fmaf(dot8_ilp(wv, xv), sc, fmaf(xs, bi, acc[m]));
-                        }
+                    for (uint s8 = 0u; s8 < CW / 8u; ++s8) {
+                        float xv[8];
+                        xs += xm.load8(k_idx + s8 * 8u, xv);
+                        dot += q4q::dot8_raw<BITS>(raw, s8, xv);
                     }
-                } else {
-#pragma unroll
-                    for (uint m = 0u; m < 16u; ++m) {
-                        if (m < m_cnt) {
-                            float xv[8];
-                            load_x8(x + static_cast<size_t>(m0 + m) * static_cast<size_t>(K) + k_idx, xv);
-                            const float xs = sum8(xv);
-                            acc[m] = fmaf(dot8_ilp(wv, xv), sc, fmaf(xs, bi, acc[m]));
-                        }
-                    }
+                    acc[m] += fmaf(dot, sc, xs * bi);
                 }
             }
         }
 
         for (uint m = 0u; m < m_cnt; ++m) {
-            const float total = simd_sum(acc[m]);
+            const float total = q4q::subgroup_sum<32>(acc[m]);
             if (lane == 0u) {
                 y[static_cast<size_t>(m0 + m) * static_cast<size_t>(p.N) + row] = bfloat(total);
             }
@@ -297,8 +288,8 @@ __device__ __forceinline__ void qmm_small_m_impl(const bfloat* __restrict__ x, c
 }
 
 // Split-K small-M / ultra-narrow-N kernel (N <= 512, e.g. hc.down N=260 K=8192 and shared_gate
-// N=1 K=2048): one block per output row, `blockDim.y` warps split K evenly and read weights once
-// across up to 16 batch tokens per pass.
+// N=1 K=2048): one block per output row, `blockDim.y` warps split K evenly using 128-bit
+// q4q::load_raw __ldg chunks in exact q4q summation order.
 template <int BITS>
 __device__ __forceinline__ void qmm_splitk_small_m_impl(
     const bfloat* __restrict__ x,
@@ -312,18 +303,18 @@ __device__ __forceinline__ void qmm_splitk_small_m_impl(
     if (row >= p.N) {
         return;
     }
+    constexpr uint CW = q4q::DefaultCw<BITS>::value;
+    constexpr uint STEP = 32u * CW;
     __shared__ float partial[16][32];
     const uint warps = blockDim.y;
     const uint warp = threadIdx.y;
     const uint lane = threadIdx.x;
     const uint K = p.K;
     const uint g_shift = group_shift(p.G);
-    const uint n_groups = K >> g_shift;
     const uint k_len = K / warps;
     const uint k0 = warp * k_len;
 
-    RowPtrs<BITS> rptr;
-    rptr.init(w_q, scales, biases, p, row, n_groups);
+    const q4q::Row rptr = q4q::row_of<BITS>(w_q, scales, biases, row, K, g_shift);
 
     for (uint m0 = 0u; m0 < p.M; m0 += 16u) {
         const uint m_cnt = min(16u, p.M - m0);
@@ -333,40 +324,32 @@ __device__ __forceinline__ void qmm_splitk_small_m_impl(
             acc[m] = 0.0f;
         }
 
-        for (uint k_rel = 0u; k_rel < k_len; k_rel += 256u) {
-            const uint k_idx = k0 + k_rel + lane * 8u;
-            if (k_rel + lane * 8u < k_len && k_idx < K) {
+        for (uint k_rel = 0u; k_rel < k_len; k_rel += STEP) {
+            const uint k_off = k_rel + lane * CW;
+            if (k_off < k_len) {
+                const uint k_idx = k0 + k_off;
                 const uint g_idx = k_idx >> g_shift;
-                float wv[8];
-                load_8_weights<BITS>(rptr.w, k_idx, wv);
-                const float sc = rptr.s[g_idx];
-                const float bi = rptr.b[g_idx];
-                if (m_cnt <= 8u) {
+                const size_t byte = (static_cast<size_t>(k_idx) * static_cast<size_t>(BITS)) >> 3;
+                const q4q::Raw raw = q4q::load_raw<BITS, CW>(rptr.w + byte);
+                const float sc = q4q::ldg_bf16(rptr.s + g_idx);
+                const float bi = q4q::ldg_bf16(rptr.b + g_idx);
+                for (uint m = 0u; m < m_cnt; ++m) {
+                    const q4q::XBf16 xm{x + static_cast<size_t>(m0 + m) * static_cast<size_t>(K)};
+                    float dot = 0.0f;
+                    float xs = 0.0f;
 #pragma unroll
-                    for (uint m = 0u; m < 8u; ++m) {
-                        if (m < m_cnt) {
-                            float xv[8];
-                            load_x8(x + static_cast<size_t>(m0 + m) * static_cast<size_t>(K) + k_idx, xv);
-                            const float xs = sum8(xv);
-                            acc[m] = fmaf(dot8_ilp(wv, xv), sc, fmaf(xs, bi, acc[m]));
-                        }
+                    for (uint s8 = 0u; s8 < CW / 8u; ++s8) {
+                        float xv[8];
+                        xs += xm.load8(k_idx + s8 * 8u, xv);
+                        dot += q4q::dot8_raw<BITS>(raw, s8, xv);
                     }
-                } else {
-#pragma unroll
-                    for (uint m = 0u; m < 16u; ++m) {
-                        if (m < m_cnt) {
-                            float xv[8];
-                            load_x8(x + static_cast<size_t>(m0 + m) * static_cast<size_t>(K) + k_idx, xv);
-                            const float xs = sum8(xv);
-                            acc[m] = fmaf(dot8_ilp(wv, xv), sc, fmaf(xs, bi, acc[m]));
-                        }
-                    }
+                    acc[m] += fmaf(dot, sc, xs * bi);
                 }
             }
         }
 
         for (uint m = 0u; m < m_cnt; ++m) {
-            const float total = simd_sum(acc[m]);
+            const float total = q4q::subgroup_sum<32>(acc[m]);
             if (lane == 0u) {
                 partial[m][warp] = total;
             }
@@ -417,6 +400,49 @@ __device__ __forceinline__ uint4 dequant_8_bf16_u4(
         q4_f32x2_to_bf16x2(fmaf(wv[4], sc, bi), fmaf(wv[5], sc, bi)),
         q4_f32x2_to_bf16x2(fmaf(wv[6], sc, bi), fmaf(wv[7], sc, bi))
     );
+}
+
+template <int BITS>
+__device__ __forceinline__ void dequant_16_bf16_u4x2(
+    const uchar* w_row,
+    uint k_idx,
+    float sc,
+    float bi,
+    uint4& out0,
+    uint4& out1
+) {
+    if constexpr (BITS == 8) {
+        const uint4 p = __ldg(reinterpret_cast<const uint4*>(w_row + k_idx));
+        out0 = make_uint4(
+            q4_f32x2_to_bf16x2(fmaf(float(p.x & 0xffu), sc, bi), fmaf(float((p.x >> 8) & 0xffu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((p.x >> 16) & 0xffu), sc, bi), fmaf(float(p.x >> 24), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float(p.y & 0xffu), sc, bi), fmaf(float((p.y >> 8) & 0xffu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((p.y >> 16) & 0xffu), sc, bi), fmaf(float(p.y >> 24), sc, bi))
+        );
+        out1 = make_uint4(
+            q4_f32x2_to_bf16x2(fmaf(float(p.z & 0xffu), sc, bi), fmaf(float((p.z >> 8) & 0xffu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((p.z >> 16) & 0xffu), sc, bi), fmaf(float(p.z >> 24), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float(p.w & 0xffu), sc, bi), fmaf(float((p.w >> 8) & 0xffu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((p.w >> 16) & 0xffu), sc, bi), fmaf(float(p.w >> 24), sc, bi))
+        );
+    } else if constexpr (BITS == 4) {
+        const uint2 p = __ldg(reinterpret_cast<const uint2*>(w_row + (k_idx >> 1)));
+        out0 = make_uint4(
+            q4_f32x2_to_bf16x2(fmaf(float(p.x & 0xfu), sc, bi), fmaf(float((p.x >> 4) & 0xfu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((p.x >> 8) & 0xfu), sc, bi), fmaf(float((p.x >> 12) & 0xfu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((p.x >> 16) & 0xfu), sc, bi), fmaf(float((p.x >> 20) & 0xfu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((p.x >> 24) & 0xfu), sc, bi), fmaf(float(p.x >> 28), sc, bi))
+        );
+        out1 = make_uint4(
+            q4_f32x2_to_bf16x2(fmaf(float(p.y & 0xfu), sc, bi), fmaf(float((p.y >> 4) & 0xfu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((p.y >> 8) & 0xfu), sc, bi), fmaf(float((p.y >> 12) & 0xfu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((p.y >> 16) & 0xfu), sc, bi), fmaf(float((p.y >> 20) & 0xfu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((p.y >> 24) & 0xfu), sc, bi), fmaf(float(p.y >> 28), sc, bi))
+        );
+    } else {
+        out0 = dequant_8_bf16_u4<BITS>(w_row, k_idx, sc, bi);
+        out1 = dequant_8_bf16_u4<BITS>(w_row, k_idx + 8u, sc, bi);
+    }
 }
 
 __device__ __forceinline__ void load_a_u4_checked(
@@ -527,10 +553,12 @@ __device__ __forceinline__ void qmm_tiled_sm80_impl(
             const uint gk_b = k_base + (b_half << 4);
             if (b_valid && gk_b < K) {
                 const uint g_idx = gk_b >> g_shift;
-                const float sc = b_sr[g_idx];
-                const float bi = b_br[g_idx];
-                sB[qmm_swizzle_c4(b_row, b_c4_0)] = dequant_8_bf16_u4<BITS>(b_wr, gk_b, sc, bi);
-                sB[qmm_swizzle_c4(b_row, b_c4_1)] = dequant_8_bf16_u4<BITS>(b_wr, gk_b + 8u, sc, bi);
+                const float sc = q4q::ldg_bf16(b_sr + g_idx);
+                const float bi = q4q::ldg_bf16(b_br + g_idx);
+                uint4 q0, q1;
+                dequant_16_bf16_u4x2<BITS>(b_wr, gk_b, sc, bi, q0, q1);
+                sB[qmm_swizzle_c4(b_row, b_c4_0)] = q0;
+                sB[qmm_swizzle_c4(b_row, b_c4_1)] = q1;
             } else {
                 sB[qmm_swizzle_c4(b_row, b_c4_0)] = make_uint4(0u, 0u, 0u, 0u);
                 sB[qmm_swizzle_c4(b_row, b_c4_1)] = make_uint4(0u, 0u, 0u, 0u);
@@ -626,10 +654,12 @@ __device__ __forceinline__ void qmm_tiled_sm80_impl(
         const uint gk_b = k_base + (b_half << 4);
         if (b_valid && gk_b < K) {
             const uint g_idx = gk_b >> g_shift;
-            const float sc = b_sr[g_idx];
-            const float bi = b_br[g_idx];
-            sB[qmm_swizzle_c4(b_row, b_c4_0)] = dequant_8_bf16_u4<BITS>(b_wr, gk_b, sc, bi);
-            sB[qmm_swizzle_c4(b_row, b_c4_1)] = dequant_8_bf16_u4<BITS>(b_wr, gk_b + 8u, sc, bi);
+            const float sc = q4q::ldg_bf16(b_sr + g_idx);
+            const float bi = q4q::ldg_bf16(b_br + g_idx);
+            uint4 q0, q1;
+            dequant_16_bf16_u4x2<BITS>(b_wr, gk_b, sc, bi, q0, q1);
+            sB[qmm_swizzle_c4(b_row, b_c4_0)] = q0;
+            sB[qmm_swizzle_c4(b_row, b_c4_1)] = q1;
         } else {
             sB[qmm_swizzle_c4(b_row, b_c4_0)] = make_uint4(0u, 0u, 0u, 0u);
             sB[qmm_swizzle_c4(b_row, b_c4_1)] = make_uint4(0u, 0u, 0u, 0u);
@@ -888,19 +918,19 @@ __device__ __forceinline__ void qmm_tiled_impl(const bfloat* __restrict__ x, con
     QMV_AFFINE_WARP_KERNEL(qmm_m2_##BITS##b, qmv_detail::qmm_fixed_m_impl<BITS, 2, 4>)             \
     QMV_AFFINE_WARP_KERNEL(qmm_m3_##BITS##b, qmv_detail::qmm_fixed_m_impl<BITS, 3, 4>)             \
     QMV_AFFINE_WARP_KERNEL(qmm_m4_##BITS##b, qmv_detail::qmm_fixed_m_impl<BITS, 4, 2>)             \
-    QMV_AFFINE_WARP_KERNEL(qmm_small_m_##BITS##b, qmv_detail::qmm_small_m_impl<BITS>)              \
+    QMV_AFFINE_BOUNDED_KERNEL(qmm_small_m_##BITS##b, qmv_detail::qmm_small_m_impl<BITS>)           \
     /* dispatch_threadgroups launches: every thread is inside the Metal grid. */                   \
     QMV_AFFINE_SPLITK_KERNEL(qmv_splitk_##BITS##b, BITS, 1)                                        \
     QMV_AFFINE_SPLITK_KERNEL(qmm_splitk_m2_##BITS##b, BITS, 2)                                     \
     QMV_AFFINE_SPLITK_KERNEL(qmm_splitk_m3_##BITS##b, BITS, 3)                                     \
     QMV_AFFINE_SPLITK_KERNEL(qmm_splitk_m4_##BITS##b, BITS, 4)                                     \
-    Q4_KERNEL qmm_splitk_small_m_##BITS##b(QMV_AFFINE_ARGS) {                                      \
+    Q4_KERNEL_BOUNDS(128, 8) qmm_splitk_small_m_##BITS##b(QMV_AFFINE_ARGS) {                       \
         qmv_detail::qmm_splitk_small_m_impl<BITS>(x, w_q, scales, biases, y, p,                    \
                                                   threadgroup_position_in_grid().x);               \
     }                                                                                              \
-    Q4_KERNEL qmm_tiled_##BITS##b(QMV_AFFINE_ARGS) {                                               \
+    Q4_KERNEL_BOUNDS(128, 6) qmm_tiled_##BITS##b(QMV_AFFINE_ARGS) {                                \
         qmv_detail::qmm_tiled_impl<BITS>(x, w_q, scales, biases, y, p,                             \
-                                         threadgroup_position_in_grid());                         \
+                                         threadgroup_position_in_grid());                          \
     }
 
 QMV_AFFINE_DEFINE_KERNELS(8)

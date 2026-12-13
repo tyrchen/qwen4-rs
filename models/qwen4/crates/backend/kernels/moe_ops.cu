@@ -635,17 +635,19 @@ __device__ __forceinline__ void tile_dot_16(const ushort* as, const ushort* bs, 
     }
 }
 
-// 5b. Expert-grouped gate + up + SwiGLU for prefill. Blocks (ceil(I/64), 1, E), TG (32, 4, 1).
-// Each warp owns a 16-token x 32-row quadrant of the 32 x 64 tile; one output row per lane.
+// 5b. Expert-grouped 4-bit gate + up + SwiGLU: reads each active expert's gate & up rows ONCE
+// into registers (128-bit uint4 __ldg) and multiplies across every token routed to that expert.
+// Zero shared-memory matrix tiles, zero inner-loop barriers, 100% FP32 accumulation (bit-exact
+// with single-token decode). Grid: (ceil(I/64), 1, E), Block: (32, 4, 1).
 __device__ __forceinline__ void grouped_gate_up_swiglu_4b(
     const bfloat* __restrict__ x, const uint* __restrict__ expert_offsets, const uint* __restrict__ sorted_slots,
     const uchar* __restrict__ gate_w, const bfloat* __restrict__ gate_s, const bfloat* __restrict__ gate_b,
     const uchar* __restrict__ up_w, const bfloat* __restrict__ up_s, const bfloat* __restrict__ up_b,
     bfloat* __restrict__ inter_out, const MoeParams& p, const uint3 tgid) {
-    __shared__ __align__(16) ushort as[GROUPED_TM * GROUPED_STRIDE];
-    __shared__ __align__(16) ushort bs[GROUPED_BN * GROUPED_STRIDE];
-    __shared__ uint tok_ids[GROUPED_TM];
-    __shared__ uint slot_ids[GROUPED_TM];
+    constexpr uint CHUNK_SLOTS = 64u;
+    constexpr uint CW = q4q::DefaultCw<4>::value;  // 32 weights = 16 bytes
+    __shared__ uint s_slots[CHUNK_SLOTS];
+    __shared__ uint s_toks[CHUNK_SLOTS];
 
     const uint expert = tgid.z;
     if (expert >= p.E) {
@@ -659,85 +661,106 @@ __device__ __forceinline__ void grouped_gate_up_swiglu_4b(
 
     const uint lane = thread_index_in_simdgroup();
     const uint sg_idx = simdgroup_index_in_threadgroup();
+    const uint tid = sg_idx * 32u + lane;
     const uint n_block = tgid.x * GROUPED_BN;
-    const uint tid = sg_idx * 32 + lane;
-    const uint sg_m = (sg_idx >> 1) * 16;
-    const uint sg_n = (sg_idx & 1) * 32;
     const uint K = p.D;
-    const uint G = p.G;
-    const uint n_groups = K / G;
-    const size_t row_bytes = static_cast<size_t>(K) >> 1;
-    const size_t expert_w_off = static_cast<size_t>(expert) * p.I * row_bytes;
-    const size_t expert_sb_off = static_cast<size_t>(expert) * p.I * n_groups;
+    const uint g_shift = ctz(p.G);
+    const size_t expert_row_base = static_cast<size_t>(expert) * static_cast<size_t>(p.I);
 
-    const uchar* gw_base = gate_w + expert_w_off;
-    const bfloat* gs_base = gate_s + expert_sb_off;
-    const bfloat* gb_base = gate_b + expert_sb_off;
-    const uchar* uw_base = up_w + expert_w_off;
-    const bfloat* us_base = up_s + expert_sb_off;
-    const bfloat* ub_base = up_b + expert_sb_off;
-
-    for (uint m0 = start; m0 < end; m0 += GROUPED_TM) {
-        const uint cnt = min(GROUPED_TM, end - m0);
+    for (uint m0 = start; m0 < end; m0 += CHUNK_SLOTS) {
+        const uint cnt = min(CHUNK_SLOTS, end - m0);
         if (tid < cnt) {
             const uint slot = sorted_slots[m0 + tid];
-            slot_ids[tid] = slot;
-            tok_ids[tid] = slot / p.top_k;
+            s_slots[tid] = slot;
+            s_toks[tid] = slot / p.top_k;
         }
         threadgroup_barrier_all();
-        const bool sg_active = sg_m < cnt;
-        const uint m_cnt = sg_active ? min(16u, cnt - sg_m) : 0u;
-        const uint bn_local = sg_n + lane;
 
-        float g_fb[16];
-        float u_fb[16];
-#pragma unroll
-        for (uint t = 0; t < 16; ++t) {
-            g_fb[t] = 0.0f;
-            u_fb[t] = 0.0f;
-        }
-
-        for (uint k_base = 0; k_base < K; k_base += GROUPED_BK) {
-            load_a_tile_32x64(x, tok_ids, cnt, K, k_base, tid, as);
-            load_b_tile_64x64_4b(gw_base, gs_base, gb_base, n_block, p.I, k_base, K, n_groups, G, row_bytes, tid, bs);
-            threadgroup_barrier_all();
-            if (sg_active) {
-                tile_dot_16(as, bs, sg_m, bn_local, m_cnt, g_fb);
+        for (uint r = sg_idx; r < GROUPED_BN; r += 4u) {
+            const uint col = n_block + r;
+            if (col >= p.I) {
+                break;
             }
-            threadgroup_barrier_all();
+            const size_t w_row_idx = expert_row_base + static_cast<size_t>(col);
+            const q4q::Row g_row = q4q::row_of<4>(gate_w, gate_s, gate_b, w_row_idx, K, g_shift);
+            const q4q::Row u_row = q4q::row_of<4>(up_w, up_s, up_b, w_row_idx, K, g_shift);
 
-            load_b_tile_64x64_4b(uw_base, us_base, ub_base, n_block, p.I, k_base, K, n_groups, G, row_bytes, tid, bs);
-            threadgroup_barrier_all();
-            if (sg_active) {
-                tile_dot_16(as, bs, sg_m, bn_local, m_cnt, u_fb);
-            }
-            threadgroup_barrier_all();
-        }
+            if (K == 2048u) {
+                // Fast path: entire K = 2048 row fits in 2 x 16-byte chunks per lane (4 uint4 loads).
+                const uint k0 = lane * CW;
+                const uint k1 = k0 + 1024u;
+                const uint g0 = k0 >> g_shift;
+                const uint g1 = k1 >> g_shift;
+                const size_t b0 = static_cast<size_t>(k0) >> 1;
+                const size_t b1 = static_cast<size_t>(k1) >> 1;
 
-        const uint col = n_block + bn_local;
-        if (sg_active && col < p.I) {
+                const q4q::Raw gr0 = q4q::load_raw<4, CW>(g_row.w + b0);
+                const q4q::Raw gr1 = q4q::load_raw<4, CW>(g_row.w + b1);
+                const q4q::Raw ur0 = q4q::load_raw<4, CW>(u_row.w + b0);
+                const q4q::Raw ur1 = q4q::load_raw<4, CW>(u_row.w + b1);
+                const float gs0 = q4q::ldg_bf16(g_row.s + g0);
+                const float gb0 = q4q::ldg_bf16(g_row.b + g0);
+                const float gs1 = q4q::ldg_bf16(g_row.s + g1);
+                const float gb1 = q4q::ldg_bf16(g_row.b + g1);
+                const float us0 = q4q::ldg_bf16(u_row.s + g0);
+                const float ub0 = q4q::ldg_bf16(u_row.b + g0);
+                const float us1 = q4q::ldg_bf16(u_row.s + g1);
+                const float ub1 = q4q::ldg_bf16(u_row.b + g1);
+
+                for (uint t = 0u; t < cnt; ++t) {
+                    const q4q::XBf16 xt{x + static_cast<size_t>(s_toks[t]) * 2048u};
+                    float gd0 = 0.0f, ud0 = 0.0f, xs0 = 0.0f;
 #pragma unroll
-            for (uint t = 0; t < 16; ++t) {
-                if (t < m_cnt) {
-                    inter_out[static_cast<size_t>(slot_ids[sg_m + t]) * p.I + col] = bfloat(q4_silu(g_fb[t]) * u_fb[t]);
+                    for (uint s8 = 0u; s8 < 4u; ++s8) {
+                        float xv[8];
+                        xs0 += xt.load8(k0 + s8 * 8u, xv);
+                        gd0 += q4q::dot8_raw<4>(gr0, s8, xv);
+                        ud0 += q4q::dot8_raw<4>(ur0, s8, xv);
+                    }
+                    float gd1 = 0.0f, ud1 = 0.0f, xs1 = 0.0f;
+#pragma unroll
+                    for (uint s8 = 0u; s8 < 4u; ++s8) {
+                        float xv[8];
+                        xs1 += xt.load8(k1 + s8 * 8u, xv);
+                        gd1 += q4q::dot8_raw<4>(gr1, s8, xv);
+                        ud1 += q4q::dot8_raw<4>(ur1, s8, xv);
+                    }
+                    const float gv = q4q::subgroup_sum<32>(fmaf(gd0, gs0, xs0 * gb0) + fmaf(gd1, gs1, xs1 * gb1));
+                    const float uv = q4q::subgroup_sum<32>(fmaf(ud0, us0, xs0 * ub0) + fmaf(ud1, us1, xs1 * ub1));
+                    if (lane == 0u) {
+                        inter_out[static_cast<size_t>(s_slots[t]) * p.I + col] = bfloat(q4_silu(gv) * uv);
+                    }
+                }
+            } else {
+                const q4q::Row rows[2] = {g_row, u_row};
+                for (uint t = 0u; t < cnt; ++t) {
+                    float acc[2] = {0.0f, 0.0f};
+                    q4q::rows_dot<4, CW, 2, 2, 32>(rows, q4q::XBf16{x + static_cast<size_t>(s_toks[t]) * K}, K,
+                                                   g_shift, lane, acc);
+                    const float gv = q4q::subgroup_sum<32>(acc[0]);
+                    const float uv = q4q::subgroup_sum<32>(acc[1]);
+                    if (lane == 0u) {
+                        inter_out[static_cast<size_t>(s_slots[t]) * p.I + col] = bfloat(q4_silu(gv) * uv);
+                    }
                 }
             }
         }
-        // slot_ids / tok_ids are rewritten by the next token tile.
         threadgroup_barrier_all();
     }
 }
 
-// 5c. Expert-grouped down_proj for prefill, scaled by the routing weight.
-// Blocks (ceil(D/64), 1, E), TG (32, 4, 1).
+// 5c. Expert-grouped 4-bit down_proj scaled by routing weight: half-warp (16 lanes) per output row
+// loads the entire I = 512 row in ONE 16-byte uint4 __ldg and multiplies across all routed slots.
+// Grid: (ceil(D/64), 1, E), Block: (32, 4, 1) = 8 half-warps x 8 rows = 64 output cols.
 __device__ __forceinline__ void grouped_down_4b(
     const bfloat* __restrict__ inter, const uint* __restrict__ expert_offsets, const uint* __restrict__ sorted_slots,
     const float* __restrict__ top_weights, const uchar* __restrict__ down_w, const bfloat* __restrict__ down_s,
     const bfloat* __restrict__ down_b, bfloat* __restrict__ expert_out, const MoeParams& p, const uint3 tgid) {
-    __shared__ __align__(16) ushort as[GROUPED_TM * GROUPED_STRIDE];
-    __shared__ __align__(16) ushort bs[GROUPED_BN * GROUPED_STRIDE];
-    __shared__ uint slot_ids[GROUPED_TM];
-    __shared__ float slot_w[GROUPED_TM];
+    constexpr uint CHUNK_SLOTS = 64u;
+    constexpr uint CW = q4q::DefaultCw<4>::value;  // 32 weights = 16 bytes
+    constexpr uint LPR = 16u;
+    __shared__ uint s_slots[CHUNK_SLOTS];
+    __shared__ float s_w[CHUNK_SLOTS];
 
     const uint expert = tgid.z;
     if (expert >= p.E) {
@@ -751,59 +774,68 @@ __device__ __forceinline__ void grouped_down_4b(
 
     const uint lane = thread_index_in_simdgroup();
     const uint sg_idx = simdgroup_index_in_threadgroup();
+    const uint tid = sg_idx * 32u + lane;
+    const uint hw_idx = tid >> 4;   // 0..7 (8 half-warps per block)
+    const uint sl = lane & 15u;     // 0..15 lane within half-warp
     const uint n_block = tgid.x * GROUPED_BN;
-    const uint tid = sg_idx * 32 + lane;
-    const uint sg_m = (sg_idx >> 1) * 16;
-    const uint sg_n = (sg_idx & 1) * 32;
     const uint K = p.I;
-    const uint G = p.G;
-    const uint n_groups = K / G;
-    const size_t row_bytes = static_cast<size_t>(K) >> 1;
-    const size_t expert_w_off = static_cast<size_t>(expert) * p.D * row_bytes;
-    const size_t expert_sb_off = static_cast<size_t>(expert) * p.D * n_groups;
+    const uint g_shift = ctz(p.G);
+    const size_t expert_row_base = static_cast<size_t>(expert) * static_cast<size_t>(p.D);
 
-    const uchar* dw_base = down_w + expert_w_off;
-    const bfloat* ds_base = down_s + expert_sb_off;
-    const bfloat* db_base = down_b + expert_sb_off;
-
-    for (uint m0 = start; m0 < end; m0 += GROUPED_TM) {
-        const uint cnt = min(GROUPED_TM, end - m0);
+    for (uint m0 = start; m0 < end; m0 += CHUNK_SLOTS) {
+        const uint cnt = min(CHUNK_SLOTS, end - m0);
         if (tid < cnt) {
             const uint slot = sorted_slots[m0 + tid];
-            slot_ids[tid] = slot;
-            slot_w[tid] = top_weights[slot];
+            s_slots[tid] = slot;
+            s_w[tid] = top_weights[slot];
         }
         threadgroup_barrier_all();
-        const bool sg_active = sg_m < cnt;
-        const uint m_cnt = sg_active ? min(16u, cnt - sg_m) : 0u;
-        const uint bn_local = sg_n + lane;
 
-        float d_fb[16];
-#pragma unroll
-        for (uint t = 0; t < 16; ++t) {
-            d_fb[t] = 0.0f;
-        }
-
-        for (uint k_base = 0; k_base < K; k_base += GROUPED_BK) {
-            load_a_tile_32x64(inter, slot_ids, cnt, K, k_base, tid, as);
-            load_b_tile_64x64_4b(dw_base, ds_base, db_base, n_block, p.D, k_base, K, n_groups, G, row_bytes, tid, bs);
-            threadgroup_barrier_all();
-            if (sg_active) {
-                tile_dot_16(as, bs, sg_m, bn_local, m_cnt, d_fb);
+        for (uint r = hw_idx; r < GROUPED_BN; r += 8u) {
+            const uint col = n_block + r;
+            if (col >= p.D) {
+                break;
             }
-            threadgroup_barrier_all();
-        }
+            const q4q::Row d_row =
+                q4q::row_of<4>(down_w, down_s, down_b, expert_row_base + static_cast<size_t>(col), K, g_shift);
 
-        const uint col = n_block + bn_local;
-        if (sg_active && col < p.D) {
+            if (K == 512u) {
+                // Entire K = 512 row fits in ONE 16-byte uint4 load per half-warp lane!
+                const uint k0 = sl * CW;
+                const uint g0 = k0 >> g_shift;
+                const q4q::Raw dr = q4q::load_raw<4, CW>(d_row.w + (static_cast<size_t>(k0) >> 1));
+                const float ds = q4q::ldg_bf16(d_row.s + g0);
+                const float db = q4q::ldg_bf16(d_row.b + g0);
+
+                for (uint t = 0u; t < cnt; ++t) {
+                    const uint slot = s_slots[t];
+                    const q4q::XBf16 xt{inter + static_cast<size_t>(slot) * 512u};
+                    float dot = 0.0f, xs = 0.0f;
 #pragma unroll
-            for (uint t = 0; t < 16; ++t) {
-                if (t < m_cnt) {
-                    expert_out[static_cast<size_t>(slot_ids[sg_m + t]) * p.D + col] = bfloat(d_fb[t] * slot_w[sg_m + t]);
+                    for (uint s8 = 0u; s8 < 4u; ++s8) {
+                        float xv[8];
+                        xs += xt.load8(k0 + s8 * 8u, xv);
+                        dot += q4q::dot8_raw<4>(dr, s8, xv);
+                    }
+                    const float val = q4q::subgroup_sum<LPR>(fmaf(dot, ds, xs * db));
+                    if (sl == 0u) {
+                        expert_out[static_cast<size_t>(slot) * p.D + col] = bfloat(val * s_w[t]);
+                    }
+                }
+            } else {
+                const q4q::Row rows[1] = {d_row};
+                for (uint t = 0u; t < cnt; ++t) {
+                    const uint slot = s_slots[t];
+                    float acc[1] = {0.0f};
+                    q4q::rows_dot<4, CW, 1, 1, LPR>(rows, q4q::XBf16{inter + static_cast<size_t>(slot) * K}, K,
+                                                    g_shift, sl, acc);
+                    const float val = q4q::subgroup_sum<LPR>(acc[0]);
+                    if (sl == 0u) {
+                        expert_out[static_cast<size_t>(slot) * p.D + col] = bfloat(val * s_w[t]);
+                    }
                 }
             }
         }
-        // slot_ids / slot_w are rewritten by the next token tile.
         threadgroup_barrier_all();
     }
 }
@@ -1028,7 +1060,7 @@ Q4_KERNEL moe_bucket_sort_native(Q4_GRID_PARAM, const int* __restrict__ top_idx,
     moe_detail::bucket_sort(top_idx, expert_offsets, sorted_slots, p);
 }
 
-Q4_KERNEL moe_grouped_gate_up_swiglu_4b(Q4_GRID_PARAM, const bfloat* __restrict__ x,
+Q4_KERNEL_BOUNDS(128, 8) moe_grouped_gate_up_swiglu_4b(Q4_GRID_PARAM, const bfloat* __restrict__ x,
                                         const uint* __restrict__ expert_offsets, const uint* __restrict__ sorted_slots,
                                         const uchar* __restrict__ gate_w, const bfloat* __restrict__ gate_s,
                                         const bfloat* __restrict__ gate_b, const uchar* __restrict__ up_w,
@@ -1039,7 +1071,7 @@ Q4_KERNEL moe_grouped_gate_up_swiglu_4b(Q4_GRID_PARAM, const bfloat* __restrict_
                                           inter_out, p, threadgroup_position_in_grid());
 }
 
-Q4_KERNEL moe_grouped_down_4b(Q4_GRID_PARAM, const bfloat* __restrict__ inter, const uint* __restrict__ expert_offsets,
+Q4_KERNEL_BOUNDS(128, 8) moe_grouped_down_4b(Q4_GRID_PARAM, const bfloat* __restrict__ inter, const uint* __restrict__ expert_offsets,
                               const uint* __restrict__ sorted_slots, const float* __restrict__ top_weights,
                               const uchar* __restrict__ down_w, const bfloat* __restrict__ down_s,
                               const bfloat* __restrict__ down_b, bfloat* __restrict__ expert_out,

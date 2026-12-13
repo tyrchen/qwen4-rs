@@ -219,7 +219,7 @@ mod cuda_impl {
                 fuse_moe_router_topk: true,
                 fuse_moe_shared_down: true,
                 multiblock_argmax: true,
-                grouped_moe_min_s: 64,
+                grouped_moe_min_s: 8,
                 tiled_qmm_min_m: 5,
                 tiled_qmm_min_n: 4096,
                 small_m_nr: 1,
