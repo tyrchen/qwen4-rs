@@ -316,11 +316,61 @@ impl<B: Backend> Default for BatchedSlotSampling<'_, B> {
 
 /// Byte size of one `GdnSlotDesc` entry (`prev_conv`, `new_conv`, `rec_state`).
 const GDN_SLOT_DESC_BYTES: usize = 24;
+/// Byte size of one `GdnVerify2SlotDesc` entry (`rec_state`, `spec_state`).
+const GDN_VERIFY2_SLOT_DESC_BYTES: usize = 16;
 /// Byte size of one `QsaSlotDesc` entry (`k_cache`, `v_cache`, `pending_k`, `block_keys`,
 /// `offset`, `max_ctx`, `n_blocks`, `_pad`).
 const QSA_SLOT_DESC_BYTES: usize = 48;
 /// Byte size of one `PleSlotDesc` entry (`prev_tail`, `new_tail`, `prev_conv`, `new_conv`).
 const PLE_SLOT_DESC_BYTES: usize = 32;
+
+/// Per-slot outcome of one K=1 Batched MTP speculative decode cycle (`1` or `2` emitted tokens).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchedMtpSlotOutcome {
+    /// Emitted tokens in order (`emitted[..count as usize]`).
+    pub emitted: [u32; 2],
+    /// Number of emitted tokens (`1` on draft reject / stop boundary, `2` on draft accept).
+    pub count: u8,
+    /// Whether the speculative draft token matched the main model's prediction.
+    pub accepted_draft: bool,
+}
+
+impl BatchedMtpSlotOutcome {
+    /// Slice of emitted tokens (`len == 1` or `2`).
+    #[must_use]
+    pub fn tokens(&self) -> &[u32] {
+        &self.emitted[..usize::from(self.count).min(2)]
+    }
+}
+
+/// Lazily allocated GPU workspace for zero-copy pointer-swap `K = 1` Batched MTP (`B >= 2`):
+/// owns speculative per-slot GDN/PLE state buffers (swapped in O(1) on accept, zero-cost no-op on
+/// reject), `2 * max_batch` verify scratch, and mapped host pointer tables for 100% CUDA Graph
+/// execution.
+struct BatchedMtpWorkspace<B: Backend> {
+    verify_scratch: Scratch<B>,
+    draft_ids_buf: B::Buffer,
+    draft_out_buf: B::Buffer,
+    draft_h_in: B::Buffer,
+    prime_ids_buf: B::Buffer,
+    prime_h_in: B::Buffer,
+    verify_ids_buf: B::Buffer,
+    verify_out_buf: B::Buffer,
+    verify_h_out: B::Buffer,
+    spec_gdn_rec: Vec<Vec<B::Buffer>>,
+    spec_gdn_conv: Vec<Vec<B::Buffer>>,
+    spec_ple_conv: Vec<Vec<B::Buffer>>,
+    spec_ple_tail: Vec<Vec<B::Buffer>>,
+    slot_table: B::Buffer,
+    mtp_prime_qsa_off: usize,
+    mtp_draft_qsa_off: usize,
+    gdn_pre0_offs: Vec<usize>,
+    gdn_pre1_offs: Vec<usize>,
+    gdn_ver2_offs: Vec<usize>,
+    qsa_ver2_offs: Vec<usize>,
+    ple_ver0_offs: Vec<usize>,
+    ple_ver1_offs: Vec<usize>,
+}
 
 /// Reusable GPU scratch and host-visible I/O buffers for iteration-level continuous-batching
 /// decode steps (`B` concurrent sequences stepped together in one GPU command list).
@@ -340,6 +390,8 @@ pub struct BatchedDecodeWorkspace<B: Backend> {
     layer_slot_offs: Vec<usize>,
     /// Per-layer byte offset inside `slot_table` for PLE (`PleSlotDesc`, `usize::MAX` if none).
     ple_slot_offs: Vec<usize>,
+    /// Optional lazily allocated K=1 Batched MTP workspace (`max_s = 2 * max_batch`).
+    mtp: Option<BatchedMtpWorkspace<B>>,
     /// Provisioned maximum batch size (`scratch.max_s`).
     pub max_batch: u32,
     /// Provisioned maximum context length for sparse indexer scratch.
@@ -1355,6 +1407,7 @@ impl<B: Backend> Qwen4Model<B> {
             slot_table,
             layer_slot_offs,
             ple_slot_offs,
+            mtp: None,
             max_batch: cap,
             max_ctx,
         })
@@ -1453,6 +1506,1122 @@ impl<B: Backend> Qwen4Model<B> {
             sampled.push(ws.out_tok_buf.read_scalar::<u32>(i)?);
         }
         Ok(sampled)
+    }
+
+    /// Returns `true` when zero-copy pointer-swap `K = 1` Batched MTP speculative decoding can run
+    /// on all `caches` (requires embedded MTP head, SM80+ pointer-table batched kernels, `D ==
+    /// 128`, `B >= 2`, aligned `mtp_layer` + `last_h` on every cache, and dense QSA context `<=
+    /// indexer_budget`).
+    #[must_use]
+    pub fn can_batched_mtp(&self, caches: &[&mut ModelCache<B>]) -> bool {
+        let tc = &self.config.text_config;
+        if self.mtp.is_none()
+            || !self.pipes.has_batched_slot_tables()
+            || tc.linear_key_head_dim != 128
+            || caches.len() < 2
+        {
+            return false;
+        }
+        caches.iter().all(|c| {
+            let aligned_mtp = match c.mtp_layer.as_ref() {
+                Some(LayerCache::Qsa { offset, .. }) => {
+                    c.processed_tokens > 0 && *offset == c.processed_tokens - 1
+                }
+                _ => false,
+            };
+            aligned_mtp
+                && c.last_h.is_some()
+                && c.processed_tokens.saturating_add(2) <= tc.indexer_budget
+        })
+    }
+
+    /// Lazily allocates `ws.mtp` sized for `ws.max_batch` concurrent K=1 MTP slots.
+    fn ensure_batched_mtp_workspace(&self, ws: &mut BatchedDecodeWorkspace<B>) -> Result<()> {
+        if ws.mtp.is_some() {
+            return Ok(());
+        }
+        let tc = &self.config.text_config;
+        let cap = ws.max_batch;
+        let cap_usize = cap as usize;
+        let two_cap = cap.saturating_mul(2);
+        let two_cap_usize = two_cap as usize;
+        let hc_d = tc.hc_count.checked_mul(tc.hidden_size).ok_or_else(|| {
+            EngineError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
+        })?;
+        let hc_d_bytes = (hc_d as usize).saturating_mul(2);
+
+        let verify_scratch =
+            Scratch::for_batched_decode(&*self.ctx, tc, two_cap, ws.max_ctx, self.active_vocab())?;
+        let io_b = cap_usize.saturating_mul(4).max(16);
+        let io_2b = two_cap_usize.saturating_mul(4).max(16);
+        let draft_ids_buf = self.ctx.alloc_buffer(io_b, Placement::Host)?;
+        let draft_out_buf = self.ctx.alloc_buffer(io_b, Placement::Host)?;
+        let draft_h_in = self
+            .ctx
+            .alloc_buffer(cap_usize * hc_d_bytes, Placement::Device)?;
+        let prime_ids_buf = self.ctx.alloc_buffer(io_b, Placement::Host)?;
+        let prime_h_in = self
+            .ctx
+            .alloc_buffer(cap_usize * hc_d_bytes, Placement::Device)?;
+        let verify_ids_buf = self.ctx.alloc_buffer(io_2b, Placement::Host)?;
+        let verify_out_buf = self.ctx.alloc_buffer(io_2b, Placement::Host)?;
+        let verify_h_out = self
+            .ctx
+            .alloc_buffer(two_cap_usize * hc_d_bytes, Placement::Device)?;
+
+        let conv_dim =
+            (2 * tc.linear_num_key_heads + tc.linear_num_value_heads) * tc.linear_key_head_dim;
+        let gdn_conv_bytes =
+            ((tc.linear_conv_kernel_dim.saturating_sub(1)) as usize) * (conv_dim as usize) * 2;
+        let gdn_rec_bytes = (tc.linear_num_value_heads as usize)
+            * (tc.linear_key_head_dim as usize)
+            * (tc.linear_value_head_dim as usize)
+            * 4;
+        let ple_conv_slots =
+            ((tc.ple_conv_kernel_size.saturating_sub(1)) as usize).saturating_mul(tc.ngram_size);
+        let ple_conv_bytes = ple_conv_slots.saturating_mul(hc_d_bytes).max(64);
+        let ple_tail_bytes = tc.ngram_size.saturating_sub(1).saturating_mul(4).max(16);
+
+        let align64 = |n: usize| (n + 63) & !63;
+        let mut cursor = 0_usize;
+        let mtp_prime_qsa_off = cursor;
+        cursor += align64(cap_usize * QSA_SLOT_DESC_BYTES);
+        let mtp_draft_qsa_off = cursor;
+        cursor += align64(cap_usize * QSA_SLOT_DESC_BYTES);
+
+        let mut spec_gdn_rec = Vec::with_capacity(self.layers.len());
+        let mut spec_gdn_conv = Vec::with_capacity(self.layers.len());
+        let mut spec_ple_conv = Vec::with_capacity(self.layers.len());
+        let mut spec_ple_tail = Vec::with_capacity(self.layers.len());
+        let mut gdn_pre0_offs = Vec::with_capacity(self.layers.len());
+        let mut gdn_pre1_offs = Vec::with_capacity(self.layers.len());
+        let mut gdn_ver2_offs = Vec::with_capacity(self.layers.len());
+        let mut qsa_ver2_offs = Vec::with_capacity(self.layers.len());
+        let mut ple_ver0_offs = Vec::with_capacity(self.layers.len());
+        let mut ple_ver1_offs = Vec::with_capacity(self.layers.len());
+
+        for layer in &self.layers {
+            if layer.ple.is_some() {
+                let mut pc = Vec::with_capacity(cap_usize);
+                let mut pt = Vec::with_capacity(cap_usize);
+                for _ in 0..cap_usize {
+                    pc.push(
+                        self.ctx
+                            .alloc_zeroed_buffer(ple_conv_bytes, Placement::Device)?,
+                    );
+                    pt.push(
+                        self.ctx
+                            .alloc_zeroed_buffer(ple_tail_bytes, Placement::Device)?,
+                    );
+                }
+                spec_ple_conv.push(pc);
+                spec_ple_tail.push(pt);
+                ple_ver0_offs.push(cursor);
+                cursor += align64(cap_usize * PLE_SLOT_DESC_BYTES);
+                ple_ver1_offs.push(cursor);
+                cursor += align64(cap_usize * PLE_SLOT_DESC_BYTES);
+            } else {
+                spec_ple_conv.push(Vec::new());
+                spec_ple_tail.push(Vec::new());
+                ple_ver0_offs.push(usize::MAX);
+                ple_ver1_offs.push(usize::MAX);
+            }
+            match layer.mixer {
+                Mixer::Gdn(_) => {
+                    let mut recs = Vec::with_capacity(cap_usize);
+                    let mut convs = Vec::with_capacity(cap_usize);
+                    for _ in 0..cap_usize {
+                        recs.push(
+                            self.ctx
+                                .alloc_zeroed_buffer(gdn_rec_bytes, Placement::Device)?,
+                        );
+                        convs.push(
+                            self.ctx
+                                .alloc_zeroed_buffer(gdn_conv_bytes.max(64), Placement::Device)?,
+                        );
+                    }
+                    spec_gdn_rec.push(recs);
+                    spec_gdn_conv.push(convs);
+                    gdn_pre0_offs.push(cursor);
+                    cursor += align64(cap_usize * GDN_SLOT_DESC_BYTES);
+                    gdn_pre1_offs.push(cursor);
+                    cursor += align64(cap_usize * GDN_SLOT_DESC_BYTES);
+                    gdn_ver2_offs.push(cursor);
+                    cursor += align64(cap_usize * GDN_VERIFY2_SLOT_DESC_BYTES);
+                    qsa_ver2_offs.push(usize::MAX);
+                }
+                Mixer::Qsa(_) => {
+                    spec_gdn_rec.push(Vec::new());
+                    spec_gdn_conv.push(Vec::new());
+                    gdn_pre0_offs.push(usize::MAX);
+                    gdn_pre1_offs.push(usize::MAX);
+                    gdn_ver2_offs.push(usize::MAX);
+                    qsa_ver2_offs.push(cursor);
+                    cursor += align64(two_cap_usize * QSA_SLOT_DESC_BYTES);
+                }
+            }
+        }
+
+        let slot_table = self.ctx.alloc_buffer(cursor.max(64), Placement::Host)?;
+        ws.mtp = Some(BatchedMtpWorkspace {
+            verify_scratch,
+            draft_ids_buf,
+            draft_out_buf,
+            draft_h_in,
+            prime_ids_buf,
+            prime_h_in,
+            verify_ids_buf,
+            verify_out_buf,
+            verify_h_out,
+            spec_gdn_rec,
+            spec_gdn_conv,
+            spec_ple_conv,
+            spec_ple_tail,
+            slot_table,
+            mtp_prime_qsa_off,
+            mtp_draft_qsa_off,
+            gdn_pre0_offs,
+            gdn_pre1_offs,
+            gdn_ver2_offs,
+            qsa_ver2_offs,
+            ple_ver0_offs,
+            ple_ver1_offs,
+        });
+        Ok(())
+    }
+
+    /// Runs ONE lossless zero-copy pointer-swap `K = 1` Batched MTP speculative decode cycle
+    /// across `B` concurrent greedy sequences (`B >= 2`):
+    /// 1. **Batched 1-layer MTP Draft** (`S = B`, `~0.45 ms`): drafts 1 candidate token per slot.
+    /// 2. **Batched 40-layer Main Model Verify** (`S = 2 * B`, `[B accepted | B draft]` layout):
+    ///    reads each GDN `rec_state` ONCE, writes accepted state in-place and speculative state to
+    ///    `spec_gdn_rec` (100% CUDA Graph captured!).
+    /// 3. **Zero-Copy Commit**:
+    ///    - Accepted slots (`draft == pred_0`, not EOS, `max_accept >= 2`): O(1) pointer swap of
+    ///      `rec_state` / `conv_state` / `ple`, QSA `offset += 2`, emits `[draft, pred_1]`, primes
+    ///      `(h_0, draft)` into `cache.mtp_layer` (`< 0.08 ms`).
+    ///    - Rejected slots (or EOS / 1-token cap): zero rollback (accepted state already
+    ///      in-place!), QSA `offset += 1`, emits `[pred_0]`.
+    ///
+    /// Leaves every `cache` in exact aligned state (`mtp_layer.offset == processed_tokens - 1`,
+    /// `last_h` updated) so sessions can join, leave, or finish on any step with zero drift.
+    ///
+    /// # Errors
+    ///
+    /// Propagates invalid-input or GPU errors.
+    #[allow(clippy::too_many_lines)]
+    pub fn step_batched_mtp_decode(
+        &self,
+        cur_toks: &[i32],
+        eos_ids: &[u32],
+        max_accept: &[usize],
+        caches: &mut [&mut ModelCache<B>],
+        ws: &mut BatchedDecodeWorkspace<B>,
+    ) -> Result<Vec<BatchedMtpSlotOutcome>> {
+        let b = caches.len();
+        if b < 2 || cur_toks.len() != b || max_accept.len() != b {
+            return Err(EngineError::InvalidInput(format!(
+                "batched MTP decode length mismatch: b={b}, cur_toks={}, max_accept={}",
+                cur_toks.len(),
+                max_accept.len()
+            )));
+        }
+        let Some(mtp) = self.mtp.as_ref() else {
+            return Err(EngineError::InvalidInput(
+                "batched MTP requested on model without MTP head".to_owned(),
+            ));
+        };
+        let b_u32 = u32::try_from(b)
+            .map_err(|_| EngineError::InvalidInput(format!("batch size {b} overflows u32")))?;
+        let s2_u32 = b_u32.saturating_mul(2);
+        let tc = &self.config.text_config;
+        let hc = tc.hc_count;
+        let d = tc.hidden_size;
+        let hc_d = hc.checked_mul(d).ok_or_else(|| {
+            EngineError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
+        })?;
+        let d_bytes = (d as usize) * 2;
+        let hc_d_bytes = (hc_d as usize) * 2;
+        let r_idx = tc.indexer_compress_ratio.max(1);
+
+        let mut max_ctx_needed = ws.max_ctx;
+        for cache in caches.iter_mut() {
+            let need = cache.processed_tokens.saturating_add(4);
+            cache.ensure_capacity(&self.ctx, &self.pipes, tc, need)?;
+            max_ctx_needed = max_ctx_needed.max(cache.max_ctx);
+        }
+        self.ensure_batched_workspace(ws, b_u32, max_ctx_needed)?;
+        self.ensure_batched_mtp_workspace(ws)?;
+
+        let Some(mtp_ws) = ws.mtp.as_mut() else {
+            return Err(EngineError::InvalidInput(
+                "failed to initialize batched MTP workspace".to_owned(),
+            ));
+        };
+
+        let write_u64 = |dst: &mut [u8], off: usize, v: u64| {
+            dst[off..off + 8].copy_from_slice(&v.to_ne_bytes());
+        };
+        let write_u32 = |dst: &mut [u8], off: usize, v: u32| {
+            dst[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+        };
+
+        // -------------------------------------------------------------------
+        // 1. Batched 1-layer MTP Draft (`S = B`)
+        // -------------------------------------------------------------------
+        mtp_ws.draft_ids_buf.write_slice(cur_toks)?;
+        {
+            let bytes = mtp_ws.slot_table.as_mut_bytes()?;
+            for (slot_i, cache) in caches.iter().enumerate() {
+                let Some(LayerCache::Qsa {
+                    k_cache,
+                    v_cache,
+                    pending_k,
+                    block_keys,
+                    offset,
+                    max_ctx,
+                }) = cache.mtp_layer.as_ref()
+                else {
+                    return Err(EngineError::InvalidInput(
+                        "missing mtp_layer QSA cache on batched MTP slot".to_owned(),
+                    ));
+                };
+                let (Some(kc), Some(vc), Some(pk), Some(bk)) = (
+                    k_cache.view().gpu_address(),
+                    v_cache.view().gpu_address(),
+                    pending_k.view().gpu_address(),
+                    block_keys.view().gpu_address(),
+                ) else {
+                    return Err(EngineError::InvalidInput(
+                        "missing GPU addresses for batched MTP QSA cache".to_owned(),
+                    ));
+                };
+                let off = mtp_ws.mtp_draft_qsa_off + slot_i * QSA_SLOT_DESC_BYTES;
+                write_u64(bytes, off, kc);
+                write_u64(bytes, off + 8, vc);
+                write_u64(bytes, off + 16, pk);
+                write_u64(bytes, off + 24, bk);
+                write_u32(bytes, off + 32, *offset);
+                write_u32(bytes, off + 36, *max_ctx);
+                write_u32(bytes, off + 40, (*offset + 1) / r_idx);
+                write_u32(bytes, off + 44, 0);
+            }
+        }
+        {
+            let mut batch = self.ctx.begin_concurrent_batch(false)?;
+            for (slot_i, cache) in caches.iter().enumerate() {
+                let Some(last_h) = cache.last_h.as_ref() else {
+                    return Err(EngineError::InvalidInput(
+                        "missing last_h on batched MTP slot".to_owned(),
+                    ));
+                };
+                self.pipes.copy_bf16_slice(
+                    &mut batch,
+                    last_h.view(),
+                    mtp_ws.draft_h_in.view(),
+                    0,
+                    u32::try_from(slot_i).unwrap_or(0) * hc_d,
+                    hc_d,
+                )?;
+            }
+            batch.barrier()?;
+            let mtp_slots_v = mtp_ws
+                .slot_table
+                .slice(mtp_ws.mtp_draft_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
+            mtp.encode_batched_step(
+                &mut batch,
+                &self.pipes,
+                tc,
+                &self.embed,
+                mtp_ws.draft_h_in.view(),
+                mtp_ws.draft_ids_buf.view(),
+                b_u32,
+                mtp_slots_v,
+                &ws.scratch,
+                Some(mtp_ws.draft_out_buf.view()),
+            )?;
+            batch.commit_and_wait()?;
+        }
+        // Every slot's `mtp_layer` just consumed `(last_h, cur_tok)` at its current offset.
+        for cache in caches.iter_mut() {
+            if let Some(LayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut() {
+                *offset += 1;
+            }
+        }
+
+        let mut draft_toks = Vec::with_capacity(b);
+        let mut verify_ids = Vec::with_capacity(b * 2);
+        verify_ids.extend_from_slice(cur_toks);
+        for slot_i in 0..b {
+            let dt = mtp_ws.draft_out_buf.read_scalar::<u32>(slot_i)?;
+            draft_toks.push(dt);
+            verify_ids.push(i32::try_from(dt).unwrap_or(0));
+        }
+
+        // -------------------------------------------------------------------
+        // 2. Populate Verify Slot Table & Run 40-Layer Verify (`S = 2 * B`) Token layout:
+        //    `[cur_tok[0..B], draft_tok[0..B]]`
+        // -------------------------------------------------------------------
+        mtp_ws.verify_ids_buf.write_slice(&verify_ids)?;
+        {
+            let bytes = mtp_ws.slot_table.as_mut_bytes()?;
+            for (li, layer) in self.layers.iter().enumerate() {
+                if layer.ple.is_some() && mtp_ws.ple_ver0_offs[li] != usize::MAX {
+                    for (slot_i, cache) in caches.iter().enumerate() {
+                        let LayerCache::DeltaNet {
+                            ple_ngram_tail: Some(ple_nt),
+                            ple_conv_state: Some(ple_cs),
+                            ple_active,
+                            ..
+                        } = &cache.layers[li]
+                        else {
+                            return Err(EngineError::InvalidInput(
+                                "missing PLE cache on batched MTP verify".to_owned(),
+                            ));
+                        };
+                        let cur_p = *ple_active;
+                        let nxt_p = 1 - cur_p;
+                        let (
+                            Some(p_nt),
+                            Some(n_nt),
+                            Some(s_nt),
+                            Some(p_cs),
+                            Some(n_cs),
+                            Some(s_cs),
+                        ) = (
+                            ple_nt[cur_p].view().gpu_address(),
+                            ple_nt[nxt_p].view().gpu_address(),
+                            mtp_ws.spec_ple_tail[li][slot_i].view().gpu_address(),
+                            ple_cs[cur_p].view().gpu_address(),
+                            ple_cs[nxt_p].view().gpu_address(),
+                            mtp_ws.spec_ple_conv[li][slot_i].view().gpu_address(),
+                        )
+                        else {
+                            return Err(EngineError::InvalidInput(
+                                "missing GPU addresses for batched MTP PLE".to_owned(),
+                            ));
+                        };
+                        let off0 = mtp_ws.ple_ver0_offs[li] + slot_i * PLE_SLOT_DESC_BYTES;
+                        write_u64(bytes, off0, p_nt);
+                        write_u64(bytes, off0 + 8, n_nt);
+                        write_u64(bytes, off0 + 16, p_cs);
+                        write_u64(bytes, off0 + 24, n_cs);
+                        let off1 = mtp_ws.ple_ver1_offs[li] + slot_i * PLE_SLOT_DESC_BYTES;
+                        write_u64(bytes, off1, n_nt);
+                        write_u64(bytes, off1 + 8, s_nt);
+                        write_u64(bytes, off1 + 16, n_cs);
+                        write_u64(bytes, off1 + 24, s_cs);
+                    }
+                }
+                match &layer.mixer {
+                    Mixer::Gdn(_) => {
+                        for (slot_i, cache) in caches.iter().enumerate() {
+                            let LayerCache::DeltaNet {
+                                conv_state,
+                                conv_active,
+                                recurrent_state,
+                                ..
+                            } = &cache.layers[li]
+                            else {
+                                return Err(EngineError::InvalidInput(
+                                    "mismatched GDN cache on batched MTP verify".to_owned(),
+                                ));
+                            };
+                            let cur_c = *conv_active;
+                            let nxt_c = 1 - cur_c;
+                            let (Some(p_c), Some(n_c), Some(s_c), Some(rec), Some(spec_rec)) = (
+                                conv_state[cur_c].view().gpu_address(),
+                                conv_state[nxt_c].view().gpu_address(),
+                                mtp_ws.spec_gdn_conv[li][slot_i].view().gpu_address(),
+                                recurrent_state.view().gpu_address(),
+                                mtp_ws.spec_gdn_rec[li][slot_i].view().gpu_address(),
+                            ) else {
+                                return Err(EngineError::InvalidInput(
+                                    "missing GPU addresses for batched MTP GDN".to_owned(),
+                                ));
+                            };
+                            let off0 = mtp_ws.gdn_pre0_offs[li] + slot_i * GDN_SLOT_DESC_BYTES;
+                            write_u64(bytes, off0, p_c);
+                            write_u64(bytes, off0 + 8, n_c);
+                            write_u64(bytes, off0 + 16, rec);
+                            let off1 = mtp_ws.gdn_pre1_offs[li] + slot_i * GDN_SLOT_DESC_BYTES;
+                            write_u64(bytes, off1, n_c);
+                            write_u64(bytes, off1 + 8, s_c);
+                            write_u64(bytes, off1 + 16, spec_rec);
+                            let off2 =
+                                mtp_ws.gdn_ver2_offs[li] + slot_i * GDN_VERIFY2_SLOT_DESC_BYTES;
+                            write_u64(bytes, off2, rec);
+                            write_u64(bytes, off2 + 8, spec_rec);
+                        }
+                    }
+                    Mixer::Qsa(_) => {
+                        for (slot_i, cache) in caches.iter().enumerate() {
+                            let LayerCache::Qsa {
+                                k_cache,
+                                v_cache,
+                                pending_k,
+                                block_keys,
+                                offset,
+                                max_ctx,
+                            } = &cache.layers[li]
+                            else {
+                                return Err(EngineError::InvalidInput(
+                                    "mismatched QSA cache on batched MTP verify".to_owned(),
+                                ));
+                            };
+                            let (Some(kc), Some(vc), Some(pk), Some(bk)) = (
+                                k_cache.view().gpu_address(),
+                                v_cache.view().gpu_address(),
+                                pending_k.view().gpu_address(),
+                                block_keys.view().gpu_address(),
+                            ) else {
+                                return Err(EngineError::InvalidInput(
+                                    "missing GPU addresses for batched MTP QSA".to_owned(),
+                                ));
+                            };
+                            // Token 0 at `[slot_i]` (`offset`), Token 1 at `[b + slot_i]` (`offset
+                            // + 1`)
+                            for (tok_j, pos_off) in [(slot_i, *offset), (b + slot_i, *offset + 1)] {
+                                let off = mtp_ws.qsa_ver2_offs[li] + tok_j * QSA_SLOT_DESC_BYTES;
+                                write_u64(bytes, off, kc);
+                                write_u64(bytes, off + 8, vc);
+                                write_u64(bytes, off + 16, pk);
+                                write_u64(bytes, off + 24, bk);
+                                write_u32(bytes, off + 32, pos_off);
+                                write_u32(bytes, off + 36, *max_ctx);
+                                write_u32(bytes, off + 40, (pos_off + 1) / r_idx);
+                                write_u32(bytes, off + 44, 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Encode 40-layer main-model verify pass (`S = 2 * B`) in ONE GPU command list (100% CUDA
+        // Graph!)
+        {
+            let scratch = &mtp_ws.verify_scratch;
+            let a = &scratch.arena;
+            let mut h_view = a.view(scratch.h_stream)?;
+            let mut h_alt_view = a.view(scratch.h_stream_alt)?;
+            let normed_v = a.view(scratch.normed)?;
+            let hc_down_v = a.view(scratch.hc_down)?;
+            let hc_w_v = a.view(scratch.hc_w)?;
+            let hc_up_v = a.view(scratch.hc_up)?;
+            let mixed_v = a.view(scratch.mixed_in)?;
+            let in_proj_v = a.view(scratch.in_proj_all)?;
+            let q_v = a.view(scratch.q_buf)?;
+            let k_v = a.view(scratch.k_buf)?;
+            let v_v = a.view(scratch.v_buf)?;
+            let g_v = a.view(scratch.g_buf)?;
+            let beta_v = a.view(scratch.beta_buf)?;
+            let attn_gated_v = a.view(scratch.attn_gated)?;
+            let block_out_v = a.view(scratch.block_out)?;
+            let inj_a_v = a.view(scratch.inject_a)?;
+            let inj_b_v = a.view(scratch.inject_b)?;
+            let logits_v = a.view(scratch.logits)?;
+            let ple_emb_v = a.view(scratch.ple_emb)?;
+            let ple_key_v = a.view(scratch.ple_key)?;
+            let ple_val_v = a.view(scratch.ple_val)?;
+            let ple_gated_v = a.view(scratch.ple_gated)?;
+            let ple_cin_v = a.view(scratch.ple_conv_in)?;
+
+            let lr = tc.hc_lowrank_dim;
+            let norm_p = HcNormParams {
+                s: s2_u32,
+                hc,
+                d,
+                eps: tc.rms_norm_eps,
+            };
+            let rotary_dim = tc.rotary_dim();
+            let log_theta_inv =
+                -2.0_f32 * tc.rope_parameters.rope_theta.log2() / (rotary_dim as f32);
+            let qsa_scale = (tc.head_dim as f32).sqrt().recip();
+            let gdn_qk_row_bytes =
+                (tc.linear_num_key_heads as usize) * (tc.linear_key_head_dim as usize) * 2;
+            let gdn_v_row_bytes =
+                (tc.linear_num_value_heads as usize) * (tc.linear_value_head_dim as usize) * 2;
+            let gdn_hv_f32_bytes = (tc.linear_num_value_heads as usize) * 4;
+            let st_v = mtp_ws.slot_table.view();
+
+            let mut batch = self.ctx.begin_concurrent_batch(false)?;
+            self.pipes.embedding_tile(
+                &mut batch,
+                mtp_ws.verify_ids_buf.view(),
+                self.embed.w_q.view(),
+                self.embed.scales.view(),
+                self.embed.biases.view(),
+                h_view,
+                EmbedParams {
+                    s: s2_u32,
+                    d,
+                    hc,
+                    bits: self.embed.bits,
+                    g: self.embed.group_size,
+                },
+            )?;
+            batch.barrier()?;
+
+            let mut pending_inj = inj_a_v;
+            let mut has_pending = false;
+
+            for (li, layer) in self.layers.iter().enumerate() {
+                // Layer-1 PLE: flush pending layer-0 MLP residual into `h_view`, then run tok0
+                // (`0..B`) and tok1 (`B..2B`) sequentially on pointer tables.
+                if let Some(ple) = &layer.ple {
+                    if has_pending {
+                        self.pipes.hc_inject_add(
+                            &mut batch,
+                            h_view,
+                            block_out_v,
+                            pending_inj,
+                            HcMixParams {
+                                s: s2_u32,
+                                hc,
+                                d,
+                                lowrank: lr,
+                                down_dim: lr + hc,
+                                emit_inject: 0,
+                            },
+                        )?;
+                        batch.barrier()?;
+                        has_pending = false;
+                    }
+                    let ple_hash_p = PleHashParams {
+                        s: b_u32,
+                        ngram_size: u32::try_from(tc.ngram_size).unwrap_or(3),
+                        heads_per_ngram: u32::try_from(tc.heads_per_ngram).unwrap_or(8),
+                        num_heads: ple.num_heads,
+                        head_dim: ple.head_dim,
+                        bits: ple.bits,
+                        group_size: ple.group_size,
+                        _pad0: 0,
+                        eos_token_id: i64::from(self.eos_token_id),
+                        weight_scale: 1.0,
+                        _pad1: 0,
+                    };
+                    let ple0_v =
+                        st_v.subslice(mtp_ws.ple_ver0_offs[li], b * PLE_SLOT_DESC_BYTES)?;
+                    let ple1_v =
+                        st_v.subslice(mtp_ws.ple_ver1_offs[li], b * PLE_SLOT_DESC_BYTES)?;
+                    self.pipes.ple_hash_lookup_batched(
+                        &mut batch,
+                        ple0_v,
+                        mtp_ws.verify_ids_buf.slice(0, b * 4)?,
+                        ple.mults.view(),
+                        ple.head_sizes.view(),
+                        ple.head_row_offs.view(),
+                        ple.table_w.view(),
+                        ple.table_s.view(),
+                        ple.table_b.view(),
+                        ple_emb_v.subslice(0, b * d_bytes)?,
+                        ple_hash_p,
+                    )?;
+                    batch.barrier()?;
+                    self.pipes.ple_hash_lookup_batched(
+                        &mut batch,
+                        ple1_v,
+                        mtp_ws.verify_ids_buf.slice(b * 4, b * 4)?,
+                        ple.mults.view(),
+                        ple.head_sizes.view(),
+                        ple.head_row_offs.view(),
+                        ple.table_w.view(),
+                        ple.table_s.view(),
+                        ple.table_b.view(),
+                        ple_emb_v.subslice(b * d_bytes, b * d_bytes)?,
+                        ple_hash_p,
+                    )?;
+                    batch.barrier()?;
+                    self.pipes.qmv_or_qmm(
+                        &mut batch,
+                        ple_emb_v,
+                        ple.key_proj.as_view(),
+                        ple_key_v,
+                        s2_u32,
+                    )?;
+                    self.pipes.qmv_or_qmm(
+                        &mut batch,
+                        ple_emb_v,
+                        ple.value_proj.as_view(),
+                        ple_val_v,
+                        s2_u32,
+                    )?;
+                    batch.barrier()?;
+                    let ple_gate_p2 = PleGateParams {
+                        s: s2_u32,
+                        hc,
+                        d,
+                        conv_k: tc.ple_conv_kernel_size,
+                        dilation: u32::try_from(tc.ngram_size).unwrap_or(3),
+                        eps: tc.rms_norm_eps,
+                    };
+                    self.pipes.ple_gate_norm(
+                        &mut batch,
+                        ple_key_v,
+                        ple_val_v,
+                        h_view,
+                        ple.norm_key.view(),
+                        ple.norm_query.view(),
+                        ple.norm_conv.view(),
+                        ple_gated_v,
+                        ple_cin_v,
+                        ple_gate_p2,
+                    )?;
+                    batch.barrier()?;
+                    let ple_gate_p1 = PleGateParams {
+                        s: b_u32,
+                        ..ple_gate_p2
+                    };
+                    self.pipes.ple_short_conv_add_batched(
+                        &mut batch,
+                        ple_cin_v.subslice(0, b * hc_d_bytes)?,
+                        ple_gated_v.subslice(0, b * hc_d_bytes)?,
+                        ple0_v,
+                        ple.conv_w.view(),
+                        h_view.subslice(0, b * hc_d_bytes)?,
+                        ple_gate_p1,
+                    )?;
+                    batch.barrier()?;
+                    self.pipes.ple_short_conv_add_batched(
+                        &mut batch,
+                        ple_cin_v.subslice(b * hc_d_bytes, b * hc_d_bytes)?,
+                        ple_gated_v.subslice(b * hc_d_bytes, b * hc_d_bytes)?,
+                        ple1_v,
+                        ple.conv_w.view(),
+                        h_view.subslice(b * hc_d_bytes, b * hc_d_bytes)?,
+                        ple_gate_p1,
+                    )?;
+                    batch.barrier()?;
+                }
+
+                // Attention HC (`S = 2 * B`)
+                let next_inj = if pending_inj == inj_a_v {
+                    inj_b_v
+                } else {
+                    inj_a_v
+                };
+                let next_h = encode_hc_block(
+                    &mut batch,
+                    &self.pipes,
+                    &layer.attn_hc,
+                    h_view,
+                    h_alt_view,
+                    if has_pending {
+                        Some((block_out_v, pending_inj))
+                    } else {
+                        None
+                    },
+                    normed_v,
+                    hc_down_v,
+                    hc_w_v,
+                    hc_up_v,
+                    mixed_v,
+                    next_inj,
+                    norm_p,
+                    lr,
+                )?;
+                if next_h == h_alt_view {
+                    std::mem::swap(&mut h_view, &mut h_alt_view);
+                }
+                pending_inj = next_inj;
+
+                match &layer.mixer {
+                    Mixer::Gdn(gdn) => {
+                        let in_stride_bytes = (gdn.in_proj.out_dim() as usize) * 2;
+                        gdn.in_proj.encode_matmul(
+                            &self.pipes,
+                            &mut batch,
+                            mixed_v,
+                            in_proj_v,
+                            s2_u32,
+                        )?;
+                        batch.barrier()?;
+                        let gdn_p = GdnParams {
+                            s: b_u32,
+                            hk: tc.linear_num_key_heads,
+                            hv: tc.linear_num_value_heads,
+                            d: tc.linear_key_head_dim,
+                            conv_k: tc.linear_conv_kernel_dim,
+                            in_stride: gdn.in_proj.out_dim(),
+                            z_off: gdn.splits[0],
+                            b_off: gdn.splits[1],
+                            a_off: gdn.splits[2],
+                            use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
+                            eps: tc.rms_norm_eps,
+                        };
+                        let pre0_v =
+                            st_v.subslice(mtp_ws.gdn_pre0_offs[li], b * GDN_SLOT_DESC_BYTES)?;
+                        let pre1_v =
+                            st_v.subslice(mtp_ws.gdn_pre1_offs[li], b * GDN_SLOT_DESC_BYTES)?;
+                        let ver2_v = st_v
+                            .subslice(mtp_ws.gdn_ver2_offs[li], b * GDN_VERIFY2_SLOT_DESC_BYTES)?;
+                        self.pipes.gdn_pre_gbeta_batched(
+                            &mut batch,
+                            in_proj_v.subslice(0, b * in_stride_bytes)?,
+                            pre0_v,
+                            gdn.conv_w.view(),
+                            gdn.a_log.view(),
+                            gdn.dt_bias.view(),
+                            q_v.subslice(0, b * gdn_qk_row_bytes)?,
+                            k_v.subslice(0, b * gdn_qk_row_bytes)?,
+                            v_v.subslice(0, b * gdn_v_row_bytes)?,
+                            g_v.subslice(0, b * gdn_hv_f32_bytes)?,
+                            beta_v.subslice(0, b * gdn_hv_f32_bytes)?,
+                            gdn_p,
+                        )?;
+                        batch.barrier()?;
+                        self.pipes.gdn_pre_gbeta_batched(
+                            &mut batch,
+                            in_proj_v.subslice(b * in_stride_bytes, b * in_stride_bytes)?,
+                            pre1_v,
+                            gdn.conv_w.view(),
+                            gdn.a_log.view(),
+                            gdn.dt_bias.view(),
+                            q_v.subslice(b * gdn_qk_row_bytes, b * gdn_qk_row_bytes)?,
+                            k_v.subslice(b * gdn_qk_row_bytes, b * gdn_qk_row_bytes)?,
+                            v_v.subslice(b * gdn_v_row_bytes, b * gdn_v_row_bytes)?,
+                            g_v.subslice(b * gdn_hv_f32_bytes, b * gdn_hv_f32_bytes)?,
+                            beta_v.subslice(b * gdn_hv_f32_bytes, b * gdn_hv_f32_bytes)?,
+                            gdn_p,
+                        )?;
+                        batch.barrier()?;
+                        self.pipes.gdn_step_norm_gated_verify2_batched(
+                            &mut batch,
+                            q_v,
+                            k_v,
+                            v_v,
+                            g_v,
+                            beta_v,
+                            ver2_v,
+                            in_proj_v,
+                            gdn.norm_w.view(),
+                            attn_gated_v,
+                            gdn_p,
+                        )?;
+                        batch.barrier()?;
+                        gdn.out_proj.encode_matmul(
+                            &self.pipes,
+                            &mut batch,
+                            attn_gated_v,
+                            block_out_v,
+                            s2_u32,
+                        )?;
+                        batch.barrier()?;
+                    }
+                    Mixer::Qsa(qsa) => {
+                        qsa.in_proj.encode_matmul(
+                            &self.pipes,
+                            &mut batch,
+                            mixed_v,
+                            in_proj_v,
+                            s2_u32,
+                        )?;
+                        batch.barrier()?;
+                        let qsa_slots_v =
+                            st_v.subslice(mtp_ws.qsa_ver2_offs[li], 2 * b * QSA_SLOT_DESC_BYTES)?;
+                        let qsa_p = QsaParams {
+                            s: s2_u32,
+                            hq: tc.num_attention_heads,
+                            hk: tc.num_key_value_heads,
+                            d: tc.head_dim,
+                            in_stride: qsa.in_proj.out_dim(),
+                            k_off: qsa.splits[0],
+                            v_off: qsa.splits[1],
+                            rotary_dim,
+                            offset: 0,
+                            max_ctx: 0,
+                            eps: tc.rms_norm_eps,
+                            log_theta_inv,
+                            scale: qsa_scale,
+                        };
+                        self.pipes.qsa_qk_rope_kv_batched(
+                            &mut batch,
+                            in_proj_v,
+                            qsa.q_norm.view(),
+                            qsa.k_norm.view(),
+                            q_v,
+                            qsa_slots_v,
+                            qsa_p,
+                        )?;
+                        batch.barrier()?;
+                        self.pipes.qsa_dense_sdpa_gated_batched(
+                            &mut batch,
+                            q_v,
+                            in_proj_v,
+                            qsa_slots_v,
+                            attn_gated_v,
+                            qsa_p,
+                        )?;
+                        batch.barrier()?;
+                        qsa.o_proj.encode_matmul(
+                            &self.pipes,
+                            &mut batch,
+                            attn_gated_v,
+                            block_out_v,
+                            s2_u32,
+                        )?;
+                        batch.barrier()?;
+                    }
+                }
+
+                // MLP HC + MoE (`S = 2 * B`)
+                let next_inj_mlp = if pending_inj == inj_a_v {
+                    inj_b_v
+                } else {
+                    inj_a_v
+                };
+                let next_h = encode_hc_block(
+                    &mut batch,
+                    &self.pipes,
+                    &layer.mlp_hc,
+                    h_view,
+                    h_alt_view,
+                    Some((block_out_v, pending_inj)),
+                    normed_v,
+                    hc_down_v,
+                    hc_w_v,
+                    hc_up_v,
+                    mixed_v,
+                    next_inj_mlp,
+                    norm_p,
+                    lr,
+                )?;
+                if next_h == h_alt_view {
+                    std::mem::swap(&mut h_view, &mut h_alt_view);
+                }
+                pending_inj = next_inj_mlp;
+                has_pending = true;
+                encode_moe_block(&mut batch, &self.pipes, tc, &layer.mlp, scratch, s2_u32)?;
+            }
+
+            // Final HC + save `verify_h_out` + `lm_head` + `argmax` (`S = 2 * B`)
+            let final_h = encode_hc_block(
+                &mut batch,
+                &self.pipes,
+                &self.final_hc,
+                h_view,
+                h_alt_view,
+                Some((block_out_v, pending_inj)),
+                normed_v,
+                hc_down_v,
+                hc_w_v,
+                hc_up_v,
+                mixed_v,
+                inj_a_v,
+                norm_p,
+                lr,
+            )?;
+            if final_h == h_alt_view {
+                std::mem::swap(&mut h_view, &mut h_alt_view);
+            }
+            self.pipes.copy_bf16_slice(
+                &mut batch,
+                h_view,
+                mtp_ws.verify_h_out.view(),
+                0,
+                0,
+                s2_u32 * hc_d,
+            )?;
+            self.lm_head
+                .encode_matmul(&self.pipes, &mut batch, mixed_v, logits_v, s2_u32)?;
+            batch.barrier()?;
+            self.pipes.argmax_bf16_mapped(
+                &mut batch,
+                logits_v,
+                mtp_ws.verify_out_buf.view(),
+                self.vocab_c2o(),
+                s2_u32,
+                self.active_vocab(),
+            )?;
+            batch.barrier()?;
+            batch.commit_and_wait()?;
+        }
+
+        // -------------------------------------------------------------------
+        // 3. Zero-Copy O(1) Pointer-Swap Commit + Lightweight MTP Prime
+        // -------------------------------------------------------------------
+        let mut outcomes = Vec::with_capacity(b);
+        let mut accepted_indices: Vec<(usize, i32)> = Vec::with_capacity(b);
+        let mut last_h_src_rows: Vec<u32> = Vec::with_capacity(b);
+
+        for slot_i in 0..b {
+            let pred0 = mtp_ws.verify_out_buf.read_scalar::<u32>(slot_i)?;
+            let pred1 = mtp_ws.verify_out_buf.read_scalar::<u32>(b + slot_i)?;
+            let draft = draft_toks[slot_i];
+            let can_emit_two = max_accept[slot_i] >= 2 && !eos_ids.contains(&pred0);
+            let accepted = draft == pred0 && can_emit_two;
+
+            if accepted {
+                // O(1) zero-copy pointer swap of speculative states into `caches[slot_i]`!
+                for (li, layer) in self.layers.iter().enumerate() {
+                    match &mut caches[slot_i].layers[li] {
+                        LayerCache::DeltaNet {
+                            conv_state,
+                            conv_active,
+                            recurrent_state,
+                            ple_ngram_tail,
+                            ple_conv_state,
+                            ple_active,
+                        } => {
+                            let nxt_c = 1 - *conv_active;
+                            std::mem::swap(
+                                &mut conv_state[nxt_c],
+                                &mut mtp_ws.spec_gdn_conv[li][slot_i],
+                            );
+                            *conv_active = nxt_c;
+                            std::mem::swap(recurrent_state, &mut mtp_ws.spec_gdn_rec[li][slot_i]);
+                            if layer.ple.is_some()
+                                && let (Some(ple_nt), Some(ple_cs)) =
+                                    (ple_ngram_tail.as_mut(), ple_conv_state.as_mut())
+                            {
+                                let nxt_p = 1 - *ple_active;
+                                std::mem::swap(
+                                    &mut ple_nt[nxt_p],
+                                    &mut mtp_ws.spec_ple_tail[li][slot_i],
+                                );
+                                std::mem::swap(
+                                    &mut ple_cs[nxt_p],
+                                    &mut mtp_ws.spec_ple_conv[li][slot_i],
+                                );
+                                *ple_active = nxt_p;
+                            }
+                        }
+                        LayerCache::Qsa { offset, .. } => {
+                            *offset += 2;
+                        }
+                    }
+                }
+                caches[slot_i].processed_tokens += 2;
+                accepted_indices.push((slot_i, i32::try_from(draft).unwrap_or(0)));
+                last_h_src_rows.push(u32::try_from(b + slot_i).unwrap_or(0));
+                outcomes.push(BatchedMtpSlotOutcome {
+                    emitted: [draft, pred1],
+                    count: 2,
+                    accepted_draft: true,
+                });
+            } else {
+                // Rejected (or EOS / 1-token cap): accepted post-tok0 state is ALREADY in-place!
+                for (li, layer) in self.layers.iter().enumerate() {
+                    match &mut caches[slot_i].layers[li] {
+                        LayerCache::DeltaNet {
+                            conv_active,
+                            ple_active,
+                            ..
+                        } => {
+                            *conv_active = 1 - *conv_active;
+                            if layer.ple.is_some() {
+                                *ple_active = 1 - *ple_active;
+                            }
+                        }
+                        LayerCache::Qsa { offset, .. } => {
+                            *offset += 1;
+                        }
+                    }
+                }
+                caches[slot_i].processed_tokens += 1;
+                last_h_src_rows.push(u32::try_from(slot_i).unwrap_or(0));
+                outcomes.push(BatchedMtpSlotOutcome {
+                    emitted: [pred0, 0],
+                    count: 1,
+                    accepted_draft: false,
+                });
+            }
+        }
+
+        // Update every slot's `cache.last_h` + prime `(h_0, draft)` into `mtp_layer` for accepted
+        // slots in ONE tiny finalize batch (`< 0.08 ms`, skips MoE & `draft_lm_head`!).
+        let n_acc = accepted_indices.len();
+        if n_acc > 0 {
+            let prime_ids: Vec<i32> = accepted_indices.iter().map(|&(_, id)| id).collect();
+            mtp_ws.prime_ids_buf.write_slice(&prime_ids)?;
+            let bytes = mtp_ws.slot_table.as_mut_bytes()?;
+            for (j, &(slot_i, _)) in accepted_indices.iter().enumerate() {
+                let Some(LayerCache::Qsa {
+                    k_cache,
+                    v_cache,
+                    pending_k,
+                    block_keys,
+                    offset,
+                    max_ctx,
+                }) = caches[slot_i].mtp_layer.as_ref()
+                else {
+                    return Err(EngineError::InvalidInput(
+                        "missing mtp_layer QSA cache on prime".to_owned(),
+                    ));
+                };
+                let (Some(kc), Some(vc), Some(pk), Some(bk)) = (
+                    k_cache.view().gpu_address(),
+                    v_cache.view().gpu_address(),
+                    pending_k.view().gpu_address(),
+                    block_keys.view().gpu_address(),
+                ) else {
+                    return Err(EngineError::InvalidInput(
+                        "missing GPU addresses on prime".to_owned(),
+                    ));
+                };
+                let off = mtp_ws.mtp_prime_qsa_off + j * QSA_SLOT_DESC_BYTES;
+                write_u64(bytes, off, kc);
+                write_u64(bytes, off + 8, vc);
+                write_u64(bytes, off + 16, pk);
+                write_u64(bytes, off + 24, bk);
+                write_u32(bytes, off + 32, *offset);
+                write_u32(bytes, off + 36, *max_ctx);
+                write_u32(bytes, off + 40, (*offset + 1) / r_idx);
+                write_u32(bytes, off + 44, 0);
+            }
+        }
+        {
+            let mut batch = self.ctx.begin_concurrent_batch(false)?;
+            for (slot_i, cache) in caches.iter().enumerate() {
+                if let Some(last_h) = cache.last_h.as_ref() {
+                    self.pipes.copy_bf16_slice(
+                        &mut batch,
+                        mtp_ws.verify_h_out.view(),
+                        last_h.view(),
+                        last_h_src_rows[slot_i] * hc_d,
+                        0,
+                        hc_d,
+                    )?;
+                }
+            }
+            for (j, &(slot_i, _)) in accepted_indices.iter().enumerate() {
+                self.pipes.copy_bf16_slice(
+                    &mut batch,
+                    mtp_ws.verify_h_out.view(),
+                    mtp_ws.prime_h_in.view(),
+                    u32::try_from(slot_i).unwrap_or(0) * hc_d,
+                    u32::try_from(j).unwrap_or(0) * hc_d,
+                    hc_d,
+                )?;
+            }
+            if n_acc > 0 {
+                batch.barrier()?;
+                let prime_slots_v = mtp_ws
+                    .slot_table
+                    .slice(mtp_ws.mtp_prime_qsa_off, n_acc * QSA_SLOT_DESC_BYTES)?;
+                mtp.encode_batched_step(
+                    &mut batch,
+                    &self.pipes,
+                    tc,
+                    &self.embed,
+                    mtp_ws.prime_h_in.view(),
+                    mtp_ws.prime_ids_buf.view(),
+                    u32::try_from(n_acc).unwrap_or(1),
+                    prime_slots_v,
+                    &ws.scratch,
+                    None,
+                )?;
+            }
+            batch.commit_and_wait()?;
+        }
+        for &(slot_i, _) in &accepted_indices {
+            if let Some(LayerCache::Qsa { offset, .. }) = caches[slot_i].mtp_layer.as_mut() {
+                *offset += 1;
+            }
+        }
+
+        Ok(outcomes)
     }
 
     /// Populates `ws.slot_table` with every active slot's device pointers and QSA positions for

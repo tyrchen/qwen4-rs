@@ -40,6 +40,7 @@ struct BatchedSlotKernels<B: Backend> {
     gdn_pre_gbeta: B::Kernel,
     gdn_step: B::Kernel,
     gdn_step_norm_gated: B::Kernel,
+    gdn_step_norm_gated_verify2: B::Kernel,
     qsa_indexer_update: B::Kernel,
     qsa_qk_rope_kv: B::Kernel,
     qsa_dense_sdpa_gated: B::Kernel,
@@ -285,6 +286,8 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
                 gdn_pre_gbeta: lib.kernel("gdn_pre_gbeta_batched_native")?,
                 gdn_step: lib.kernel("gdn_step_batched_native")?,
                 gdn_step_norm_gated: lib.kernel("gdn_step_norm_gated_batched_native")?,
+                gdn_step_norm_gated_verify2: lib
+                    .kernel("gdn_step_norm_gated_verify2_batched_native")?,
                 qsa_indexer_update: lib.kernel("qsa_indexer_update_blocks_batched_native")?,
                 qsa_qk_rope_kv: lib.kernel("qsa_qk_norm_rope_kv_write_batched_native")?,
                 qsa_dense_sdpa_gated: lib.kernel("qsa_dense_sdpa_gated_batched_native")?,
@@ -2958,6 +2961,56 @@ impl<B: Backend> Qwen4Kernels<B> {
             });
         }
         batch.set_kernel(&bs.gdn_step_norm_gated)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_buf)?;
+        batch.set_buffer(2, v_buf)?;
+        batch.set_buffer(3, g_buf)?;
+        batch.set_buffer(4, beta_buf)?;
+        batch.set_buffer(5, slots)?;
+        batch.set_buffer(6, proj_all)?;
+        batch.set_buffer(7, norm_w)?;
+        batch.set_buffer(8, out)?;
+        batch.set_bytes(9, &params)?;
+        batch.dispatch_threadgroups((1, params.hv as usize, params.s as usize), (32, 8, 1))
+    }
+
+    /// Encodes fused batched K=1 MTP verify DeltaNet recurrence + gated RMSNorm (`D == 128`,
+    /// `[B accepted | B draft]` token layout) reading `rec_state` once, updating accepted state
+    /// in-place, and writing speculative state into `slots[b].spec_state` for O(1) pointer swap.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn gdn_step_norm_gated_verify2_batched(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_buf: B::View<'_>,
+        v_buf: B::View<'_>,
+        g_buf: B::View<'_>,
+        beta_buf: B::View<'_>,
+        slots: B::View<'_>,
+        proj_all: B::View<'_>,
+        norm_w: B::View<'_>,
+        out: B::View<'_>,
+        params: GdnParams,
+    ) -> Result<()> {
+        let Some(bs) = &self.batched_slots else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_step_norm_gated_verify2_batched",
+                reason: "batched slot table kernels unavailable on this backend".to_owned(),
+            });
+        };
+        if params.d != 128 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_step_norm_gated_verify2_batched",
+                reason: format!(
+                    "fused batched verify2 GDN requires D==128, got {}",
+                    params.d
+                ),
+            });
+        }
+        batch.set_kernel(&bs.gdn_step_norm_gated_verify2)?;
         batch.set_buffer(0, q_buf)?;
         batch.set_buffer(1, k_buf)?;
         batch.set_buffer(2, v_buf)?;

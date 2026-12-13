@@ -14,7 +14,7 @@ use qwen4_rs_core::{FinishReason, SamplingParams};
 use crate::{
     cache::{LayerCache, ModelCache, Scratch, VerifyTrace},
     error::{EngineError, Result},
-    model::{BatchedSlotSampling, Qwen4Model},
+    model::{BatchedMtpSlotOutcome, BatchedSlotSampling, Qwen4Model},
     mtp::{
         DegenerateLoopDetector, GrammarDriver, MaskAction, PromptLookupDrafter, SamplingConfig,
         StreamGenerationStats,
@@ -1465,6 +1465,9 @@ impl<B: Backend> StreamSession<B> {
         if matches!(self.phase, StreamPhase::DecodeMtp(_)) {
             let prev = std::mem::replace(&mut self.phase, StreamPhase::Finished);
             if let StreamPhase::DecodeMtp(mut mtp_st) = prev {
+                let had_unsynced = mtp_st.pending_rollback.is_some()
+                    || mtp_st.last_cycle_unsynced_drafts > 0
+                    || mtp_st.verify_cycles > 0;
                 if let Some(rb_len) = mtp_st.pending_rollback.take() {
                     let mut b_rb = model.begin_decode_batch()?;
                     model.encode_rollback_partial_verify(
@@ -1476,9 +1479,12 @@ impl<B: Backend> StreamSession<B> {
                     )?;
                     b_rb.commit_and_wait()?;
                 }
-                // Drop unaligned MTP cache so subsequent prefix-cache hits never see drift.
-                cache.mtp_layer = None;
-                cache.last_h = None;
+                // Keep aligned `mtp_layer` + `last_h` intact when transitioning directly from
+                // prefill into batched MTP; only drop if prior solo MTP left unaligned state.
+                if had_unsynced {
+                    cache.mtp_layer = None;
+                    cache.last_h = None;
+                }
                 let in_buf = model.ctx.alloc_buffer(4, Placement::Host)?;
                 self.phase = StreamPhase::DecodeSingle(Box::new(SingleDecodeState {
                     decode_scratch: None,
@@ -1578,6 +1584,98 @@ impl<B: Backend> StreamSession<B> {
             penalty_bufs,
             grammar_mask,
         })
+    }
+
+    /// Remaining output token budget (`max_new_tokens - generated_ids.len()`).
+    #[must_use]
+    pub fn remaining_tokens(&self) -> usize {
+        self.max_new_tokens.saturating_sub(self.generated_ids.len())
+    }
+
+    /// Commits one `K = 1` Batched MTP speculative decode outcome (`1` or `2` tokens) produced by
+    /// [`Qwen4Model::step_batched_mtp_decode`], updating MTP telemetry and exact prefix-cache
+    /// alignment.
+    ///
+    /// # Errors
+    ///
+    /// Currently infallible; returns `Result` for symmetry with [`Self::commit_batched_token`].
+    pub fn commit_batched_mtp_outcome(
+        &mut self,
+        outcome: BatchedMtpSlotOutcome,
+        cancel: &AtomicBool,
+        mut on_token: impl FnMut(u32) -> bool,
+    ) -> Result<StreamStepOutcome> {
+        let prev = std::mem::replace(&mut self.phase, StreamPhase::Finished);
+        let StreamPhase::DecodeSingle(mut st) = prev else {
+            return Ok(StreamStepOutcome::Finished(self.make_stats(
+                0.0,
+                FinishReason::Stop,
+                false,
+                0,
+                0,
+                0,
+            )));
+        };
+
+        st.prior_mtp_used = true;
+        st.prior_drafted += 1;
+        st.prior_verify_cycles += 1;
+        if outcome.accepted_draft {
+            st.prior_accepted += 1;
+        }
+
+        // Exact cache alignment: `st.last_tok` was fed into `cache`, and if accepted, `emitted[0]`
+        // (the accepted draft token) was ALSO fed into `cache`!
+        self.cached_generated_ids.push(st.last_tok);
+        if outcome.accepted_draft {
+            self.cached_generated_ids.push(outcome.emitted[0]);
+        }
+
+        let mut finish_reason: Option<FinishReason> = None;
+        for &tok in outcome.tokens() {
+            if self.eos_ids.contains(&tok) {
+                finish_reason = Some(FinishReason::Stop);
+                break;
+            }
+            self.generated_ids.push(tok);
+            st.last_tok = tok;
+            if !on_token(tok) {
+                finish_reason = Some(if cancel.load(Ordering::Relaxed) {
+                    FinishReason::Cancelled
+                } else {
+                    FinishReason::Stop
+                });
+                break;
+            }
+            if let Some(period) = self.loop_detector.push(tok) {
+                tracing::warn!(
+                    period,
+                    generated_tokens = self.generated_ids.len(),
+                    "degenerate repetition loop detected in batched MTP decode; halting early"
+                );
+                finish_reason = Some(FinishReason::Stop);
+                break;
+            }
+            if self.generated_ids.len() >= self.max_new_tokens {
+                finish_reason = Some(FinishReason::Length);
+                break;
+            }
+        }
+
+        if let Some(reason) = finish_reason {
+            let decode_secs = st.decode_start.elapsed().as_secs_f64();
+            Ok(StreamStepOutcome::Finished(self.make_stats(
+                decode_secs,
+                reason,
+                st.prior_mtp_used,
+                st.prior_drafted,
+                st.prior_accepted,
+                st.prior_verify_cycles,
+            )))
+        } else {
+            self.phase = StreamPhase::DecodeSingle(st);
+            Ok(StreamStepOutcome::Continue)
+        }
     }
 
     /// Commits one newly sampled token produced by [`Qwen4Model::step_batched_decode`], emitting

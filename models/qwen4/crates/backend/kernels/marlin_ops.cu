@@ -1586,12 +1586,10 @@ __device__ __forceinline__ void moe_marlin_gate_up_swiglu_4b_impl(
         auto issue_stage = [&](uint stage, uint kt) {
             const uint gk_a = kt * BK + (a_c8 << 3);
             if (x_aligned16) {
-                if (a_ptr0 != nullptr) {
-                    q4_cp_async_16(&sA[stage][a_ks][swizzle_c4(a_r0, a_c4)], a_ptr0 + gk_a, true);
-                }
-                if (a_ptr1 != nullptr) {
-                    q4_cp_async_16(&sA[stage][a_ks][swizzle_c4(a_r1, a_c4)], a_ptr1 + gk_a, true);
-                }
+                const bool p0 = (a_ptr0 != nullptr);
+                const bool p1 = (a_ptr1 != nullptr);
+                q4_cp_async_16(&sA[stage][a_ks][swizzle_c4(a_r0, a_c4)], p0 ? (a_ptr0 + gk_a) : x, p0);
+                q4_cp_async_16(&sA[stage][a_ks][swizzle_c4(a_r1, a_c4)], p1 ? (a_ptr1 + gk_a) : x, p1);
             } else {
                 uint4 v0 = make_uint4(0u, 0u, 0u, 0u);
                 uint4 v1 = make_uint4(0u, 0u, 0u, 0u);
@@ -1763,12 +1761,10 @@ __device__ __forceinline__ void moe_marlin_down_4b_impl(
         auto issue_stage = [&](uint stage, uint kt) {
             const uint gk_a = kt * BK + (a_c8 << 3);
             if (inter_aligned16) {
-                if (a_ptr0 != nullptr) {
-                    q4_cp_async_16(&sA[stage][a_ks][swizzle_c4(a_r0, a_c4)], a_ptr0 + gk_a, true);
-                }
-                if (a_ptr1 != nullptr) {
-                    q4_cp_async_16(&sA[stage][a_ks][swizzle_c4(a_r1, a_c4)], a_ptr1 + gk_a, true);
-                }
+                const bool p0 = (a_ptr0 != nullptr);
+                const bool p1 = (a_ptr1 != nullptr);
+                q4_cp_async_16(&sA[stage][a_ks][swizzle_c4(a_r0, a_c4)], p0 ? (a_ptr0 + gk_a) : inter, p0);
+                q4_cp_async_16(&sA[stage][a_ks][swizzle_c4(a_r1, a_c4)], p1 ? (a_ptr1 + gk_a) : inter, p1);
             } else {
                 uint4 v0 = make_uint4(0u, 0u, 0u, 0u);
                 uint4 v1 = make_uint4(0u, 0u, 0u, 0u);

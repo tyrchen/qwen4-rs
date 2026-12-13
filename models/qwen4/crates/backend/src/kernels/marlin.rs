@@ -747,7 +747,7 @@ impl<B: Backend> MarlinKernels<B> {
             .min(MARLIN_MOE_MAX_TASKS);
         let n_blocks = (params.i as usize).div_ceil(16);
         let max_work = max_tasks.saturating_mul(n_blocks);
-        let persistent = (self.sm_count as usize).saturating_mul(10);
+        let persistent = (self.sm_count as usize).saturating_mul(8);
         let grid_x = max_work.min(persistent).max(1);
         let mp = MarlinMoeParams {
             s: params.s,
@@ -791,7 +791,7 @@ impl<B: Backend> MarlinKernels<B> {
             .min(MARLIN_MOE_MAX_TASKS);
         let n_blocks = (params.d as usize).div_ceil(32);
         let max_work = max_tasks.saturating_mul(n_blocks);
-        let persistent = (self.sm_count as usize).saturating_mul(10);
+        let persistent = (self.sm_count as usize).saturating_mul(8);
         let grid_x = max_work.min(persistent).max(1);
         let mp = MarlinMoeParams {
             s: params.s,
