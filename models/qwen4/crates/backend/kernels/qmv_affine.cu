@@ -1107,6 +1107,174 @@ __device__ __forceinline__ void qmm_tc_cb_impl(
 #endif
 }
 
+// 5. SM80+ Wide-N Continuous-Batching Tensor Core QMM (`BM = 16, BN = 64, BK = 64`, 2-stage
+//    double-buffered SMEM = 20 KiB, 8 blocks/SM with SMEM carveout=100%, 4x fewer A re-reads than
+//    `BN = 16`, ZERO epilogue SMEM reduction). Ideal for `gdn.in_proj`, `qsa.in_proj`, `lm_head`.
+template <int BITS>
+__device__ __forceinline__ void qmm_tc16_wide_impl(
+    const bfloat* __restrict__ x,
+    const uchar* __restrict__ w_q,
+    const bfloat* __restrict__ scales,
+    const bfloat* __restrict__ biases,
+    bfloat* __restrict__ y,
+    const QuantParams& p,
+    uint3 tgid
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr uint BM = 16u;
+    constexpr uint BN = 64u;
+    constexpr uint BK = 64u;
+    __shared__ uint4 sA[2][2][BM * 4];  // 2 stages x 2 k32-chunks x 16 rows x 4 uint4 = 4 KiB
+    __shared__ uint4 sB[2][2][BN * 4];  // 2 stages x 2 k32-chunks x 64 rows x 4 uint4 = 16 KiB
+
+    const uint m_block = tgid.y * BM;
+    const uint n_block = tgid.x * BN;
+    if (m_block >= p.M || n_block >= p.N) {
+        return;
+    }
+
+    const uint K = p.K;
+    const uint g_shift = group_shift(p.G);
+    const uint n_groups = K >> g_shift;
+    const size_t row_stride_bytes = (static_cast<size_t>(K) * static_cast<size_t>(BITS)) >> 3;
+    const bool x_aligned16 = ((K & 7u) == 0u) && ((reinterpret_cast<size_t>(x) & 15u) == 0u);
+    const bool y_aligned4 = ((p.N & 1u) == 0u) && ((reinterpret_cast<size_t>(y) & 3u) == 0u);
+
+    const uint lane = thread_index_in_simdgroup();
+    const uint sg_id = simdgroup_index_in_threadgroup();
+    const uint tid = sg_id * 32u + lane;
+
+    // A loader: 16 rows x 8 uint4 (64 bf16) = 128 uint4 -> 1 uint4/thread (100% coalesced).
+    const uint a_row = tid >> 3;        // 0..15
+    const uint a_c8 = tid & 7u;         // 0..7
+    const uint a_chunk = a_c8 >> 2;     // 0..1
+    const uint a_c4 = a_c8 & 3u;        // 0..3
+
+    // B loader: 64 rows x 4 threads/row (16 weights = 2 uint4 each) -> 2 row passes (b_r0, b_r0+32).
+    const uint b_r0 = tid >> 2;         // 0..31
+    const uint b_k4 = tid & 3u;         // 0..3 (k offsets 0, 16, 32, 48)
+    const uint b_chunk = b_k4 >> 1;     // 0..1
+    const uint b_c4_0 = (b_k4 & 1u) << 1;
+    const uint b_c4_1 = b_c4_0 + 1u;
+
+    const uint gn0 = n_block + b_r0;
+    const uint gn1 = n_block + b_r0 + 32u;
+    const bool v0 = gn0 < p.N;
+    const bool v1 = gn1 < p.N;
+    const uchar* w0 = v0 ? w_q + static_cast<size_t>(gn0) * row_stride_bytes : w_q;
+    const bfloat* s0 = v0 ? scales + static_cast<size_t>(gn0) * static_cast<size_t>(n_groups) : scales;
+    const bfloat* bi0 = v0 ? biases + static_cast<size_t>(gn0) * static_cast<size_t>(n_groups) : biases;
+    const uchar* w1 = v1 ? w_q + static_cast<size_t>(gn1) * row_stride_bytes : w_q;
+    const bfloat* s1 = v1 ? scales + static_cast<size_t>(gn1) * static_cast<size_t>(n_groups) : scales;
+    const bfloat* bi1 = v1 ? biases + static_cast<size_t>(gn1) * static_cast<size_t>(n_groups) : biases;
+
+    const uint mat = lane >> 3;
+    const uint lane8 = lane & 7u;
+    const uint a_row_off = lane8 + ((mat & 1u) << 3);
+    const uint a_c4_off = mat >> 1;
+    const uint b_row_off = lane8 + ((mat >> 1) << 3);
+    const uint b_c4_off = mat & 1u;
+    const uint warp_n = sg_id * 16u;
+
+    float c[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+
+    auto load_stage = [&](uint stage, uint k_base) {
+        load_a_u4_checked(
+            sA[stage][a_chunk] + qmm_swizzle_c4(a_row, a_c4),
+            x, m_block + a_row, k_base + (a_c8 << 3), p.M, K, x_aligned16
+        );
+        const uint gk = k_base + (b_k4 << 4);
+        const uint g_idx = gk >> g_shift;
+        if (v0 && gk < K) {
+            uint4 q0, q1;
+            dequant_16_bf16_u4x2<BITS>(w0, gk, q4q::ldg_bf16(s0 + g_idx), q4q::ldg_bf16(bi0 + g_idx), q0, q1);
+            sB[stage][b_chunk][qmm_swizzle_c4(b_r0, b_c4_0)] = q0;
+            sB[stage][b_chunk][qmm_swizzle_c4(b_r0, b_c4_1)] = q1;
+        } else {
+            sB[stage][b_chunk][qmm_swizzle_c4(b_r0, b_c4_0)] = make_uint4(0u, 0u, 0u, 0u);
+            sB[stage][b_chunk][qmm_swizzle_c4(b_r0, b_c4_1)] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (v1 && gk < K) {
+            uint4 q0, q1;
+            dequant_16_bf16_u4x2<BITS>(w1, gk, q4q::ldg_bf16(s1 + g_idx), q4q::ldg_bf16(bi1 + g_idx), q0, q1);
+            sB[stage][b_chunk][qmm_swizzle_c4(b_r0 + 32u, b_c4_0)] = q0;
+            sB[stage][b_chunk][qmm_swizzle_c4(b_r0 + 32u, b_c4_1)] = q1;
+        } else {
+            sB[stage][b_chunk][qmm_swizzle_c4(b_r0 + 32u, b_c4_0)] = make_uint4(0u, 0u, 0u, 0u);
+            sB[stage][b_chunk][qmm_swizzle_c4(b_r0 + 32u, b_c4_1)] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+
+    const uint total_kt = (K + BK - 1u) / BK;
+    if (total_kt > 0u) {
+        load_stage(0u, 0u);
+        threadgroup_barrier_all();
+
+        for (uint kt = 0u; kt < total_kt; ++kt) {
+            const uint cur = kt & 1u;
+            const uint nxt = cur ^ 1u;
+#pragma unroll
+            for (uint kc = 0u; kc < 2u; ++kc) {
+                uint a0[4], a1[4], b0[4], b1[4];
+                q4_ldmatrix_x4(a0, sA[cur][kc] + qmm_swizzle_c4(a_row_off, a_c4_off));
+                q4_ldmatrix_x4(b0, sB[cur][kc] + qmm_swizzle_c4(warp_n + b_row_off, b_c4_off));
+                q4_ldmatrix_x4(a1, sA[cur][kc] + qmm_swizzle_c4(a_row_off, 2u + a_c4_off));
+                q4_ldmatrix_x4(b1, sB[cur][kc] + qmm_swizzle_c4(warp_n + b_row_off, 2u + b_c4_off));
+
+                const uint b0_lo[2] = {b0[0], b0[1]};
+                const uint b0_hi[2] = {b0[2], b0[3]};
+                const uint b1_lo[2] = {b1[0], b1[1]};
+                const uint b1_hi[2] = {b1[2], b1[3]};
+                q4_mma_m16n8k16_bf16(c[0], a0, b0_lo, c[0]);
+                q4_mma_m16n8k16_bf16(c[1], a0, b0_hi, c[1]);
+                q4_mma_m16n8k16_bf16(c[0], a1, b1_lo, c[0]);
+                q4_mma_m16n8k16_bf16(c[1], a1, b1_hi, c[1]);
+            }
+            if (kt + 1u < total_kt) {
+                load_stage(nxt, (kt + 1u) * BK);
+            }
+            threadgroup_barrier_all();
+        }
+    }
+
+    const uint gid = lane >> 2;
+    const uint tid4 = lane & 3u;
+    const uint r0 = m_block + gid;
+    const uint r1 = r0 + 8u;
+#pragma unroll
+    for (uint ni = 0u; ni < 2u; ++ni) {
+        const uint cc = n_block + warp_n + ni * 8u + tid4 * 2u;
+        if (cc + 1u < p.N) {
+            if (r0 < p.M) {
+                const uint packed = q4_f32x2_to_bf16x2(c[ni][0], c[ni][1]);
+                bfloat* dst = y + static_cast<size_t>(r0) * static_cast<size_t>(p.N) + cc;
+                if (y_aligned4) {
+                    *reinterpret_cast<uint*>(dst) = packed;
+                } else {
+                    dst[0].bits = static_cast<ushort>(packed & 0xffffu);
+                    dst[1].bits = static_cast<ushort>(packed >> 16);
+                }
+            }
+            if (r1 < p.M) {
+                const uint packed = q4_f32x2_to_bf16x2(c[ni][2], c[ni][3]);
+                bfloat* dst = y + static_cast<size_t>(r1) * static_cast<size_t>(p.N) + cc;
+                if (y_aligned4) {
+                    *reinterpret_cast<uint*>(dst) = packed;
+                } else {
+                    dst[0].bits = static_cast<ushort>(packed & 0xffffu);
+                    dst[1].bits = static_cast<ushort>(packed >> 16);
+                }
+            }
+        } else if (cc < p.N) {
+            if (r0 < p.M) y[static_cast<size_t>(r0) * static_cast<size_t>(p.N) + cc] = bfloat(c[ni][0]);
+            if (r1 < p.M) y[static_cast<size_t>(r1) * static_cast<size_t>(p.N) + cc] = bfloat(c[ni][2]);
+        }
+    }
+#else
+    qmm_tiled_impl<BITS>(x, w_q, scales, biases, y, p, tgid);
+#endif
+}
+
 template <int BITS>
 __device__ __forceinline__ void qmm_tiled_impl(const bfloat* __restrict__ x, const uchar* __restrict__ w_q,
                                                const bfloat* __restrict__ scales, const bfloat* __restrict__ biases,
@@ -1305,6 +1473,10 @@ __device__ __forceinline__ void qmm_tiled_impl(const bfloat* __restrict__ x, con
         const qmv_detail::QuantSplitParams p) {                                                    \
         qmv_detail::qmm_tc_cb_impl<BITS, 32u>(x, w_q, scales, biases, y, partial, done, p,         \
                                               threadgroup_position_in_grid());                     \
+    }                                                                                              \
+    Q4_KERNEL_BOUNDS(128, 8) qmm_tc16_wide_##BITS##b(QMV_AFFINE_ARGS) {                            \
+        qmv_detail::qmm_tc16_wide_impl<BITS>(x, w_q, scales, biases, y, p,                         \
+                                             threadgroup_position_in_grid());                      \
     }
 
 QMV_AFFINE_DEFINE_KERNELS(8)

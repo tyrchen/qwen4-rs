@@ -45,6 +45,7 @@ const TC_SPLIT_K_MAX_TILES: usize = 128;
 #[derive(Debug)]
 struct TcCbKernels<B: Backend> {
     k16: [B::Kernel; 4],
+    k16_wide: [B::Kernel; 4],
     k32: [B::Kernel; 4],
     partial: B::Buffer,
     done: B::Buffer,
@@ -89,6 +90,7 @@ impl<B: Backend> QuantKernels<B> {
         };
         let tc_cb = if tuning.tc_cb_qmm {
             let k16 = load4("qmm_tc16")?;
+            let k16_wide = load4("qmm_tc16_wide")?;
             let k32 = load4("qmm_tc32")?;
             let partial = dev.alloc_zeroed_buffer(
                 TC_SPLIT_K_MAX_TILE_SPLITS * 32 * 16 * 4,
@@ -97,6 +99,7 @@ impl<B: Backend> QuantKernels<B> {
             let done = dev.alloc_zeroed_buffer(TC_SPLIT_K_MAX_TILES * 4, Placement::Device)?;
             Some(TcCbKernels {
                 k16,
+                k16_wide,
                 k32,
                 partial,
                 done,
@@ -298,6 +301,16 @@ impl<B: Backend> QuantKernels<B> {
             && w.out_dim > self.tuning.splitk_small_m_max_n
             && let Some(tc) = &self.tc_cb
         {
+            // Wide projections (`N >= 8192`: `gdn.in_proj`, `qsa.in_proj`, `hc.up`, `lm_head`)
+            // at `5 <= M <= 16` use `BN = 64, BK = 64` (4x fewer A re-reads, zero epilogue SMEM
+            // reduction, 8 blocks/SM).
+            if m <= 16 && w.out_dim >= 8192 {
+                batch.set_kernel(&tc.k16_wide[slot])?;
+                Self::bind(batch, x, w, y, &params)?;
+                let tg_x = (w.out_dim as usize).div_ceil(64);
+                batch.dispatch_threadgroups((tg_x, 1, 1), (32, 4, 1))?;
+                return Ok(());
+            }
             let (bm, pipe) = if m <= 16 {
                 (16_usize, &tc.k16[slot])
             } else {

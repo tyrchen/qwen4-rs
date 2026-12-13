@@ -1092,7 +1092,9 @@ impl<B: Backend> Qwen4Model<B> {
         self.ensure_batched_workspace(ws, b_u32, max_ctx_needed)?;
 
         ws.ids_buf.write_slice(token_ids)?;
-        let use_slot_table = self.fill_batched_slot_table(ws, caches)?;
+        // Only engage the indirect slot-pointer table for true multi-sequence batches (`b >= 2`);
+        // solo `b == 1` has a tiny static graph with zero host pointer-table writes or PCIe reads.
+        let use_slot_table = b >= 2 && self.fill_batched_slot_table(ws, caches)?;
         let mut batch = self.ctx.begin_concurrent_batch(false)?;
         let slot_table_arg = if use_slot_table {
             ws.slot_table.as_ref().map(|buf| {

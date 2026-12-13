@@ -679,34 +679,38 @@ __device__ __forceinline__ void grouped_gate_up_swiglu_4b(
     const size_t expert_row_base = static_cast<size_t>(expert) * static_cast<size_t>(p.I);
 
     // Zero-barrier fast path for the common `total_cnt == 1` case (~75% of active experts at batch <= 16):
-    // reads `x[tok0]` ONCE across 2 gate rows + 2 up rows (`NR = 4`, 4x MLP, zero SMEM/barriers).
+    // issues ALL K = 2048 loads up front (`U = 2` single HBM round-trip!) per output column with
+    // <= 52 regs/thread (8 blocks/SM) and zero SMEM/barriers.
     if (total_cnt == 1u) {
         if (col0 >= p.I) {
             return;
         }
         const uint slot0 = sorted_slots[start];
         const uint tok0 = slot0 / p.top_k;
-        const size_t r0 = expert_row_base + static_cast<size_t>(col0);
-        const size_t r1 = expert_row_base + static_cast<size_t>(min(col0 + 1u, p.I - 1u));
-        const q4q::Row rows[4] = {
-            q4q::row_of<4>(gate_w, gate_s, gate_b, r0, K, g_shift),
-            q4q::row_of<4>(up_w, up_s, up_b, r0, K, g_shift),
-            q4q::row_of<4>(gate_w, gate_s, gate_b, r1, K, g_shift),
-            q4q::row_of<4>(up_w, up_s, up_b, r1, K, g_shift),
-        };
-        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        q4q::rows_dot<4, CW, 4, 1, 32>(rows, q4q::XBf16{x + static_cast<size_t>(tok0) * K}, K, g_shift, lane, acc);
-        const float gv0 = q4q::subgroup_sum<32>(acc[0]);
-        const float uv0 = q4q::subgroup_sum<32>(acc[1]);
-        const float gv1 = q4q::subgroup_sum<32>(acc[2]);
-        const float uv1 = q4q::subgroup_sum<32>(acc[3]);
+        const q4q::XBf16 xt{x + static_cast<size_t>(tok0) * K};
+        float out_v[2] = {0.0f, 0.0f};
+#pragma unroll
+        for (uint r = 0u; r < 2u; ++r) {
+            const uint col = col0 + r;
+            if (col < p.I) {
+                const size_t wr = expert_row_base + static_cast<size_t>(col);
+                const q4q::Row rows[2] = {
+                    q4q::row_of<4>(gate_w, gate_s, gate_b, wr, K, g_shift),
+                    q4q::row_of<4>(up_w, up_s, up_b, wr, K, g_shift),
+                };
+                float acc[2] = {0.0f, 0.0f};
+                q4q::rows_dot<4, CW, 2, 2, 32>(rows, xt, K, g_shift, lane, acc);
+                const float gv = q4q::subgroup_sum<32>(acc[0]);
+                const float uv = q4q::subgroup_sum<32>(acc[1]);
+                out_v[r] = q4_silu(gv) * uv;
+            }
+        }
         if (lane == 0u) {
             bfloat* dst = inter_out + static_cast<size_t>(slot0) * p.I + col0;
             if (col0 + 1u < p.I) {
-                const uint packed = pack_bf16x2(q4_silu(gv0) * uv0, q4_silu(gv1) * uv1);
-                *reinterpret_cast<uint*>(dst) = packed;
+                *reinterpret_cast<uint*>(dst) = pack_bf16x2(out_v[0], out_v[1]);
             } else {
-                dst[0] = bfloat(q4_silu(gv0) * uv0);
+                dst[0] = bfloat(out_v[0]);
             }
         }
         return;
@@ -1226,7 +1230,7 @@ Q4_KERNEL moe_bucket_sort_native(Q4_GRID_PARAM, const int* __restrict__ top_idx,
     moe_detail::bucket_sort(top_idx, expert_offsets, sorted_slots, p);
 }
 
-Q4_KERNEL_BOUNDS(128, 6) moe_grouped_gate_up_swiglu_4b(Q4_GRID_PARAM, const bfloat* __restrict__ x,
+Q4_KERNEL_BOUNDS(128, 8) moe_grouped_gate_up_swiglu_4b(Q4_GRID_PARAM, const bfloat* __restrict__ x,
                                         const uint* __restrict__ expert_offsets, const uint* __restrict__ sorted_slots,
                                         const uchar* __restrict__ gate_w, const bfloat* __restrict__ gate_s,
                                         const bfloat* __restrict__ gate_b, const uchar* __restrict__ up_w,
@@ -1237,7 +1241,7 @@ Q4_KERNEL_BOUNDS(128, 6) moe_grouped_gate_up_swiglu_4b(Q4_GRID_PARAM, const bflo
                                           inter_out, p, threadgroup_position_in_grid());
 }
 
-Q4_KERNEL_BOUNDS(128, 6) moe_grouped_down_4b(Q4_GRID_PARAM, const bfloat* __restrict__ inter, const uint* __restrict__ expert_offsets,
+Q4_KERNEL_BOUNDS(128, 8) moe_grouped_down_4b(Q4_GRID_PARAM, const bfloat* __restrict__ inter, const uint* __restrict__ expert_offsets,
                               const uint* __restrict__ sorted_slots, const float* __restrict__ top_weights,
                               const uchar* __restrict__ down_w, const bfloat* __restrict__ down_s,
                               const bfloat* __restrict__ down_b, bfloat* __restrict__ expert_out,
