@@ -113,6 +113,7 @@ impl ModelLoader for MockQwen4Loader {
                     ActorCommand::Fork { reply, .. } => {
                         let _ = reply.send(Err("unused".to_owned()));
                     }
+                    ActorCommand::Shutdown => break,
                 }
             }
             // Channel closed when `LoadedQwen4Engine` is dropped -> simulate GPU memory reclaim.

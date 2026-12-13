@@ -259,6 +259,8 @@ pub enum ActorCommand {
         /// Reply channel (`true` if existed).
         reply: oneshot::Sender<bool>,
     },
+    /// Gracefully stop the GPU actor thread and reclaim all device allocations.
+    Shutdown,
 }
 
 /// Metadata reported once the GPU actor finishes startup initialization.
@@ -443,8 +445,11 @@ impl EngineActor {
     }
 
     fn stop_inner(&mut self) {
-        self.shutdown.store(true, Ordering::Relaxed);
-        let _ = self.handle.take();
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            // Wake the actor immediately even if another clone of `ActorHandle` still exists.
+            let _ = handle.tx.try_send(ActorCommand::Shutdown);
+        }
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -457,14 +462,19 @@ impl Drop for EngineActor {
     }
 }
 
+#[derive(Debug)]
+enum Qwen4EngineInner {
+    Real(EngineActor),
+    Mock(ActorHandle),
+}
+
 /// Resident Qwen4 inference actor registered inside [`tensa_runtime::ModelManager`].
 ///
 /// Dropping this handle cleanly stops the `qwen4-gpu` thread and reclaims all GPU weight buffers,
 /// KV caches, prefix caches, and residency sets inside `with_autoreleasepool`.
 #[derive(Debug)]
 pub struct LoadedQwen4Engine {
-    actor: Option<EngineActor>,
-    handle: ActorHandle,
+    inner: Qwen4EngineInner,
     memory_bytes: u64,
     capabilities: Vec<ModelCapability>,
 }
@@ -473,11 +483,9 @@ impl LoadedQwen4Engine {
     /// Wraps a real [`EngineActor`] loaded onto the GPU.
     #[must_use]
     pub fn from_actor(actor: EngineActor, estimated_floor_bytes: u64) -> Self {
-        let handle = actor.handle();
         let memory_bytes = actor.wired_bytes().max(estimated_floor_bytes);
         Self {
-            actor: Some(actor),
-            handle,
+            inner: Qwen4EngineInner::Real(actor),
             memory_bytes,
             capabilities: vec![ModelCapability::Chat],
         }
@@ -488,8 +496,7 @@ impl LoadedQwen4Engine {
     #[must_use]
     pub fn from_mock_handle(handle: ActorHandle, memory_bytes: u64) -> Self {
         Self {
-            actor: None,
-            handle,
+            inner: Qwen4EngineInner::Mock(handle),
             memory_bytes,
             capabilities: vec![ModelCapability::Chat],
         }
@@ -498,16 +505,9 @@ impl LoadedQwen4Engine {
     /// Clones the async [`ActorHandle`] for submitting inference commands.
     #[must_use]
     pub fn handle(&self) -> ActorHandle {
-        self.handle.clone()
-    }
-}
-
-impl Drop for LoadedQwen4Engine {
-    fn drop(&mut self) {
-        // Drop the owned actor guard explicitly so its `qwen4-gpu` thread joins and releases GPU
-        // allocations before `ModelManager` reports the model as unloaded.
-        if let Some(actor) = self.actor.take() {
-            actor.shutdown();
+        match &self.inner {
+            Qwen4EngineInner::Real(actor) => actor.handle(),
+            Qwen4EngineInner::Mock(handle) => handle.clone(),
         }
     }
 }
@@ -1017,11 +1017,14 @@ fn run_gpu_thread(
     let mut pending_gens: VecDeque<GenerateCommand> = VecDeque::new();
     let mut active_sessions: VecDeque<ActiveSession> = VecDeque::new();
 
-    while !shutdown.load(Ordering::Relaxed) {
+    while !shutdown.load(Ordering::Acquire) {
         if active_sessions.is_empty() && pending_gens.is_empty() {
             let Ok(first) = rx.recv() else {
                 break;
             };
+            if matches!(first, ActorCommand::Shutdown) {
+                break;
+            }
             dispatch_or_enqueue(
                 first,
                 &model,
@@ -1033,6 +1036,10 @@ fn run_gpu_thread(
             );
         }
         while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, ActorCommand::Shutdown) {
+                shutdown.store(true, Ordering::Release);
+                break;
+            }
             dispatch_or_enqueue(
                 cmd,
                 &model,
@@ -1042,6 +1049,9 @@ fn run_gpu_thread(
                 &mut prefix_cache,
                 &mut pending_gens,
             );
+        }
+        if shutdown.load(Ordering::Acquire) {
+            break;
         }
 
         // Admit queued requests up to `max_active_sessions`, skipping already-cancelled entries
@@ -1275,6 +1285,7 @@ fn dispatch_or_enqueue(
             }
             let _ = reply.send(removed);
         }
+        ActorCommand::Shutdown => {}
     }
 }
 
@@ -1542,7 +1553,16 @@ fn start_active_session(
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread,
+    };
+
     use super::{
+        ActorCommand, ActorHandle, EngineActor, EngineInfo, LivenessGuard, LoadedQwen4Engine,
         PrefixCache, PrefixKind, default_max_active_sessions, default_prefix_cache_tokens,
     };
 
@@ -1619,5 +1639,49 @@ mod tests {
             .ok()
             .flatten();
         assert_eq!(hit_b, Some((4, b1_full.len())));
+    }
+
+    #[test]
+    fn test_should_stop_engine_actor_without_deadlock_when_handle_cloned() {
+        let (tx, rx) = flume::bounded::<ActorCommand>(4);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let alive_bg = Arc::clone(&alive);
+        let join = thread::spawn(move || {
+            let _guard = LivenessGuard(alive_bg);
+            while !shutdown_bg.load(Ordering::Acquire) {
+                match rx.recv() {
+                    Ok(ActorCommand::Shutdown) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let actor = EngineActor {
+            handle: Some(ActorHandle {
+                tx,
+                info: Arc::new(EngineInfo {
+                    chip_brand: "Test".to_owned(),
+                    nax_verified: false,
+                    mtp_available: false,
+                    mtp_draft_depth: 0,
+                    num_layers: 1,
+                    vocab_size: 100,
+                }),
+                alive: Arc::clone(&alive),
+            }),
+            wired_bytes: 1024,
+            shutdown,
+            join: Some(join),
+        };
+        let loaded = LoadedQwen4Engine::from_actor(actor, 0);
+        // Intentionally hold a cloned `ActorHandle` across `drop(loaded)` to ensure shutdown
+        // wakes the actor via `ActorCommand::Shutdown` instead of deadlocking in `join()`.
+        let leaked_handle = loaded.handle();
+        drop(loaded);
+        assert!(
+            !leaked_handle.is_alive(),
+            "actor thread must exit cleanly even when a cloned handle is still held"
+        );
     }
 }

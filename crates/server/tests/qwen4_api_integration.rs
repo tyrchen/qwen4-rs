@@ -184,6 +184,7 @@ fn spawn_mock_actor(reply_tokens: Vec<u32>) -> ActorHandle {
                     let removed = states.remove(&state_id).is_some();
                     let _ = reply.send(removed);
                 }
+                ActorCommand::Shutdown => break,
             }
         }
     });
