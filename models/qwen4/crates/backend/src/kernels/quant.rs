@@ -303,7 +303,8 @@ impl<B: Backend> QuantKernels<B> {
         {
             // Wide projections (`N >= 12000`: `gdn.in_proj` 12,352 and `lm_head` 248,320) fill
             // >= 2 full waves on 108 SMs with `BN = 64` and ZERO intra-CTA K-reduction, cutting
-            // A-matrix traffic by 4x! Narrower `qsa.in_proj` (6,656) stays on `BN = 16` (416 blocks).
+            // A-matrix traffic by 4x! Narrower `qsa.in_proj` (6,656) stays on `BN = 16` (416
+            // blocks).
             if w.out_dim >= 12_000 {
                 let (bm, pipe) = if m <= 16 {
                     (16_usize, &tc.wide16[slot])

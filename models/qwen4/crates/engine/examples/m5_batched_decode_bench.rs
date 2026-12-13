@@ -274,7 +274,11 @@ fn main() -> Result<()> {
             let breakdown = model.profile_batched_decode_breakdown(&mut refs_mut, &mut ws)?;
             println!(
                 " --- Breakdown at batch={b} ({}) ---",
-                if same_prompt { "SamePrompt" } else { "Distinct" }
+                if same_prompt {
+                    "SamePrompt"
+                } else {
+                    "Distinct"
+                }
             );
             for (name, ms) in breakdown {
                 println!("   {name:<26}: {ms:6.2} ms");

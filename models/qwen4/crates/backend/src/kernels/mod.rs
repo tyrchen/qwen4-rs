@@ -969,8 +969,8 @@ impl<B: Backend> Qwen4Kernels<B> {
     }
 
     /// Encodes SM80+ BF16 Tensor Core fused `hc_scale_silu + hc.up + hc_post_mix + inject` for
-    /// `s >= 5`, eliminating 2 kernel launches, 2 barriers, and the `hc_up[S, HC*D]` DRAM round-trip
-    /// on every HC block.
+    /// `s >= 5`, eliminating 2 kernel launches, 2 barriers, and the `hc_up[S, HC*D]` DRAM
+    /// round-trip on every HC block.
     ///
     /// # Errors
     ///

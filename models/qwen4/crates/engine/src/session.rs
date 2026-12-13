@@ -1423,12 +1423,15 @@ impl<B: Backend> StreamSession<B> {
     #[must_use]
     pub fn is_short_prefill(&self) -> bool {
         match &self.phase {
-            StreamPhase::Prefill(st) => st.chunk_bounds.len().saturating_sub(st.next_chunk_idx) <= 1,
+            StreamPhase::Prefill(st) => {
+                st.chunk_bounds.len().saturating_sub(st.next_chunk_idx) <= 1
+            }
             _ => false,
         }
     }
 
-    /// Returns the number of tokens emitted by this session so far (1 right after prefill finishes).
+    /// Returns the number of tokens emitted by this session so far (1 right after prefill
+    /// finishes).
     #[must_use]
     pub fn generated_len(&self) -> usize {
         self.generated_ids.len()

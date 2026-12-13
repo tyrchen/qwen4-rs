@@ -1082,7 +1082,9 @@ fn run_gpu_thread(
         // Admit queued requests up to `max_active_sessions`, skipping already-cancelled entries
         // immediately so disconnected clients never allocate GPU caches.
         while active_sessions.len() < max_active_sessions {
-            if burst_cold_start && (has_active_prefill || active_sessions.iter().any(|s| s.session.is_prefill())) {
+            if burst_cold_start
+                && (has_active_prefill || active_sessions.iter().any(|s| s.session.is_prefill()))
+            {
                 break;
             }
             let Some(req) = pending_gens.pop_front() else {

@@ -4477,9 +4477,9 @@ impl<B: Backend> Qwen4Model<B> {
         ])
     }
 
-    /// Profiles per-stage latency (`ms/step`) of a continuous-batching decode step at `B = caches.len()`
-    /// using the live `caches` and `ws` right after real decode steps (so `mixed_in` carries genuine
-    /// distinct or same-prompt activations and realistic MoE expert routing).
+    /// Profiles per-stage latency (`ms/step`) of a continuous-batching decode step at `B =
+    /// caches.len()` using the live `caches` and `ws` right after real decode steps (so `mixed_in`
+    /// carries genuine distinct or same-prompt activations and realistic MoE expert routing).
     ///
     /// # Errors
     ///
@@ -4812,7 +4812,10 @@ impl<B: Backend> Qwen4Model<B> {
             ("10x QSA", ms_qsa),
             ("40x MoE total", ms_moe_all),
             ("  of which router+shared", ms_moe_shared_router),
-            ("  of which routed MoE", (ms_moe_all - ms_moe_shared_router).max(0.0)),
+            (
+                "  of which routed MoE",
+                (ms_moe_all - ms_moe_shared_router).max(0.0),
+            ),
             ("lm_head+argmax", ms_lm),
         ])
     }
