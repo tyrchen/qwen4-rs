@@ -230,75 +230,157 @@ __device__ __forceinline__ void qmm_fixed_m_impl(const bfloat* __restrict__ x, c
     qmv_rows_impl<BITS, M_FIXED, NR>(x, w_q, scales, biases, y, p, lane, sg_id);
 }
 
-// Generic 5 <= M <= 8 fallback (NR = 2).
+// Generic small-M / narrow-N kernel on CUDA (NR = 1 row/warp -> N/4 blocks, saturating 108-SM
+// GPUs for N = 1024..2048 across M = 5..32). Processes M in chunks of 16 so weights are read once
+// per 16 tokens while keeping accumulators register-resident.
 template <int BITS>
 __device__ __forceinline__ void qmm_small_m_impl(const bfloat* __restrict__ x, const uchar* __restrict__ w_q,
                                                  const bfloat* __restrict__ scales, const bfloat* __restrict__ biases,
                                                  bfloat* __restrict__ y, const QuantParams& p, uint lane, uint sg_id) {
-    constexpr uint NR = 2;
-    const uint row0 = sg_id * NR;
-    if (row0 >= p.N) {
+    const uint row = sg_id;
+    if (row >= p.N) {
         return;
     }
-    const uint M = min(p.M, 8u);
     const uint K = p.K;
     const uint g_shift = group_shift(p.G);
     const uint n_groups = K >> g_shift;
+    RowPtrs<BITS> rptr;
+    rptr.init(w_q, scales, biases, p, row, n_groups);
 
-    float acc[NR][8];
-    RowPtrs<BITS> rows[NR];
+    for (uint m0 = 0u; m0 < p.M; m0 += 16u) {
+        const uint m_cnt = min(16u, p.M - m0);
+        float acc[16];
 #pragma unroll
-    for (uint r = 0; r < NR; ++r) {
-#pragma unroll
-        for (uint m = 0; m < 8; ++m) {
-            acc[r][m] = 0.0f;
+        for (uint m = 0u; m < 16u; ++m) {
+            acc[m] = 0.0f;
         }
-        rows[r].init(w_q, scales, biases, p, row0 + r, n_groups);
-    }
 
-    for (uint k_base = 0; k_base < K; k_base += 256) {
-        const uint k_idx = k_base + lane * 8;
-        if (k_idx < K) {
-            const uint g_idx = k_idx >> g_shift;
-            float wv[NR][8];
-            float sc[NR];
-            float bi[NR];
+        for (uint k_base = 0u; k_base < K; k_base += 256u) {
+            const uint k_idx = k_base + lane * 8u;
+            if (k_idx < K) {
+                const uint g_idx = k_idx >> g_shift;
+                float wv[8];
+                load_8_weights<BITS>(rptr.w, k_idx, wv);
+                const float sc = rptr.s[g_idx];
+                const float bi = rptr.b[g_idx];
+                if (m_cnt <= 8u) {
 #pragma unroll
-            for (uint r = 0; r < NR; ++r) {
-                load_8_weights<BITS>(rows[r].w, k_idx, wv[r]);
-                sc[r] = rows[r].s[g_idx];
-                bi[r] = rows[r].b[g_idx];
-            }
-            // Fully unrolled with a guard so acc stays in registers (M <= 8).
+                    for (uint m = 0u; m < 8u; ++m) {
+                        if (m < m_cnt) {
+                            float xv[8];
+                            load_x8(x + static_cast<size_t>(m0 + m) * static_cast<size_t>(K) + k_idx, xv);
+                            const float xs = sum8(xv);
+                            acc[m] = fmaf(dot8_ilp(wv, xv), sc, fmaf(xs, bi, acc[m]));
+                        }
+                    }
+                } else {
 #pragma unroll
-            for (uint m = 0; m < 8; ++m) {
-                if (m < M) {
-                    float xv[8];
-                    load_x8(x + static_cast<size_t>(m) * static_cast<size_t>(K) + k_idx, xv);
-                    const float xs = sum8(xv);
-#pragma unroll
-                    for (uint r = 0; r < NR; ++r) {
-                        const float dot = dot8_ilp(wv[r], xv);
-                        acc[r][m] = fmaf(dot, sc[r], fmaf(xs, bi[r], acc[r][m]));
+                    for (uint m = 0u; m < 16u; ++m) {
+                        if (m < m_cnt) {
+                            float xv[8];
+                            load_x8(x + static_cast<size_t>(m0 + m) * static_cast<size_t>(K) + k_idx, xv);
+                            const float xs = sum8(xv);
+                            acc[m] = fmaf(dot8_ilp(wv, xv), sc, fmaf(xs, bi, acc[m]));
+                        }
                     }
                 }
             }
         }
-    }
 
+        for (uint m = 0u; m < m_cnt; ++m) {
+            const float total = simd_sum(acc[m]);
+            if (lane == 0u) {
+                y[static_cast<size_t>(m0 + m) * static_cast<size_t>(p.N) + row] = bfloat(total);
+            }
+        }
+    }
+}
+
+// Split-K small-M / ultra-narrow-N kernel (N <= 512, e.g. hc.down N=260 K=8192 and shared_gate
+// N=1 K=2048): one block per output row, `blockDim.y` warps split K evenly and read weights once
+// across up to 16 batch tokens per pass.
+template <int BITS>
+__device__ __forceinline__ void qmm_splitk_small_m_impl(
+    const bfloat* __restrict__ x,
+    const uchar* __restrict__ w_q,
+    const bfloat* __restrict__ scales,
+    const bfloat* __restrict__ biases,
+    bfloat* __restrict__ y,
+    const QuantParams& p,
+    uint row
+) {
+    if (row >= p.N) {
+        return;
+    }
+    __shared__ float partial[16][32];
+    const uint warps = blockDim.y;
+    const uint warp = threadIdx.y;
+    const uint lane = threadIdx.x;
+    const uint K = p.K;
+    const uint g_shift = group_shift(p.G);
+    const uint n_groups = K >> g_shift;
+    const uint k_len = K / warps;
+    const uint k0 = warp * k_len;
+
+    RowPtrs<BITS> rptr;
+    rptr.init(w_q, scales, biases, p, row, n_groups);
+
+    for (uint m0 = 0u; m0 < p.M; m0 += 16u) {
+        const uint m_cnt = min(16u, p.M - m0);
+        float acc[16];
 #pragma unroll
-    for (uint r = 0; r < NR; ++r) {
-        const uint row = row0 + r;
+        for (uint m = 0u; m < 16u; ++m) {
+            acc[m] = 0.0f;
+        }
+
+        for (uint k_rel = 0u; k_rel < k_len; k_rel += 256u) {
+            const uint k_idx = k0 + k_rel + lane * 8u;
+            if (k_rel + lane * 8u < k_len && k_idx < K) {
+                const uint g_idx = k_idx >> g_shift;
+                float wv[8];
+                load_8_weights<BITS>(rptr.w, k_idx, wv);
+                const float sc = rptr.s[g_idx];
+                const float bi = rptr.b[g_idx];
+                if (m_cnt <= 8u) {
 #pragma unroll
-        for (uint m = 0; m < 8; ++m) {
-            // M is warp-uniform, so the collective below is convergent.
-            if (m < M) {
-                const float total = simd_sum(acc[r][m]);
-                if (lane == 0 && row < p.N) {
-                    y[static_cast<size_t>(m) * static_cast<size_t>(p.N) + row] = bfloat(total);
+                    for (uint m = 0u; m < 8u; ++m) {
+                        if (m < m_cnt) {
+                            float xv[8];
+                            load_x8(x + static_cast<size_t>(m0 + m) * static_cast<size_t>(K) + k_idx, xv);
+                            const float xs = sum8(xv);
+                            acc[m] = fmaf(dot8_ilp(wv, xv), sc, fmaf(xs, bi, acc[m]));
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (uint m = 0u; m < 16u; ++m) {
+                        if (m < m_cnt) {
+                            float xv[8];
+                            load_x8(x + static_cast<size_t>(m0 + m) * static_cast<size_t>(K) + k_idx, xv);
+                            const float xs = sum8(xv);
+                            acc[m] = fmaf(dot8_ilp(wv, xv), sc, fmaf(xs, bi, acc[m]));
+                        }
+                    }
                 }
             }
         }
+
+        for (uint m = 0u; m < m_cnt; ++m) {
+            const float total = simd_sum(acc[m]);
+            if (lane == 0u) {
+                partial[m][warp] = total;
+            }
+        }
+        threadgroup_barrier_all();
+        if (warp == 0u) {
+            for (uint m = 0u; m < m_cnt; ++m) {
+                const float sum = simd_sum(lane < warps ? partial[m][lane] : 0.0f);
+                if (lane == 0u) {
+                    y[static_cast<size_t>(m0 + m) * static_cast<size_t>(p.N) + row] = bfloat(sum);
+                }
+            }
+        }
+        threadgroup_barrier_all();
     }
 }
 
@@ -812,6 +894,10 @@ __device__ __forceinline__ void qmm_tiled_impl(const bfloat* __restrict__ x, con
     QMV_AFFINE_SPLITK_KERNEL(qmm_splitk_m2_##BITS##b, BITS, 2)                                     \
     QMV_AFFINE_SPLITK_KERNEL(qmm_splitk_m3_##BITS##b, BITS, 3)                                     \
     QMV_AFFINE_SPLITK_KERNEL(qmm_splitk_m4_##BITS##b, BITS, 4)                                     \
+    Q4_KERNEL qmm_splitk_small_m_##BITS##b(QMV_AFFINE_ARGS) {                                      \
+        qmv_detail::qmm_splitk_small_m_impl<BITS>(x, w_q, scales, biases, y, p,                    \
+                                                  threadgroup_position_in_grid().x);               \
+    }                                                                                              \
     Q4_KERNEL qmm_tiled_##BITS##b(QMV_AFFINE_ARGS) {                                               \
         qmv_detail::qmm_tiled_impl<BITS>(x, w_q, scales, biases, y, p,                             \
                                          threadgroup_position_in_grid());                         \

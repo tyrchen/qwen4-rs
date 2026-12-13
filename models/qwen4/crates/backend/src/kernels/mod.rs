@@ -1158,7 +1158,7 @@ impl<B: Backend> Qwen4Kernels<B> {
                 reason: format!("unsupported E={} top_k={}", params.e, params.top_k),
             });
         }
-        if params.s >= 16 && params.d.is_multiple_of(64) {
+        if params.s >= 64 && params.d.is_multiple_of(64) {
             batch.set_kernel(&self.moe_router_gemm)?;
             batch.set_buffer(0, x)?;
             batch.set_buffer(1, gate_w_bf16)?;

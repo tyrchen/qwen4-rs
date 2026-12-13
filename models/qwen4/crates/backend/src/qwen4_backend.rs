@@ -34,6 +34,15 @@ pub struct LaunchTuning {
     /// Minimum row count `M` where `qmv_or_qmm` switches from warp-per-row `qmm_small_m` to
     /// hardware matrix-unit `qmm_tiled` (`9` on Metal, `5` on CUDA SM80+ Tensor Cores).
     pub tiled_qmm_min_m: u32,
+    /// Minimum output width `N` where `qmm_tiled` (64-col tiles) saturates the GPU SMs; narrower
+    /// shapes with `M >= 5` stay on warp-per-row `qmm_small_m` or `qmm_splitk_small_m` (`0` on
+    /// Metal, `4096` on wide CUDA GPUs).
+    pub tiled_qmm_min_n: u32,
+    /// Rows per SIMD group computed by `qmm_small_m` (`2` on Metal, `1` on wide CUDA GPUs).
+    pub small_m_nr: u32,
+    /// Maximum output width `N` for `qmm_splitk_small_m` (`0` disables; `512` on wide CUDA GPUs
+    /// covers `hc.down` N=260 and `shared_gate` N=1 across all `M >= 5`).
+    pub splitk_small_m_max_n: u32,
 }
 
 /// Output rows each SIMD group computes in Qwen4's warp-per-rows decode kernels.
@@ -109,6 +118,9 @@ mod metal_impl {
             multiblock_argmax: false,
             grouped_moe_min_s: 8,
             tiled_qmm_min_m: 9,
+            tiled_qmm_min_n: 0,
+            small_m_nr: 2,
+            splitk_small_m_max_n: 0,
         }
     }
 
@@ -209,6 +221,9 @@ mod cuda_impl {
                 multiblock_argmax: true,
                 grouped_moe_min_s: 64,
                 tiled_qmm_min_m: 5,
+                tiled_qmm_min_n: 4096,
+                small_m_nr: 1,
+                splitk_small_m_max_n: 512,
             }
         }
     }

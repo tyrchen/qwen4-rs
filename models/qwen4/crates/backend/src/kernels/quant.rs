@@ -36,6 +36,9 @@ pub(crate) struct QuantKernels<B: Backend> {
     /// Split-K kernels indexed by `M - 1` for `M = 1..=4`; present when
     /// [`LaunchTuning::qmv_split_k_warps`] is above 1.
     split_k: Option<[[B::Kernel; 4]; 4]>,
+    /// General Split-K kernel for `M >= 5` on ultra-narrow `N <= splitk_small_m_max_n` shapes
+    /// (e.g. `hc.down` N=260, `shared_gate` N=1 on wide CUDA GPUs).
+    split_k_small_m: Option<[B::Kernel; 4]>,
     tuning: LaunchTuning,
 }
 
@@ -69,6 +72,11 @@ impl<B: Backend> QuantKernels<B> {
                     load4("qmm_splitk_m3")?,
                     load4("qmm_splitk_m4")?,
                 ])
+            } else {
+                None
+            },
+            split_k_small_m: if tuning.splitk_small_m_max_n > 0 && tuning.qmv_split_k_warps > 1 {
+                Some(load4("qmm_splitk_small_m")?)
             } else {
                 None
             },
@@ -218,6 +226,20 @@ impl<B: Backend> QuantKernels<B> {
             batch.dispatch_threadgroups((w.out_dim as usize, 1, 1), (32, split as usize, 1))?;
             return Ok(());
         }
+        if m >= 5
+            && w.out_dim <= self.tuning.splitk_small_m_max_n
+            && let Some(kernels) = &self.split_k_small_m
+            && (2..=32).contains(&split)
+            && w.in_dim.is_multiple_of(split.saturating_mul(w.group_size))
+        {
+            batch.set_kernel(&kernels[slot])?;
+            Self::bind(batch, x, w, y, &params)?;
+            batch.dispatch_threadgroups((w.out_dim as usize, 1, 1), (32, split as usize, 1))?;
+            return Ok(());
+        }
+        let prefer_small_m_narrow = (5..=32).contains(&m)
+            && self.tuning.tiled_qmm_min_n > 0
+            && w.out_dim < self.tuning.tiled_qmm_min_n;
         if m == 1 {
             let (pipe, nr) = if use_narrow {
                 (&self.qmv_narrow[slot], 1_usize)
@@ -232,12 +254,13 @@ impl<B: Backend> QuantKernels<B> {
                 .checked_mul(4)
                 .ok_or_else(overflow_err)?;
             batch.dispatch_threads((32, grid_y, 1), (32, 4, 1))?;
-        } else if m < self.tuning.tiled_qmm_min_m && m <= 8 {
+        } else if (m < self.tuning.tiled_qmm_min_m && m <= 8) || prefer_small_m_narrow {
+            let small_nr = self.tuning.small_m_nr.max(1) as usize;
             let (pipe, nr) = match m {
                 2 => (&self.qmm_m2[slot], 4_usize),
                 3 => (&self.qmm_m3[slot], 4_usize),
                 4 => (&self.qmm_m4[slot], 2_usize),
-                _ => (&self.small_m[slot], 2_usize),
+                _ => (&self.small_m[slot], small_nr),
             };
             batch.set_kernel(pipe)?;
             Self::bind(batch, x, w, y, &params)?;
