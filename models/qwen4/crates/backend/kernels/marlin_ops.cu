@@ -1576,76 +1576,6 @@ __device__ __forceinline__ void moe_marlin_gate_up_swiglu_4b_impl(
              static_cast<size_t>(warp_valid ? pair_warp : 0u)) *
             static_cast<size_t>(k_tiles);
 
-        if (m_cnt <= 2u) {
-            if (warp_valid) {
-                const bfloat* xr0 = x + static_cast<size_t>(s_toks[0]) * static_cast<size_t>(K);
-                const bfloat* xr1 = (m_cnt == 2u) ? (x + static_cast<size_t>(s_toks[1]) * static_cast<size_t>(K)) : xr0;
-                const uint pre = min(k_tiles, STAGES - 1u);
-#pragma unroll
-                for (uint i = 0u; i < STAGES - 1u; ++i) {
-                    if (i < pre) {
-                        const size_t tile_idx = warp_tile_base + static_cast<size_t>(i);
-                        cp_async_compressed_w_sb<4>(
-                            sW[i][sg_id], sSB[i][sg_id], gu_marlin + tile_idx * 32u, sb_marlin + tile_idx * 16u, lane, true);
-                        q4_cp_async_commit();
-                    }
-                }
-                if (m_cnt == 1u) {
-                    float g0 = 0.0f, u0 = 0.0f;
-                    for (uint kt = 0u; kt < k_tiles; ++kt) {
-                        const uint cur = kt % STAGES;
-                        if (kt + 1u < k_tiles) q4_cp_async_wait1();
-                        else q4_cp_async_wait0();
-                        simdgroup_barrier_all();
-                        if (kt + (STAGES - 1u) < k_tiles) {
-                            const uint nxt = (kt + (STAGES - 1u)) % STAGES;
-                            const size_t tile_idx = warp_tile_base + static_cast<size_t>(kt + (STAGES - 1u));
-                            cp_async_compressed_w_sb<4>(
-                                sW[nxt][sg_id], sSB[nxt][sg_id], gu_marlin + tile_idx * 32u, sb_marlin + tile_idx * 16u, lane, true);
-                            q4_cp_async_commit();
-                        }
-                        marlin_dot_k64_1row<4>(xr0, kt * BK, sW[cur][sg_id], sSB[cur][sg_id], lane, g0, u0);
-                    }
-                    g0 = reduce_tid4(g0);
-                    u0 = reduce_tid4(u0);
-                    const uint gn = n_blk * BN_OUT + sg_id * 8u + gid;
-                    if (tid4 == 0u && gn < p.I) {
-                        inter_out[static_cast<size_t>(s_slots[0]) * static_cast<size_t>(p.I) + gn] =
-                            bfloat(q4_silu(g0) * u0);
-                    }
-                } else {
-                    float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f;
-                    for (uint kt = 0u; kt < k_tiles; ++kt) {
-                        const uint cur = kt % STAGES;
-                        if (kt + 1u < k_tiles) q4_cp_async_wait1();
-                        else q4_cp_async_wait0();
-                        simdgroup_barrier_all();
-                        if (kt + (STAGES - 1u) < k_tiles) {
-                            const uint nxt = (kt + (STAGES - 1u)) % STAGES;
-                            const size_t tile_idx = warp_tile_base + static_cast<size_t>(kt + (STAGES - 1u));
-                            cp_async_compressed_w_sb<4>(
-                                sW[nxt][sg_id], sSB[nxt][sg_id], gu_marlin + tile_idx * 32u, sb_marlin + tile_idx * 16u, lane, true);
-                            q4_cp_async_commit();
-                        }
-                        marlin_dot_k64_2row<4>(xr0, xr1, kt * BK, sW[cur][sg_id], sSB[cur][sg_id], lane, g0, u0, g1, u1);
-                    }
-                    g0 = reduce_tid4(g0);
-                    u0 = reduce_tid4(u0);
-                    g1 = reduce_tid4(g1);
-                    u1 = reduce_tid4(u1);
-                    const uint gn = n_blk * BN_OUT + sg_id * 8u + gid;
-                    if (tid4 == 0u && gn < p.I) {
-                        inter_out[static_cast<size_t>(s_slots[0]) * static_cast<size_t>(p.I) + gn] =
-                            bfloat(q4_silu(g0) * u0);
-                        inter_out[static_cast<size_t>(s_slots[1]) * static_cast<size_t>(p.I) + gn] =
-                            bfloat(q4_silu(g1) * u1);
-                    }
-                }
-            }
-            threadgroup_barrier_all();
-            continue;
-        }
-
         const bfloat* a_ptr0 =
             (a_r0 < m_cnt) ? (x + static_cast<size_t>(s_toks[a_r0]) * static_cast<size_t>(K)) : nullptr;
         const bfloat* a_ptr1 =
@@ -1656,10 +1586,12 @@ __device__ __forceinline__ void moe_marlin_gate_up_swiglu_4b_impl(
         auto issue_stage = [&](uint stage, uint kt) {
             const uint gk_a = kt * BK + (a_c8 << 3);
             if (x_aligned16) {
-                const bool p0 = (a_ptr0 != nullptr);
-                const bool p1 = (a_ptr1 != nullptr);
-                q4_cp_async_16(&sA[stage][a_ks][swizzle_c4(a_r0, a_c4)], p0 ? (a_ptr0 + gk_a) : x, p0);
-                q4_cp_async_16(&sA[stage][a_ks][swizzle_c4(a_r1, a_c4)], p1 ? (a_ptr1 + gk_a) : x, p1);
+                if (a_ptr0 != nullptr) {
+                    q4_cp_async_16(&sA[stage][a_ks][swizzle_c4(a_r0, a_c4)], a_ptr0 + gk_a, true);
+                }
+                if (a_ptr1 != nullptr) {
+                    q4_cp_async_16(&sA[stage][a_ks][swizzle_c4(a_r1, a_c4)], a_ptr1 + gk_a, true);
+                }
             } else {
                 uint4 v0 = make_uint4(0u, 0u, 0u, 0u);
                 uint4 v1 = make_uint4(0u, 0u, 0u, 0u);
@@ -1821,88 +1753,6 @@ __device__ __forceinline__ void moe_marlin_down_4b_impl(
              static_cast<size_t>(warp_valid ? n_tile_warp : 0u)) *
             static_cast<size_t>(k_tiles);
 
-        if (m_cnt <= 2u) {
-            if (warp_valid) {
-                const bfloat* xr0 = inter + static_cast<size_t>(s_slots[0]) * static_cast<size_t>(K);
-                const bfloat* xr1 = (m_cnt == 2u) ? (inter + static_cast<size_t>(s_slots[1]) * static_cast<size_t>(K)) : xr0;
-                const uint pre = min(k_tiles, STAGES - 1u);
-#pragma unroll
-                for (uint i = 0u; i < STAGES - 1u; ++i) {
-                    if (i < pre) {
-                        const size_t tile_idx = warp_tile_base + static_cast<size_t>(i);
-                        cp_async_compressed_w_sb<4>(
-                            sW[i][sg_id], sSB[i][sg_id], down_marlin + tile_idx * 32u, sb_marlin + tile_idx * 16u, lane, true);
-                        q4_cp_async_commit();
-                    }
-                }
-                if (m_cnt == 1u) {
-                    float a0 = 0.0f, a1 = 0.0f;
-                    for (uint kt = 0u; kt < k_tiles; ++kt) {
-                        const uint cur = kt % STAGES;
-                        if (kt + 1u < k_tiles) q4_cp_async_wait1();
-                        else q4_cp_async_wait0();
-                        simdgroup_barrier_all();
-                        if (kt + (STAGES - 1u) < k_tiles) {
-                            const uint nxt = (kt + (STAGES - 1u)) % STAGES;
-                            const size_t tile_idx = warp_tile_base + static_cast<size_t>(kt + (STAGES - 1u));
-                            cp_async_compressed_w_sb<4>(
-                                sW[nxt][sg_id], sSB[nxt][sg_id], down_marlin + tile_idx * 32u, sb_marlin + tile_idx * 16u, lane, true);
-                            q4_cp_async_commit();
-                        }
-                        marlin_dot_k64_1row<4>(xr0, kt * BK, sW[cur][sg_id], sSB[cur][sg_id], lane, a0, a1);
-                    }
-                    a0 = reduce_tid4(a0);
-                    a1 = reduce_tid4(a1);
-                    const uint gn0 = n_blk * BN + sg_id * 16u + gid;
-                    const uint gn1 = gn0 + 8u;
-                    if (tid4 == 0u) {
-                        const float wt0 = s_w[0];
-                        bfloat* dst = expert_out + static_cast<size_t>(s_slots[0]) * static_cast<size_t>(p.D);
-                        if (gn0 < p.D) dst[gn0] = bfloat(a0 * wt0);
-                        if (gn1 < p.D) dst[gn1] = bfloat(a1 * wt0);
-                    }
-                } else {
-                    float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;
-                    for (uint kt = 0u; kt < k_tiles; ++kt) {
-                        const uint cur = kt % STAGES;
-                        if (kt + 1u < k_tiles) q4_cp_async_wait1();
-                        else q4_cp_async_wait0();
-                        simdgroup_barrier_all();
-                        if (kt + (STAGES - 1u) < k_tiles) {
-                            const uint nxt = (kt + (STAGES - 1u)) % STAGES;
-                            const size_t tile_idx = warp_tile_base + static_cast<size_t>(kt + (STAGES - 1u));
-                            cp_async_compressed_w_sb<4>(
-                                sW[nxt][sg_id], sSB[nxt][sg_id], down_marlin + tile_idx * 32u, sb_marlin + tile_idx * 16u, lane, true);
-                            q4_cp_async_commit();
-                        }
-                        marlin_dot_k64_2row<4>(xr0, xr1, kt * BK, sW[cur][sg_id], sSB[cur][sg_id], lane, a00, a01, a10, a11);
-                    }
-                    a00 = reduce_tid4(a00);
-                    a01 = reduce_tid4(a01);
-                    a10 = reduce_tid4(a10);
-                    a11 = reduce_tid4(a11);
-                    const uint gn0 = n_blk * BN + sg_id * 16u + gid;
-                    const uint gn1 = gn0 + 8u;
-                    if (tid4 == 0u) {
-                        const float wt0 = s_w[0];
-                        const float wt1 = s_w[1];
-                        bfloat* dst0 = expert_out + static_cast<size_t>(s_slots[0]) * static_cast<size_t>(p.D);
-                        bfloat* dst1 = expert_out + static_cast<size_t>(s_slots[1]) * static_cast<size_t>(p.D);
-                        if (gn0 < p.D) {
-                            dst0[gn0] = bfloat(a00 * wt0);
-                            dst1[gn0] = bfloat(a10 * wt1);
-                        }
-                        if (gn1 < p.D) {
-                            dst0[gn1] = bfloat(a01 * wt0);
-                            dst1[gn1] = bfloat(a11 * wt1);
-                        }
-                    }
-                }
-            }
-            threadgroup_barrier_all();
-            continue;
-        }
-
         const bfloat* a_ptr0 =
             (a_r0 < m_cnt) ? (inter + static_cast<size_t>(s_slots[a_r0]) * static_cast<size_t>(K)) : nullptr;
         const bfloat* a_ptr1 =
@@ -1913,10 +1763,12 @@ __device__ __forceinline__ void moe_marlin_down_4b_impl(
         auto issue_stage = [&](uint stage, uint kt) {
             const uint gk_a = kt * BK + (a_c8 << 3);
             if (inter_aligned16) {
-                const bool p0 = (a_ptr0 != nullptr);
-                const bool p1 = (a_ptr1 != nullptr);
-                q4_cp_async_16(&sA[stage][a_ks][swizzle_c4(a_r0, a_c4)], p0 ? (a_ptr0 + gk_a) : inter, p0);
-                q4_cp_async_16(&sA[stage][a_ks][swizzle_c4(a_r1, a_c4)], p1 ? (a_ptr1 + gk_a) : inter, p1);
+                if (a_ptr0 != nullptr) {
+                    q4_cp_async_16(&sA[stage][a_ks][swizzle_c4(a_r0, a_c4)], a_ptr0 + gk_a, true);
+                }
+                if (a_ptr1 != nullptr) {
+                    q4_cp_async_16(&sA[stage][a_ks][swizzle_c4(a_r1, a_c4)], a_ptr1 + gk_a, true);
+                }
             } else {
                 uint4 v0 = make_uint4(0u, 0u, 0u, 0u);
                 uint4 v1 = make_uint4(0u, 0u, 0u, 0u);
@@ -2244,14 +2096,12 @@ __device__ __forceinline__ void qmv_marlin_impl(
     const MarlinGemmParams& p,
     uint3 tgid
 ) {
-    constexpr uint STAGES = 3u;
     constexpr uint BK = 64u;
     constexpr uint W_STRIDE_U4 = (BITS == 4) ? 32u : 64u;
     constexpr uint TILE_OUT = IS_SWIGLU ? 8u : 16u;
 
-    __shared__ uint4 sW[STAGES][4u][W_STRIDE_U4];
-    __shared__ __align__(16) uint sSB[STAGES][4u][16u];
-    __shared__ float s_red[4u][4u][16u];  // [warp][m][row_in_tile]
+    // Zero sW/sSB SMEM! Direct register `__ldg` of coalesced 512B Marlin tiles -> 16 CTAs/SM!
+    __shared__ float s_red[4u][2u][16u];  // [warp][m=0..1][row_in_tile] = 512 B!
     __shared__ uint s_is_last;
 
     const uint n_tile = tgid.x;
@@ -2265,80 +2115,46 @@ __device__ __forceinline__ void qmv_marlin_impl(
     const uint tid = sg_id * 32u + lane;
     const uint gid = lane >> 2;
     const uint tid4 = lane & 3u;
-    const uint M = min(p.M, 4u);
+    const uint M = min(p.M, 2u);
     const uint K = p.K;
     const uint k_tiles = K >> 6;
     const uint split_k = p.split_k;
     const uint kt_per_split = (k_tiles + split_k - 1u) / split_k;
     const uint split_kt0 = tgid.z * kt_per_split;
     const uint split_kt1 = min(split_kt0 + kt_per_split, k_tiles);
-    const uint warp_kt_count = (split_kt1 > split_kt0 + sg_id) ? ((split_kt1 - split_kt0 - sg_id + 3u) >> 2) : 0u;
     const size_t tile_base_n = static_cast<size_t>(n_tile) * static_cast<size_t>(k_tiles);
 
-    const bfloat* xr[4];
-#pragma unroll
-    for (uint m = 0u; m < 4u; ++m) {
-        xr[m] = x + static_cast<size_t>(min(m, M - 1u)) * static_cast<size_t>(K);
-    }
+    const bfloat* xr0 = x;
+    const bfloat* xr1 = (M == 2u) ? (x + static_cast<size_t>(K)) : x;
 
-    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-    if (warp_kt_count > 0u) {
-        const uint pre = min(warp_kt_count, STAGES - 1u);
-#pragma unroll
-        for (uint i = 0u; i < STAGES - 1u; ++i) {
-            if (i < pre) {
-                const uint kt = split_kt0 + sg_id + i * 4u;
-                const size_t tile_idx = tile_base_n + static_cast<size_t>(kt);
-                cp_async_compressed_w_sb<BITS>(
-                    sW[i][sg_id], sSB[i][sg_id],
-                    w_marlin + tile_idx * W_STRIDE_U4, sb_marlin + tile_idx * 16u, lane, true);
-                q4_cp_async_commit();
-            }
+    float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+    if (M == 1u) {
+        for (uint kt = split_kt0 + sg_id; kt < split_kt1; kt += 4u) {
+            const size_t tile_idx = tile_base_n + static_cast<size_t>(kt);
+            marlin_dot_k64_1row<BITS>(
+                xr0, kt * BK, w_marlin + tile_idx * W_STRIDE_U4, sb_marlin + tile_idx * 16u, lane, a00, a01);
         }
-        for (uint it = 0u; it < warp_kt_count; ++it) {
-            const uint cur = it % STAGES;
-            const uint kt = split_kt0 + sg_id + it * 4u;
-            if (it + 1u < warp_kt_count) q4_cp_async_wait1();
-            else q4_cp_async_wait0();
-            simdgroup_barrier_all();
-            if (it + (STAGES - 1u) < warp_kt_count) {
-                const uint nxt = (it + (STAGES - 1u)) % STAGES;
-                const uint kt_n = split_kt0 + sg_id + (it + (STAGES - 1u)) * 4u;
-                const size_t tile_idx = tile_base_n + static_cast<size_t>(kt_n);
-                cp_async_compressed_w_sb<BITS>(
-                    sW[nxt][sg_id], sSB[nxt][sg_id],
-                    w_marlin + tile_idx * W_STRIDE_U4, sb_marlin + tile_idx * 16u, lane, true);
-                q4_cp_async_commit();
-            }
-            if (M == 1u) {
-                marlin_dot_k64_1row<BITS>(xr[0], kt * BK, sW[cur][sg_id], sSB[cur][sg_id], lane, acc0[0], acc1[0]);
-            } else if (M == 2u) {
-                marlin_dot_k64_2row<BITS>(
-                    xr[0], xr[1], kt * BK, sW[cur][sg_id], sSB[cur][sg_id], lane, acc0[0], acc1[0], acc0[1], acc1[1]);
-            } else {
-                marlin_dot_k64_2row<BITS>(
-                    xr[0], xr[1], kt * BK, sW[cur][sg_id], sSB[cur][sg_id], lane, acc0[0], acc1[0], acc0[1], acc1[1]);
-                if (M == 3u) {
-                    marlin_dot_k64_1row<BITS>(xr[2], kt * BK, sW[cur][sg_id], sSB[cur][sg_id], lane, acc0[2], acc1[2]);
-                } else {
-                    marlin_dot_k64_2row<BITS>(
-                        xr[2], xr[3], kt * BK, sW[cur][sg_id], sSB[cur][sg_id], lane, acc0[2], acc1[2], acc0[3], acc1[3]);
-                }
-            }
+    } else {
+        for (uint kt = split_kt0 + sg_id; kt < split_kt1; kt += 4u) {
+            const size_t tile_idx = tile_base_n + static_cast<size_t>(kt);
+            marlin_dot_k64_2row<BITS>(
+                xr0, xr1, kt * BK, w_marlin + tile_idx * W_STRIDE_U4, sb_marlin + tile_idx * 16u, lane,
+                a00, a01, a10, a11);
         }
     }
 
-#pragma unroll
-    for (uint m = 0u; m < 4u; ++m) {
-        if (m < M) {
-            const float v0 = reduce_tid4(acc0[m]);
-            const float v1 = reduce_tid4(acc1[m]);
-            if (tid4 == 0u) {
-                s_red[sg_id][m][gid] = v0;
-                s_red[sg_id][m][8u + gid] = v1;
-            }
+    a00 = reduce_tid4(a00);
+    a01 = reduce_tid4(a01);
+    if (tid4 == 0u) {
+        s_red[sg_id][0][gid] = a00;
+        s_red[sg_id][0][8u + gid] = a01;
+    }
+    if (M == 2u) {
+        a10 = reduce_tid4(a10);
+        a11 = reduce_tid4(a11);
+        if (tid4 == 0u) {
+            s_red[sg_id][1][gid] = a10;
+            s_red[sg_id][1][8u + gid] = a11;
         }
     }
     threadgroup_barrier_all();
@@ -2370,7 +2186,7 @@ __device__ __forceinline__ void qmv_marlin_impl(
         return;
     }
 
-    constexpr uint ELEMS = 4u * 16u;
+    constexpr uint ELEMS = 2u * 16u;
     const size_t split_base = (static_cast<size_t>(n_tile) * static_cast<size_t>(split_k) + static_cast<size_t>(tgid.z)) *
                               static_cast<size_t>(ELEMS);
     if (tid < M * 16u) {
@@ -2416,7 +2232,7 @@ __device__ __forceinline__ void qmv_marlin_impl(
     }
 }
 
-// Small-M (S = 1..4) fused HC scale_silu + Marlin up + post_mix + inject GEMV (128 CTAs, 4 warps = 4 HC streams).
+// Small-M (S = 1..2) fused HC scale_silu + Marlin up + post_mix + inject GEMV (zero sW SMEM!).
 template <int BITS>
 __device__ __forceinline__ void hc_up_post_mix_marlin_gemv_impl(
     const bfloat* __restrict__ down,
@@ -2428,16 +2244,13 @@ __device__ __forceinline__ void hc_up_post_mix_marlin_gemv_impl(
     const MarlinHcUpParams& p,
     uint3 tgid
 ) {
-    constexpr uint STAGES = 3u;
     constexpr uint BK = 64u;
     constexpr uint W_STRIDE_U4 = (BITS == 4) ? 32u : 64u;
-    __shared__ bfloat s_silu[4u][256u];  // 2 KiB: SiLU(down[0..S, 0..256] * inv_hc)
-    __shared__ uint4 sW[STAGES][4u][W_STRIDE_U4];
-    __shared__ __align__(16) uint sSB[STAGES][4u][16u];
-    __shared__ float s_mix[4u][4u][16u];  // [hc][s][16] = 1 KiB
+    __shared__ bfloat s_silu[2u][256u];  // 1 KiB
+    __shared__ float s_mix[4u][2u][16u];  // 512 B
 
     const uint d_block = tgid.x * 16u;
-    const uint S = min(p.S, 4u);
+    const uint S = min(p.S, 2u);
     if (d_block >= p.D || S == 0u) return;
 
     const uint lane = thread_index_in_simdgroup();
@@ -2450,17 +2263,6 @@ __device__ __forceinline__ void hc_up_post_mix_marlin_gemv_impl(
     const uint k_tiles = K >> 6;
     const uint n_tile_warp = (sg_id * p.D + d_block) >> 4;
     const size_t warp_tile_base = static_cast<size_t>(n_tile_warp) * static_cast<size_t>(k_tiles);
-
-    const uint pre = min(k_tiles, STAGES - 1u);
-#pragma unroll
-    for (uint i = 0u; i < STAGES - 1u; ++i) {
-        if (i < pre) {
-            const size_t tile_idx = warp_tile_base + static_cast<size_t>(i);
-            cp_async_compressed_w_sb<BITS>(
-                sW[i][sg_id], sSB[i][sg_id], up_marlin + tile_idx * W_STRIDE_U4, up_sb + tile_idx * 16u, lane, true);
-            q4_cp_async_commit();
-        }
-    }
 
     if (tgid.x == 0u && p.emit_inject != 0u && tid < S * p.HC) {
         const uint m = tid / p.HC;
@@ -2477,46 +2279,39 @@ __device__ __forceinline__ void hc_up_post_mix_marlin_gemv_impl(
     }
     threadgroup_barrier_all();
 
-    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint kt = 0u; kt < k_tiles; ++kt) {
-        const uint cur = kt % STAGES;
-        if (kt + 1u < k_tiles) q4_cp_async_wait1();
-        else q4_cp_async_wait0();
-        simdgroup_barrier_all();
-        if (kt + (STAGES - 1u) < k_tiles) {
-            const uint nxt = (kt + (STAGES - 1u)) % STAGES;
-            const size_t tile_idx = warp_tile_base + static_cast<size_t>(kt + (STAGES - 1u));
-            cp_async_compressed_w_sb<BITS>(
-                sW[nxt][sg_id], sSB[nxt][sg_id], up_marlin + tile_idx * W_STRIDE_U4, up_sb + tile_idx * 16u, lane, true);
-            q4_cp_async_commit();
+    float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+    if (S == 1u) {
+        for (uint kt = 0u; kt < k_tiles; ++kt) {
+            const size_t tile_idx = warp_tile_base + static_cast<size_t>(kt);
+            marlin_dot_k64_1row<BITS, false>(
+                s_silu[0], kt * BK, up_marlin + tile_idx * W_STRIDE_U4, up_sb + tile_idx * 16u, lane, a00, a01);
         }
-        if (S == 1u) {
-            marlin_dot_k64_1row<BITS, false>(s_silu[0], kt * BK, sW[cur][sg_id], sSB[cur][sg_id], lane, acc0[0], acc1[0]);
-        } else if (S == 2u) {
+    } else {
+        for (uint kt = 0u; kt < k_tiles; ++kt) {
+            const size_t tile_idx = warp_tile_base + static_cast<size_t>(kt);
             marlin_dot_k64_2row<BITS, false>(
-                s_silu[0], s_silu[1], kt * BK, sW[cur][sg_id], sSB[cur][sg_id], lane, acc0[0], acc1[0], acc0[1], acc1[1]);
-        } else {
-            marlin_dot_k64_2row<BITS, false>(
-                s_silu[0], s_silu[1], kt * BK, sW[cur][sg_id], sSB[cur][sg_id], lane, acc0[0], acc1[0], acc0[1], acc1[1]);
-            if (S == 3u) {
-                marlin_dot_k64_1row<BITS, false>(s_silu[2], kt * BK, sW[cur][sg_id], sSB[cur][sg_id], lane, acc0[2], acc1[2]);
-            } else {
-                marlin_dot_k64_2row<BITS, false>(
-                    s_silu[2], s_silu[3], kt * BK, sW[cur][sg_id], sSB[cur][sg_id], lane, acc0[2], acc1[2], acc0[3], acc1[3]);
-            }
+                s_silu[0], s_silu[1], kt * BK, up_marlin + tile_idx * W_STRIDE_U4, up_sb + tile_idx * 16u, lane,
+                a00, a01, a10, a11);
         }
     }
 
     const size_t hc_d = static_cast<size_t>(p.HC) * static_cast<size_t>(p.D);
-    for (uint m = 0u; m < S; ++m) {
-        const float v0 = reduce_tid4(acc0[m]);
-        const float v1 = reduce_tid4(acc1[m]);
+    a00 = reduce_tid4(a00);
+    a01 = reduce_tid4(a01);
+    if (tid4 == 0u) {
+        const float n0 = static_cast<float>(normed[static_cast<size_t>(sg_id) * p.D + d_block + gid]);
+        const float n1 = static_cast<float>(normed[static_cast<size_t>(sg_id) * p.D + d_block + gid + 8u]);
+        s_mix[sg_id][0][gid] = q4_sigmoid(a00) * n0;
+        s_mix[sg_id][0][8u + gid] = q4_sigmoid(a01) * n1;
+    }
+    if (S == 2u) {
+        a10 = reduce_tid4(a10);
+        a11 = reduce_tid4(a11);
         if (tid4 == 0u) {
-            const float n0 = static_cast<float>(normed[static_cast<size_t>(m) * hc_d + static_cast<size_t>(sg_id) * p.D + d_block + gid]);
-            const float n1 = static_cast<float>(normed[static_cast<size_t>(m) * hc_d + static_cast<size_t>(sg_id) * p.D + d_block + gid + 8u]);
-            s_mix[sg_id][m][gid] = q4_sigmoid(v0) * n0;
-            s_mix[sg_id][m][8u + gid] = q4_sigmoid(v1) * n1;
+            const float n0 = static_cast<float>(normed[hc_d + static_cast<size_t>(sg_id) * p.D + d_block + gid]);
+            const float n1 = static_cast<float>(normed[hc_d + static_cast<size_t>(sg_id) * p.D + d_block + gid + 8u]);
+            s_mix[sg_id][1][gid] = q4_sigmoid(a10) * n0;
+            s_mix[sg_id][1][8u + gid] = q4_sigmoid(a11) * n1;
         }
     }
     threadgroup_barrier_all();
@@ -2532,8 +2327,7 @@ __device__ __forceinline__ void hc_up_post_mix_marlin_gemv_impl(
     }
 }
 
-// Small-S (S = 1..2) Direct Marlin MoE Gate+Up+SwiGLU GEMV:
-// Grid: (ceil(I/8), top_k, S) = (64, 8, S) = 512 CTAs at B=1! Block: (32, 4, 1) splitting K across 4 warps.
+// Small-S (S = 1..2) Direct Marlin MoE Gate+Up+SwiGLU GEMV (zero sW SMEM -> 16 CTAs/SM!):
 __device__ __forceinline__ void moe_marlin_gemv_gate_up_swiglu_4b_impl(
     const bfloat* __restrict__ x,
     const int* __restrict__ top_idx,
@@ -2543,10 +2337,7 @@ __device__ __forceinline__ void moe_marlin_gemv_gate_up_swiglu_4b_impl(
     const MarlinMoeParams& p,
     uint3 tgid
 ) {
-    constexpr uint STAGES = 3u;
     constexpr uint BK = 64u;
-    __shared__ uint4 sW[STAGES][4u][32u];
-    __shared__ __align__(16) uint sSB[STAGES][4u][16u];
     __shared__ float s_g[4u][8u];
     __shared__ float s_u[4u][8u];
 
@@ -2564,7 +2355,6 @@ __device__ __forceinline__ void moe_marlin_gemv_gate_up_swiglu_4b_impl(
     const uint tid4 = lane & 3u;
     const uint K = p.D;
     const uint k_tiles = K >> 6;
-    const uint warp_kt = (k_tiles > sg_id) ? ((k_tiles - sg_id + 3u) >> 2) : 0u;
     const size_t tile_base =
         (static_cast<size_t>(expert) * static_cast<size_t>(pair_per_expert) + static_cast<size_t>(pair_tile)) *
         static_cast<size_t>(k_tiles);
@@ -2572,34 +2362,9 @@ __device__ __forceinline__ void moe_marlin_gemv_gate_up_swiglu_4b_impl(
 
     float g_acc = 0.0f;
     float u_acc = 0.0f;
-    if (warp_kt > 0u) {
-        const uint pre = min(warp_kt, STAGES - 1u);
-#pragma unroll
-        for (uint i = 0u; i < STAGES - 1u; ++i) {
-            if (i < pre) {
-                const uint kt = sg_id + i * 4u;
-                const size_t tile_idx = tile_base + static_cast<size_t>(kt);
-                cp_async_compressed_w_sb<4>(
-                    sW[i][sg_id], sSB[i][sg_id], gu_marlin + tile_idx * 32u, sb_marlin + tile_idx * 16u, lane, true);
-                q4_cp_async_commit();
-            }
-        }
-        for (uint it = 0u; it < warp_kt; ++it) {
-            const uint cur = it % STAGES;
-            const uint kt = sg_id + it * 4u;
-            if (it + 1u < warp_kt) q4_cp_async_wait1();
-            else q4_cp_async_wait0();
-            simdgroup_barrier_all();
-            if (it + (STAGES - 1u) < warp_kt) {
-                const uint nxt = (it + (STAGES - 1u)) % STAGES;
-                const uint kt_n = sg_id + (it + (STAGES - 1u)) * 4u;
-                const size_t tile_idx = tile_base + static_cast<size_t>(kt_n);
-                cp_async_compressed_w_sb<4>(
-                    sW[nxt][sg_id], sSB[nxt][sg_id], gu_marlin + tile_idx * 32u, sb_marlin + tile_idx * 16u, lane, true);
-                q4_cp_async_commit();
-            }
-            marlin_dot_k64_1row<4>(xr, kt * BK, sW[cur][sg_id], sSB[cur][sg_id], lane, g_acc, u_acc);
-        }
+    for (uint kt = sg_id; kt < k_tiles; kt += 4u) {
+        const size_t tile_idx = tile_base + static_cast<size_t>(kt);
+        marlin_dot_k64_1row<4>(xr, kt * BK, gu_marlin + tile_idx * 32u, sb_marlin + tile_idx * 16u, lane, g_acc, u_acc);
     }
     g_acc = reduce_tid4(g_acc);
     u_acc = reduce_tid4(u_acc);
@@ -2619,8 +2384,7 @@ __device__ __forceinline__ void moe_marlin_gemv_gate_up_swiglu_4b_impl(
     }
 }
 
-// Small-S (S = 1..2) Fused Marlin MoE Down + Weighted Sum + Shared Combine GEMV:
-// Grid: (ceil(D/16), S, 1) = (128, S, 1), Block: (32, 4, 1). Zero `expert_out` DRAM round-trip!
+// Small-S (S = 1..2) Fused Marlin MoE Down + Weighted Sum + Shared Combine GEMV (zero sW SMEM!):
 __device__ __forceinline__ void moe_marlin_gemv_down_combine_4b_impl(
     const bfloat* __restrict__ inter,
     const int* __restrict__ top_idx,
@@ -2633,10 +2397,7 @@ __device__ __forceinline__ void moe_marlin_gemv_down_combine_4b_impl(
     const MarlinMoeParams& p,
     uint3 tgid
 ) {
-    constexpr uint STAGES = 3u;
     constexpr uint BK = 64u;
-    __shared__ uint4 sW[STAGES][4u][32u];
-    __shared__ __align__(16) uint sSB[STAGES][4u][16u];
     __shared__ float s_acc[4u][16u];
 
     const uint n_tile = tgid.x;
@@ -2663,29 +2424,9 @@ __device__ __forceinline__ void moe_marlin_gemv_down_combine_4b_impl(
             static_cast<size_t>(k_tiles);
 
         float a0 = 0.0f, a1 = 0.0f;
-        const uint pre = min(k_tiles, STAGES - 1u);
-#pragma unroll
-        for (uint i = 0u; i < STAGES - 1u; ++i) {
-            if (i < pre) {
-                const size_t tile_idx = tile_base + static_cast<size_t>(i);
-                cp_async_compressed_w_sb<4>(
-                    sW[i][sg_id], sSB[i][sg_id], down_marlin + tile_idx * 32u, sb_marlin + tile_idx * 16u, lane, true);
-                q4_cp_async_commit();
-            }
-        }
         for (uint kt = 0u; kt < k_tiles; ++kt) {
-            const uint cur = kt % STAGES;
-            if (kt + 1u < k_tiles) q4_cp_async_wait1();
-            else q4_cp_async_wait0();
-            simdgroup_barrier_all();
-            if (kt + (STAGES - 1u) < k_tiles) {
-                const uint nxt = (kt + (STAGES - 1u)) % STAGES;
-                const size_t tile_idx = tile_base + static_cast<size_t>(kt + (STAGES - 1u));
-                cp_async_compressed_w_sb<4>(
-                    sW[nxt][sg_id], sSB[nxt][sg_id], down_marlin + tile_idx * 32u, sb_marlin + tile_idx * 16u, lane, true);
-                q4_cp_async_commit();
-            }
-            marlin_dot_k64_1row<4>(xr, kt * BK, sW[cur][sg_id], sSB[cur][sg_id], lane, a0, a1);
+            const size_t tile_idx = tile_base + static_cast<size_t>(kt);
+            marlin_dot_k64_1row<4>(xr, kt * BK, down_marlin + tile_idx * 32u, sb_marlin + tile_idx * 16u, lane, a0, a1);
         }
         sum0 = fmaf(a0, wt, sum0);
         sum1 = fmaf(a1, wt, sum1);

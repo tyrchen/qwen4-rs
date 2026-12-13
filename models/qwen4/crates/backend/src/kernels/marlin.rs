@@ -403,27 +403,16 @@ impl<B: Backend> MarlinKernels<B> {
         if total_tiles == 0 || total_tiles > MARLIN_SPLIT_K_MAX_TILES || k_tiles < 4 {
             return 1;
         }
-        let target_blocks = (self.sm_count as usize).saturating_mul(2).max(216);
+        // Pick an exact integer split_k (not restricted to powers of 2!) targeting 1–2 full waves
+        // of `sm_count` (e.g. `hc.down` 9 tiles * 12 = 108 CTAs -> zero wave-tail!).
+        let target_blocks = (self.sm_count as usize).max(108);
         if total_tiles >= target_blocks {
             return 1;
         }
-        let desired = target_blocks.div_ceil(total_tiles);
+        let desired = (target_blocks / total_tiles).max(1);
         let max_by_k = k_tiles / 2;
         let max_by_buf = MARLIN_SPLIT_K_MAX_TILE_SPLITS / total_tiles;
-        let raw = desired.min(max_by_k).min(max_by_buf).min(32);
-        if raw >= 32 {
-            32
-        } else if raw >= 16 {
-            16
-        } else if raw >= 8 {
-            8
-        } else if raw >= 4 {
-            4
-        } else if raw >= 2 {
-            2
-        } else {
-            1
-        }
+        u32::try_from(desired.min(max_by_k).min(max_by_buf).clamp(1, 32)).unwrap_or(1)
     }
 
     fn choose_qmv_split_k(&self, n_tiles: usize, k_tiles: usize) -> u32 {
@@ -434,19 +423,10 @@ impl<B: Backend> MarlinKernels<B> {
         if n_tiles >= target_blocks {
             return 1;
         }
-        let desired = target_blocks.div_ceil(n_tiles);
+        let desired = (target_blocks / n_tiles).max(1);
         let max_by_k = k_tiles / 8;
         let max_by_buf = MARLIN_SPLIT_K_MAX_TILE_SPLITS / n_tiles;
-        let raw = desired.min(max_by_k).min(max_by_buf).min(8);
-        if raw >= 8 {
-            8
-        } else if raw >= 4 {
-            4
-        } else if raw >= 2 {
-            2
-        } else {
-            1
-        }
+        u32::try_from(desired.min(max_by_k).min(max_by_buf).clamp(1, 16)).unwrap_or(1)
     }
 
     /// Encodes `y [M, N] = x [M, K] @ dequant(W)^T` using direct Marlin GEMV (`M <= 4`),
@@ -465,7 +445,7 @@ impl<B: Backend> MarlinKernels<B> {
         m: u32,
     ) -> Result<()> {
         let k_tiles = (w.in_dim as usize) / 64;
-        if m <= 4 {
+        if m <= 2 {
             let kernel = match w.bits {
                 4 => &self.qmv_4b,
                 8 => &self.qmv_8b,
@@ -576,7 +556,7 @@ impl<B: Backend> MarlinKernels<B> {
         m: u32,
     ) -> Result<()> {
         let k_tiles = (w.in_dim as usize) / 64;
-        if m <= 4 {
+        if m <= 2 {
             let kernel = match w.bits {
                 4 => &self.qmv_swiglu_4b,
                 8 => &self.qmv_swiglu_8b,
@@ -670,7 +650,7 @@ impl<B: Backend> MarlinKernels<B> {
             emit_inject: u32::from(emit_inject),
         };
         let tg_x = (d as usize).div_ceil(16);
-        if s <= 4 {
+        if s <= 2 {
             let kernel = match up.bits {
                 4 => &self.hc_up_gemv_4b,
                 8 => &self.hc_up_gemv_8b,
@@ -767,7 +747,7 @@ impl<B: Backend> MarlinKernels<B> {
             .min(MARLIN_MOE_MAX_TASKS);
         let n_blocks = (params.i as usize).div_ceil(16);
         let max_work = max_tasks.saturating_mul(n_blocks);
-        let persistent = (self.sm_count as usize).saturating_mul(8);
+        let persistent = (self.sm_count as usize).saturating_mul(10);
         let grid_x = max_work.min(persistent).max(1);
         let mp = MarlinMoeParams {
             s: params.s,
@@ -811,7 +791,7 @@ impl<B: Backend> MarlinKernels<B> {
             .min(MARLIN_MOE_MAX_TASKS);
         let n_blocks = (params.d as usize).div_ceil(32);
         let max_work = max_tasks.saturating_mul(n_blocks);
-        let persistent = (self.sm_count as usize).saturating_mul(8);
+        let persistent = (self.sm_count as usize).saturating_mul(10);
         let grid_x = max_work.min(persistent).max(1);
         let mp = MarlinMoeParams {
             s: params.s,
