@@ -508,3 +508,122 @@ Q4_KERNEL gdn_step_batched_native(Q4_GRID_PARAM, const bfloat* __restrict__ q, c
         *reinterpret_cast<float4*>(state + row_off) = make_float4(st[r][0], st[r][1], st[r][2], st[r][3]);
     }
 }
+
+// 6. Fused Batched DeltaNet Step + Gated RMSNorm (`gdn_step_norm_gated_batched_native`):
+//    One block of 8 warps (256 threads) owns ONE entire (b, hv) head (`D = 128`): each warp updates
+//    16 Dv rows of `rec_state` in 4 chunks of NR=4, writes its 16 bf16-rounded `y` values to 512 B
+//    SMEM, computes `inv_rms`, reads `proj_all[z]` and `norm_w`, and writes `attn_gated` directly!
+//    Eliminates 30 kernel launches, 30 barriers, `gdn_y` DRAM round-trips, and 32x redundant
+//    q/k/g/beta loads while maintaining 100% bit-exact parity with separate step + norm_gated.
+//    dispatch_threadgroups grid (1, HV, B), block (32, 8, 1).
+Q4_KERNEL_BOUNDS(256, 4) gdn_step_norm_gated_batched_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ q,
+    const bfloat* __restrict__ k,
+    const bfloat* __restrict__ v,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    const gdn_detail::GdnSlotDesc* __restrict__ slots,
+    const bfloat* __restrict__ proj_all,
+    const bfloat* __restrict__ norm_w,
+    bfloat* __restrict__ out,
+    const gdn_detail::GdnParams p
+) {
+    using namespace gdn_detail;
+    (void)q4_threads_per_grid;
+    __shared__ float s_y[128u];
+
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint hv = tgid.y;
+    const uint b = tgid.z;
+    if (hv >= p.HV || b >= p.S) {
+        return;
+    }
+
+    const uint lane = thread_index_in_simdgroup();
+    const uint warp = simdgroup_index_in_threadgroup();  // 0..7
+    const uint ratio = p.HV / p.HK;
+    const uint hk = hv / ratio;
+    const uint dk = p.D;  // 128
+
+    float* state = reinterpret_cast<float*>(slots[b].rec_state);
+    const float gt = g[size_t(b) * size_t(p.HV) + hv];
+    const float bt = beta[size_t(b) * size_t(p.HV) + hv];
+    const size_t qk_off = (size_t(b) * size_t(p.HK) + size_t(hk)) * size_t(dk) + lane * 4u;
+    const F4 q4 = load_bf4(q + qk_off);
+    const F4 k4 = load_bf4(k + qk_off);
+    const float qv[4] = {q4.x, q4.y, q4.z, q4.w};
+    const float kv[4] = {k4.x, k4.y, k4.z, k4.w};
+
+    const size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
+    const size_t v_head_base = (size_t(b) * size_t(p.HV) + size_t(hv)) * size_t(dk);
+
+    // 8 warps x 16 rows = 128 Dv rows, processed in 4 chunks of 4 rows to keep register footprint low.
+    const uint dv_warp_base = warp * 16u;
+#pragma unroll
+    for (uint ch = 0u; ch < 4u; ++ch) {
+        const uint dv0 = dv_warp_base + ch * 4u;
+        float st[4][4];
+#pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+            const float4 sv = *reinterpret_cast<const float4*>(state + row_off);
+            st[r][0] = sv.x;
+            st[r][1] = sv.y;
+            st[r][2] = sv.z;
+            st[r][3] = sv.w;
+        }
+#pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            st[r][0] *= gt;
+            st[r][1] *= gt;
+            st[r][2] *= gt;
+            st[r][3] *= gt;
+            const float kv_part = fmaf(st[r][0], kv[0], fmaf(st[r][1], kv[1], fmaf(st[r][2], kv[2], st[r][3] * kv[3])));
+            const float kv_mem = simd_sum(kv_part);
+            const float delta = (float(v[v_head_base + dv0 + r]) - kv_mem) * bt;
+            st[r][0] = fmaf(kv[0], delta, st[r][0]);
+            st[r][1] = fmaf(kv[1], delta, st[r][1]);
+            st[r][2] = fmaf(kv[2], delta, st[r][2]);
+            st[r][3] = fmaf(kv[3], delta, st[r][3]);
+            const float y_part = fmaf(st[r][0], qv[0], fmaf(st[r][1], qv[1], fmaf(st[r][2], qv[2], st[r][3] * qv[3])));
+            const float y_val = simd_sum(y_part);
+            if (lane == 0u) {
+                // Match bf16 round-trip of gdn_y before RMSNorm for bit-exact parity.
+                s_y[dv0 + r] = float(bfloat(y_val));
+            }
+        }
+#pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+            *reinterpret_cast<float4*>(state + row_off) = make_float4(st[r][0], st[r][1], st[r][2], st[r][3]);
+        }
+    }
+    threadgroup_barrier_all();
+
+    // Warp 0 finishes gated RMSNorm over all 128 elements (4 elements per lane) in ~20 cycles.
+    if (warp == 0u) {
+        const uint d_off = lane * 4u;
+        const float x0 = s_y[d_off + 0u];
+        const float x1 = s_y[d_off + 1u];
+        const float x2 = s_y[d_off + 2u];
+        const float x3 = s_y[d_off + 3u];
+        const float sq = fmaf(x0, x0, fmaf(x1, x1, fmaf(x2, x2, x3 * x3)));
+        const float inv_rms = rsqrtf(simd_sum(sq) / float(dk) + p.eps);
+
+        const size_t z_base = size_t(b) * size_t(p.in_stride) + size_t(p.z_off) + size_t(hv) * size_t(dk);
+        const F4 gv = load_bf4(proj_all + z_base + d_off);
+        const F4 nw = load_bf4(norm_w + d_off);
+        const float x4[4] = {x0, x1, x2, x3};
+        const float g4[4] = {gv.x, gv.y, gv.z, gv.w};
+        const float n4[4] = {nw.x, nw.y, nw.z, nw.w};
+        float res[4];
+#pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const float sig = 1.0f / (1.0f + expf(-g4[i]));
+            const float act = (p.use_sigmoid != 0u) ? sig : (g4[i] * sig);
+            res[i] = (x4[i] * inv_rms * n4[i]) * act;
+        }
+        store_bf4(out + v_head_base + d_off, res[0], res[1], res[2], res[3]);
+    }
+}

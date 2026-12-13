@@ -468,9 +468,10 @@ impl<B: Qwen4Backend> MtpHead<B> {
         // via `clade:RFC-69`): the main model strictly verifies all drafted tokens, so compressing
         // MTP's dense projections matches `--dense-bits` with zero output drift.
         if let Some(dense_target) = dense_bits.target_bits() {
-            let mut to_compress: [&mut QuantWeight<B>; 12] = [
-                &mut fc_embedding,
-                &mut fc_hidden,
+            let mut to_compress: Vec<&mut QuantWeight<B>> = Vec::with_capacity(12);
+            to_compress.push(&mut fc_embedding);
+            to_compress.push(&mut fc_hidden);
+            for lw in [
                 &mut attn_hc.down,
                 &mut attn_hc.up,
                 &mut qsa.in_proj,
@@ -481,7 +482,11 @@ impl<B: Qwen4Backend> MtpHead<B> {
                 &mut mlp.shared_down,
                 &mut final_hc.down,
                 &mut final_hc.up,
-            ];
+            ] {
+                if let Some(raw) = lw.as_raw_mut() {
+                    to_compress.push(raw);
+                }
+            }
             let _ =
                 QuantWeight::compress_batch_in_place(ctx, kernels, &mut to_compress, dense_target)?;
         }
@@ -533,8 +538,8 @@ impl<B: Backend> MtpHead<B> {
         }
         fn push_hc<'a, B: Backend>(v: &mut Vec<&'a B::Buffer>, h: &'a GatedResidual<B>) {
             v.push(&h.hc_norm);
-            push_qw(v, &h.down);
-            push_qw(v, &h.up);
+            h.down.push_buffers(v);
+            h.up.push_buffers(v);
         }
         out.push(&self.pre_fc_norm_embedding);
         out.push(&self.pre_fc_norm_hidden);
@@ -543,25 +548,17 @@ impl<B: Backend> MtpHead<B> {
         push_hc(out, &self.layer.attn_hc);
         push_hc(out, &self.layer.mlp_hc);
         if let Mixer::Qsa(q) = &self.layer.mixer {
-            push_qw(out, &q.in_proj);
+            q.in_proj.push_buffers(out);
             out.push(&q.q_norm);
             out.push(&q.k_norm);
             out.push(&q.idx_q_norm);
             out.push(&q.idx_k_norm);
-            push_qw(out, &q.o_proj);
+            q.o_proj.push_buffers(out);
         }
         out.push(&self.layer.mlp.gate_w);
-        out.push(&self.layer.mlp.switch_gate_w);
-        out.push(&self.layer.mlp.switch_gate_s);
-        out.push(&self.layer.mlp.switch_gate_b);
-        out.push(&self.layer.mlp.switch_up_w);
-        out.push(&self.layer.mlp.switch_up_s);
-        out.push(&self.layer.mlp.switch_up_b);
-        out.push(&self.layer.mlp.switch_down_w);
-        out.push(&self.layer.mlp.switch_down_s);
-        out.push(&self.layer.mlp.switch_down_b);
-        push_qw(out, &self.layer.mlp.shared_gate_up);
-        push_qw(out, &self.layer.mlp.shared_down);
+        self.layer.mlp.routed.push_buffers(out);
+        self.layer.mlp.shared_gate_up.push_buffers(out);
+        self.layer.mlp.shared_down.push_buffers(out);
         push_qw(out, &self.layer.mlp.shared_gate);
         push_hc(out, &self.final_hc);
         push_qw(out, &self.draft_lm_head);

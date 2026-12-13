@@ -11,7 +11,7 @@ pub mod quant_ext;
 pub mod qwen4_backend;
 pub mod weights_ext;
 
-pub use kernels::Qwen4Kernels;
+pub use kernels::{MarlinView, MarlinWeight, Qwen4Kernels};
 pub use params::{
     EmbedParams, GdnParams, GdnSlotDesc, HcMixParams, HcNormParams, IndexerParams, MoeParams,
     PleGateParams, PleHashParams, PleSlotDesc, QsaParams, QsaSlotDesc, RequantParams, SampleParams,

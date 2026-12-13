@@ -212,11 +212,7 @@ impl<B: Backend> Scratch<B> {
         let logits_rows_u32 = if all_logits_rows { max_s } else { 1 };
         let logits_bf16_bytes = logits_rows * vocab * 2;
         let logits_f32_bytes = logits_rows * vocab * 4;
-        let moe_grouped_out_bytes = if max_s >= 4 {
-            s * (cfg.num_experts_per_tok as usize) * d * 2
-        } else {
-            256
-        };
+        let moe_grouped_out_bytes = (s * (cfg.num_experts_per_tok as usize) * d * 2).max(256);
         let moe_offsets_bytes = ((cfg.num_experts as usize) * 2 + 2) * 4;
         let moe_slots_bytes = (s * (cfg.num_experts_per_tok as usize) * 4).max(256);
 
