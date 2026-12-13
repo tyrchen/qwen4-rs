@@ -19,7 +19,7 @@ fn main() {
     use std::time::Instant;
 
     use half::bf16;
-    use tensa_core::{Backend, Placement};
+    use tensa_core::Placement;
     use tensa_cuda::ModelCudaRuntime;
     use tensa_ops::cuda::{SharedBf16Ops, SharedF32Ops, TENSA_OPS_CUDA_BUNDLE};
 
@@ -189,10 +189,12 @@ fn main() {
         let bytes = (n * k + k + n) as f64 * 4.0;
         println!("f32_gemv   M=1    K={k:<5} N={n:<5} : {us:7.2} us | {:7.1} GB/s", bytes / (us * 1e3));
 
-        // f32_gemm
+        // f32_gemm_nax (64x64x16 register-blocked exact IEEE FP32)
+        let f32_pso = f32_ops.f32_gemm_nax().unwrap_or_else(|| f32_ops.f32_gemm());
+        let f32_tile = if f32_ops.f32_gemm_nax().is_some() { 64 } else { 32 };
         for _ in 0..5 {
             let b = rt.begin_batch().unwrap();
-            b.set_pipeline(f32_ops.f32_gemm());
+            b.set_pipeline(f32_pso);
             b.set_buffer(0, &x, 0);
             b.set_buffer(1, &w, 0);
             b.set_buffer(2, &dummy, 0);
@@ -201,14 +203,14 @@ fn main() {
             b.set_bytes(5, &k_u);
             b.set_bytes(6, &n_u);
             b.set_bytes(7, &no_bias);
-            b.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
+            b.dispatch_threadgroups((n.div_ceil(f32_tile), m.div_ceil(f32_tile), 1), (128, 1, 1));
             b.commit_and_wait().unwrap();
         }
         let iters = 50;
         let t0 = Instant::now();
         let b = rt.begin_batch().unwrap();
         for _ in 0..iters {
-            b.set_pipeline(f32_ops.f32_gemm());
+            b.set_pipeline(f32_pso);
             b.set_buffer(0, &x, 0);
             b.set_buffer(1, &w, 0);
             b.set_buffer(2, &dummy, 0);
@@ -217,7 +219,7 @@ fn main() {
             b.set_bytes(5, &k_u);
             b.set_bytes(6, &n_u);
             b.set_bytes(7, &no_bias);
-            b.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
+            b.dispatch_threadgroups((n.div_ceil(f32_tile), m.div_ceil(f32_tile), 1), (128, 1, 1));
         }
         b.commit_and_wait().unwrap();
         let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;

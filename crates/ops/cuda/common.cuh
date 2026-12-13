@@ -224,6 +224,13 @@ __device__ __forceinline__ uint tensa_pack_bf16x2(ushort lo, ushort hi) {
     return static_cast<uint>(lo) | (static_cast<uint>(hi) << 16);
 }
 
+// Hardware round-to-nearest-even float2 -> packed bf16x2 (SM80+ single instruction).
+__device__ __forceinline__ uint tensa_f32x2_to_bf16x2(float lo, float hi) {
+    uint out;
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(lo), "f"(hi));
+    return out;
+}
+
 __device__ __forceinline__ void tensa_mma_m16n8k16_bf16(
     float (&d)[4],
     const uint (&a)[4],
@@ -241,6 +248,72 @@ __device__ __forceinline__ void tensa_mma_m16n8k16_bf16(
           "r"(b[0]), "r"(b[1]),
           "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3])
     );
+}
+
+__device__ __forceinline__ uint tensa_smem_addr(const void* ptr) {
+    return static_cast<uint>(__cvta_generic_to_shared(ptr));
+}
+
+__device__ __forceinline__ void tensa_ldmatrix_x4(
+    uint (&r)[4],
+    const void* smem_ptr
+) {
+    uint addr = tensa_smem_addr(smem_ptr);
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+        : "r"(addr)
+    );
+}
+
+__device__ __forceinline__ void tensa_ldmatrix_x2(
+    uint (&r)[2],
+    const void* smem_ptr
+) {
+    uint addr = tensa_smem_addr(smem_ptr);
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+        : "=r"(r[0]), "=r"(r[1])
+        : "r"(addr)
+    );
+}
+
+__device__ __forceinline__ void tensa_cp_async_16(void* smem_ptr, const void* gmem_ptr) {
+    uint addr = tensa_smem_addr(smem_ptr);
+    asm volatile(
+        "cp.async.cg.shared.global [%0], [%1], 16;\n"
+        :
+        : "r"(addr), "l"(gmem_ptr)
+        : "memory"
+    );
+}
+
+__device__ __forceinline__ void tensa_cp_async_16_z(
+    void* smem_ptr,
+    const void* gmem_ptr,
+    bool pred
+) {
+    uint addr = tensa_smem_addr(smem_ptr);
+    uint src_size = pred ? 16u : 0u;
+    asm volatile(
+        "cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+        :
+        : "r"(addr), "l"(gmem_ptr), "r"(src_size)
+        : "memory"
+    );
+}
+
+__device__ __forceinline__ void tensa_cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void tensa_cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+}
+
+__device__ __forceinline__ void tensa_cp_async_wait_all() {
+    asm volatile("cp.async.wait_all;\n" ::: "memory");
 }
 #endif
 
