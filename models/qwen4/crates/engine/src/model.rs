@@ -195,6 +195,14 @@ impl<B: Backend> Default for BatchedSlotSampling<'_, B> {
     }
 }
 
+/// Byte size of one `GdnSlotDesc` entry (`prev_conv`, `new_conv`, `rec_state`).
+const GDN_SLOT_DESC_BYTES: usize = 24;
+/// Byte size of one `QsaSlotDesc` entry (`k_cache`, `v_cache`, `pending_k`, `block_keys`,
+/// `offset`, `max_ctx`, `n_blocks`, `_pad`).
+const QSA_SLOT_DESC_BYTES: usize = 48;
+/// Byte size of one `PleSlotDesc` entry (`prev_tail`, `new_tail`, `prev_conv`, `new_conv`).
+const PLE_SLOT_DESC_BYTES: usize = 32;
+
 /// Reusable GPU scratch and host-visible I/O buffers for iteration-level continuous-batching
 /// decode steps (`B` concurrent sequences stepped together in one GPU command list).
 pub struct BatchedDecodeWorkspace<B: Backend> {
@@ -206,6 +214,13 @@ pub struct BatchedDecodeWorkspace<B: Backend> {
     pub out_tok_buf: B::Buffer,
     /// Host-visible sampled output probabilities `[max_batch]` (`f32`).
     pub out_prob_buf: B::Buffer,
+    /// Optional host-visible indirect slot pointer table for batched GDN/QSA/PLE kernels
+    /// (`<= 64 KiB` on CUDA -> zero-migration mapped host buffer, zero graph parameter updates).
+    slot_table: Option<B::Buffer>,
+    /// Per-layer byte offset inside `slot_table` for GDN (`GdnSlotDesc`) or QSA (`QsaSlotDesc`).
+    layer_slot_offs: Vec<usize>,
+    /// Per-layer byte offset inside `slot_table` for PLE (`PleSlotDesc`, `usize::MAX` if none).
+    ple_slot_offs: Vec<usize>,
     /// Provisioned maximum batch size (`scratch.max_s`).
     pub max_batch: u32,
     /// Provisioned maximum context length for sparse indexer scratch.
@@ -977,11 +992,39 @@ impl<B: Backend> Qwen4Model<B> {
         let ids_buf = self.ctx.alloc_buffer(io_bytes, Placement::Host)?;
         let out_tok_buf = self.ctx.alloc_buffer(io_bytes, Placement::Host)?;
         let out_prob_buf = self.ctx.alloc_buffer(io_bytes, Placement::Host)?;
+        let (slot_table, layer_slot_offs, ple_slot_offs) = if self.pipes.has_batched_slot_tables() {
+            let align64 = |n: usize| (n + 63) & !63;
+            let cap_usize = cap as usize;
+            let mut cursor = 0_usize;
+            let mut layer_offs = Vec::with_capacity(self.layers.len());
+            let mut ple_offs = Vec::with_capacity(self.layers.len());
+            for layer in &self.layers {
+                if layer.ple.is_some() {
+                    ple_offs.push(cursor);
+                    cursor += align64(cap_usize.saturating_mul(PLE_SLOT_DESC_BYTES));
+                } else {
+                    ple_offs.push(usize::MAX);
+                }
+                layer_offs.push(cursor);
+                let desc_bytes = match layer.mixer {
+                    Mixer::Gdn(_) => GDN_SLOT_DESC_BYTES,
+                    Mixer::Qsa(_) => QSA_SLOT_DESC_BYTES,
+                };
+                cursor += align64(cap_usize.saturating_mul(desc_bytes));
+            }
+            let buf = self.ctx.alloc_buffer(cursor.max(64), Placement::Host)?;
+            (Some(buf), layer_offs, ple_offs)
+        } else {
+            (None, Vec::new(), Vec::new())
+        };
         Ok(BatchedDecodeWorkspace {
             scratch,
             ids_buf,
             out_tok_buf,
             out_prob_buf,
+            slot_table,
+            layer_slot_offs,
+            ple_slot_offs,
             max_batch: cap,
             max_ctx,
         })
@@ -1049,8 +1092,20 @@ impl<B: Backend> Qwen4Model<B> {
         self.ensure_batched_workspace(ws, b_u32, max_ctx_needed)?;
 
         ws.ids_buf.write_slice(token_ids)?;
+        let use_slot_table = self.fill_batched_slot_table(ws, caches)?;
         let mut batch = self.ctx.begin_concurrent_batch(false)?;
-        self.encode_batched_decode_step(
+        let slot_table_arg = if use_slot_table {
+            ws.slot_table.as_ref().map(|buf| {
+                (
+                    buf.view(),
+                    ws.layer_slot_offs.as_slice(),
+                    ws.ple_slot_offs.as_slice(),
+                )
+            })
+        } else {
+            None
+        };
+        self.encode_batched_decode_step_inner(
             &mut batch,
             ws.ids_buf.view(),
             caches,
@@ -1058,6 +1113,7 @@ impl<B: Backend> Qwen4Model<B> {
             ws.out_tok_buf.view(),
             Some(ws.out_prob_buf.view()),
             slots,
+            slot_table_arg,
         )?;
         batch.commit_and_wait()?;
         let mut sampled = Vec::with_capacity(b);
@@ -1065,6 +1121,133 @@ impl<B: Backend> Qwen4Model<B> {
             sampled.push(ws.out_tok_buf.read_scalar::<u32>(i)?);
         }
         Ok(sampled)
+    }
+
+    /// Populates `ws.slot_table` with every active slot's device pointers and QSA positions for
+    /// all 40 layers in one direct host-memory write (`< 5 us`), returning `true` if indirect
+    /// pointer-table batched kernels can be used for this step.
+    fn fill_batched_slot_table(
+        &self,
+        ws: &mut BatchedDecodeWorkspace<B>,
+        caches: &[&mut ModelCache<B>],
+    ) -> Result<bool> {
+        let Some(ref mut table_buf) = ws.slot_table else {
+            return Ok(false);
+        };
+        if ws.layer_slot_offs.len() != self.layers.len()
+            || ws.ple_slot_offs.len() != self.layers.len()
+        {
+            return Ok(false);
+        }
+        let r = self.config.text_config.indexer_compress_ratio.max(1);
+        let bytes = table_buf.as_mut_bytes()?;
+        let write_u64 = |dst: &mut [u8], off: usize, v: u64| {
+            dst[off..off + 8].copy_from_slice(&v.to_ne_bytes());
+        };
+        let write_u32 = |dst: &mut [u8], off: usize, v: u32| {
+            dst[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+        };
+
+        for (li, layer) in self.layers.iter().enumerate() {
+            let ple_off = ws.ple_slot_offs[li];
+            if layer.ple.is_some() && ple_off != usize::MAX {
+                for (b, cache) in caches.iter().enumerate() {
+                    let LayerCache::DeltaNet {
+                        ple_ngram_tail: Some(ple_nt),
+                        ple_conv_state: Some(ple_cs),
+                        ple_active,
+                        ..
+                    } = &cache.layers[li]
+                    else {
+                        return Err(EngineError::InvalidInput(
+                            "missing PLE cache state on PLE layer".to_owned(),
+                        ));
+                    };
+                    let cur_p = *ple_active;
+                    let nxt_p = 1 - cur_p;
+                    let (Some(p_nt), Some(n_nt), Some(p_cs), Some(n_cs)) = (
+                        ple_nt[cur_p].view().gpu_address(),
+                        ple_nt[nxt_p].view().gpu_address(),
+                        ple_cs[cur_p].view().gpu_address(),
+                        ple_cs[nxt_p].view().gpu_address(),
+                    ) else {
+                        return Ok(false);
+                    };
+                    let off = ple_off + b * PLE_SLOT_DESC_BYTES;
+                    write_u64(bytes, off, p_nt);
+                    write_u64(bytes, off + 8, n_nt);
+                    write_u64(bytes, off + 16, p_cs);
+                    write_u64(bytes, off + 24, n_cs);
+                }
+            }
+            let base_off = ws.layer_slot_offs[li];
+            match &layer.mixer {
+                Mixer::Gdn(_) => {
+                    for (b, cache) in caches.iter().enumerate() {
+                        let LayerCache::DeltaNet {
+                            conv_state,
+                            conv_active,
+                            recurrent_state,
+                            ..
+                        } = &cache.layers[li]
+                        else {
+                            return Err(EngineError::InvalidInput(
+                                "mismatched GDN layer cache slot".to_owned(),
+                            ));
+                        };
+                        let cur_c = *conv_active;
+                        let nxt_c = 1 - cur_c;
+                        let (Some(p_c), Some(n_c), Some(rec)) = (
+                            conv_state[cur_c].view().gpu_address(),
+                            conv_state[nxt_c].view().gpu_address(),
+                            recurrent_state.view().gpu_address(),
+                        ) else {
+                            return Ok(false);
+                        };
+                        let off = base_off + b * GDN_SLOT_DESC_BYTES;
+                        write_u64(bytes, off, p_c);
+                        write_u64(bytes, off + 8, n_c);
+                        write_u64(bytes, off + 16, rec);
+                    }
+                }
+                Mixer::Qsa(_) => {
+                    for (b, cache) in caches.iter().enumerate() {
+                        let LayerCache::Qsa {
+                            k_cache,
+                            v_cache,
+                            pending_k,
+                            block_keys,
+                            offset,
+                            max_ctx,
+                        } = &cache.layers[li]
+                        else {
+                            return Err(EngineError::InvalidInput(
+                                "mismatched QSA layer cache slot".to_owned(),
+                            ));
+                        };
+                        let (Some(kc), Some(vc), Some(pk), Some(bk)) = (
+                            k_cache.view().gpu_address(),
+                            v_cache.view().gpu_address(),
+                            pending_k.view().gpu_address(),
+                            block_keys.view().gpu_address(),
+                        ) else {
+                            return Ok(false);
+                        };
+                        let n_blocks = (*offset + 1) / r;
+                        let off = base_off + b * QSA_SLOT_DESC_BYTES;
+                        write_u64(bytes, off, kc);
+                        write_u64(bytes, off + 8, vc);
+                        write_u64(bytes, off + 16, pk);
+                        write_u64(bytes, off + 24, bk);
+                        write_u32(bytes, off + 32, *offset);
+                        write_u32(bytes, off + 36, *max_ctx);
+                        write_u32(bytes, off + 40, n_blocks);
+                        write_u32(bytes, off + 44, 0);
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Encodes ONE iteration-level continuous-batching decode step for `B = caches.len()`
@@ -1090,6 +1273,30 @@ impl<B: Backend> Qwen4Model<B> {
         out_tok_ids: B::View<'_>,
         out_probs: Option<B::View<'_>>,
         slots: &[BatchedSlotSampling<'_, B>],
+    ) -> Result<()> {
+        self.encode_batched_decode_step_inner(
+            batch,
+            token_ids,
+            caches,
+            scratch,
+            out_tok_ids,
+            out_probs,
+            slots,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn encode_batched_decode_step_inner(
+        &self,
+        batch: &mut B::Batch,
+        token_ids: B::View<'_>,
+        caches: &mut [&mut ModelCache<B>],
+        scratch: &Scratch<B>,
+        out_tok_ids: B::View<'_>,
+        out_probs: Option<B::View<'_>>,
+        slots: &[BatchedSlotSampling<'_, B>],
+        slot_table: Option<(B::View<'_>, &[usize], &[usize])>,
     ) -> Result<()> {
         let b_usize = caches.len();
         if b_usize == 0 || slots.len() != b_usize {
@@ -1225,34 +1432,52 @@ impl<B: Backend> Qwen4Model<B> {
                     weight_scale: 1.0,
                     _pad1: 0,
                 };
-                // Concurrent per-slot `ple_hash_lookup` (`s = 1` each)
-                for (b, cache) in caches.iter().enumerate() {
-                    let LayerCache::DeltaNet {
-                        ple_ngram_tail: Some(ple_nt),
-                        ple_active,
-                        ..
-                    } = &cache.layers[li]
-                    else {
-                        return Err(EngineError::InvalidInput(
-                            "missing PLE cache state on PLE layer".to_owned(),
-                        ));
-                    };
-                    let cur_p = *ple_active;
-                    let nxt_p = 1 - cur_p;
-                    self.pipes.ple_hash_lookup(
+                // Batched or concurrent per-slot `ple_hash_lookup`
+                if let Some((st_v, _, ple_offs)) = slot_table {
+                    let ple_slots_v =
+                        st_v.subslice(ple_offs[li], b_usize * PLE_SLOT_DESC_BYTES)?;
+                    self.pipes.ple_hash_lookup_batched(
                         batch,
-                        ple_nt[cur_p].view(),
-                        token_ids.subslice(b * 4, 4)?,
+                        ple_slots_v,
+                        token_ids,
                         ple.mults.view(),
                         ple.head_sizes.view(),
                         ple.head_row_offs.view(),
                         ple.table_w.view(),
                         ple.table_s.view(),
                         ple.table_b.view(),
-                        ple_emb_v.subslice(b * d_bytes, d_bytes)?,
-                        ple_nt[nxt_p].view(),
-                        ple_hash_p,
+                        ple_emb_v,
+                        PleHashParams { s, ..ple_hash_p },
                     )?;
+                } else {
+                    for (b, cache) in caches.iter().enumerate() {
+                        let LayerCache::DeltaNet {
+                            ple_ngram_tail: Some(ple_nt),
+                            ple_active,
+                            ..
+                        } = &cache.layers[li]
+                        else {
+                            return Err(EngineError::InvalidInput(
+                                "missing PLE cache state on PLE layer".to_owned(),
+                            ));
+                        };
+                        let cur_p = *ple_active;
+                        let nxt_p = 1 - cur_p;
+                        self.pipes.ple_hash_lookup(
+                            batch,
+                            ple_nt[cur_p].view(),
+                            token_ids.subslice(b * 4, 4)?,
+                            ple.mults.view(),
+                            ple.head_sizes.view(),
+                            ple.head_row_offs.view(),
+                            ple.table_w.view(),
+                            ple.table_s.view(),
+                            ple.table_b.view(),
+                            ple_emb_v.subslice(b * d_bytes, d_bytes)?,
+                            ple_nt[nxt_p].view(),
+                            ple_hash_p,
+                        )?;
+                    }
                 }
                 batch.barrier()?;
                 // Batched `ple.key_proj` & `ple.value_proj` (`s = B`)
@@ -1283,35 +1508,54 @@ impl<B: Backend> Qwen4Model<B> {
                     ple_gate_p_batched,
                 )?;
                 batch.barrier()?;
-                // Concurrent per-slot `ple_short_conv_add` (`s = 1` each)
-                let ple_gate_p_single = PleGateParams {
-                    s: 1,
-                    ..ple_gate_p_batched
-                };
-                for (b, cache) in caches.iter_mut().enumerate() {
-                    let LayerCache::DeltaNet {
-                        ple_conv_state: Some(ple_cs),
-                        ple_active,
-                        ..
-                    } = &mut cache.layers[li]
-                    else {
-                        return Err(EngineError::InvalidInput(
-                            "missing PLE conv cache state on PLE layer".to_owned(),
-                        ));
-                    };
-                    let cur_p = *ple_active;
-                    let nxt_p = 1 - cur_p;
-                    self.pipes.ple_short_conv_add(
+                // Batched or concurrent per-slot `ple_short_conv_add`
+                if let Some((st_v, _, ple_offs)) = slot_table {
+                    let ple_slots_v =
+                        st_v.subslice(ple_offs[li], b_usize * PLE_SLOT_DESC_BYTES)?;
+                    self.pipes.ple_short_conv_add_batched(
                         batch,
-                        ple_cin_v.subslice(b * hc_d_bytes, hc_d_bytes)?,
-                        ple_gated_v.subslice(b * hc_d_bytes, hc_d_bytes)?,
-                        ple_cs[cur_p].view(),
+                        ple_cin_v,
+                        ple_gated_v,
+                        ple_slots_v,
                         ple.conv_w.view(),
-                        ple_cs[nxt_p].view(),
-                        h_view.subslice(b * hc_d_bytes, hc_d_bytes)?,
-                        ple_gate_p_single,
+                        h_view,
+                        ple_gate_p_batched,
                     )?;
-                    *ple_active = nxt_p;
+                    for cache in caches.iter_mut() {
+                        if let LayerCache::DeltaNet { ple_active, .. } = &mut cache.layers[li] {
+                            *ple_active = 1 - *ple_active;
+                        }
+                    }
+                } else {
+                    let ple_gate_p_single = PleGateParams {
+                        s: 1,
+                        ..ple_gate_p_batched
+                    };
+                    for (b, cache) in caches.iter_mut().enumerate() {
+                        let LayerCache::DeltaNet {
+                            ple_conv_state: Some(ple_cs),
+                            ple_active,
+                            ..
+                        } = &mut cache.layers[li]
+                        else {
+                            return Err(EngineError::InvalidInput(
+                                "missing PLE conv cache state on PLE layer".to_owned(),
+                            ));
+                        };
+                        let cur_p = *ple_active;
+                        let nxt_p = 1 - cur_p;
+                        self.pipes.ple_short_conv_add(
+                            batch,
+                            ple_cin_v.subslice(b * hc_d_bytes, hc_d_bytes)?,
+                            ple_gated_v.subslice(b * hc_d_bytes, hc_d_bytes)?,
+                            ple_cs[cur_p].view(),
+                            ple.conv_w.view(),
+                            ple_cs[nxt_p].view(),
+                            h_view.subslice(b * hc_d_bytes, hc_d_bytes)?,
+                            ple_gate_p_single,
+                        )?;
+                        *ple_active = nxt_p;
+                    }
                 }
                 batch.barrier()?;
             }
@@ -1370,65 +1614,106 @@ impl<B: Backend> Qwen4Model<B> {
                         .qmv_or_qmm(batch, mixed_v, gdn.in_proj.as_view(), in_proj_v, s)?;
                     batch.barrier()?;
 
-                    // Stage 1: concurrent per-slot `gdn_pre_gbeta` (`s = 1` × `B`)
-                    for (b, cache) in caches.iter().enumerate() {
-                        let LayerCache::DeltaNet {
-                            conv_state,
-                            conv_active,
-                            ..
-                        } = &cache.layers[li]
-                        else {
-                            return Err(EngineError::InvalidInput(
-                                "mismatched GDN layer cache slot".to_owned(),
-                            ));
-                        };
-                        let cur_c = *conv_active;
-                        let nxt_c = 1 - cur_c;
-                        self.pipes.gdn_pre_gbeta(
+                    // Stage 1 & 2: batched pointer-table GDN (`1 + 1` launches, 0 graph mutations)
+                    // or concurrent per-slot GDN (`B + B` launches on Metal).
+                    if let Some((st_v, layer_offs, _)) = slot_table {
+                        let gdn_slots_v =
+                            st_v.subslice(layer_offs[li], b_usize * GDN_SLOT_DESC_BYTES)?;
+                        let gdn_p_batched = GdnParams { s, ..gdn_p_single };
+                        self.pipes.gdn_pre_gbeta_batched(
                             batch,
-                            in_proj_v.subslice(b * in_stride_bytes, in_stride_bytes)?,
-                            conv_state[cur_c].view(),
-                            conv_state[nxt_c].view(),
+                            in_proj_v,
+                            gdn_slots_v,
                             gdn.conv_w.view(),
                             gdn.a_log.view(),
                             gdn.dt_bias.view(),
-                            q_v.subslice(b * gdn_qk_row_bytes, gdn_qk_row_bytes)?,
-                            k_v.subslice(b * gdn_qk_row_bytes, gdn_qk_row_bytes)?,
-                            v_v.subslice(b * gdn_v_row_bytes, gdn_v_row_bytes)?,
-                            g_v.subslice(b * gdn_hv_f32_bytes, gdn_hv_f32_bytes)?,
-                            beta_v.subslice(b * gdn_hv_f32_bytes, gdn_hv_f32_bytes)?,
-                            gdn_p_single,
+                            q_v,
+                            k_v,
+                            v_v,
+                            g_v,
+                            beta_v,
+                            gdn_p_batched,
                         )?;
-                    }
-                    batch.barrier()?;
-
-                    // Stage 2: concurrent per-slot in-place `gdn_step_only` (`s = 1` × `B`)
-                    for (b, cache) in caches.iter_mut().enumerate() {
-                        let LayerCache::DeltaNet {
-                            conv_active,
-                            recurrent_state,
-                            ..
-                        } = &mut cache.layers[li]
-                        else {
-                            return Err(EngineError::InvalidInput(
-                                "mismatched GDN layer cache slot".to_owned(),
-                            ));
-                        };
-                        *conv_active = 1 - *conv_active;
-                        self.pipes.gdn_step_only(
+                        batch.barrier()?;
+                        self.pipes.gdn_step_batched(
                             batch,
-                            q_v.subslice(b * gdn_qk_row_bytes, gdn_qk_row_bytes)?,
-                            k_v.subslice(b * gdn_qk_row_bytes, gdn_qk_row_bytes)?,
-                            v_v.subslice(b * gdn_v_row_bytes, gdn_v_row_bytes)?,
-                            g_v.subslice(b * gdn_hv_f32_bytes, gdn_hv_f32_bytes)?,
-                            beta_v.subslice(b * gdn_hv_f32_bytes, gdn_hv_f32_bytes)?,
-                            recurrent_state.view(),
-                            gdn_y_v.subslice(b * gdn_v_row_bytes, gdn_v_row_bytes)?,
-                            recurrent_state.view(),
-                            gdn_p_single,
+                            q_v,
+                            k_v,
+                            v_v,
+                            g_v,
+                            beta_v,
+                            gdn_slots_v,
+                            gdn_y_v,
+                            gdn_p_batched,
                         )?;
+                        batch.barrier()?;
+                        for cache in caches.iter_mut() {
+                            if let LayerCache::DeltaNet { conv_active, .. } = &mut cache.layers[li]
+                            {
+                                *conv_active = 1 - *conv_active;
+                            }
+                        }
+                    } else {
+                        // Stage 1: concurrent per-slot `gdn_pre_gbeta` (`s = 1` × `B`)
+                        for (b, cache) in caches.iter().enumerate() {
+                            let LayerCache::DeltaNet {
+                                conv_state,
+                                conv_active,
+                                ..
+                            } = &cache.layers[li]
+                            else {
+                                return Err(EngineError::InvalidInput(
+                                    "mismatched GDN layer cache slot".to_owned(),
+                                ));
+                            };
+                            let cur_c = *conv_active;
+                            let nxt_c = 1 - cur_c;
+                            self.pipes.gdn_pre_gbeta(
+                                batch,
+                                in_proj_v.subslice(b * in_stride_bytes, in_stride_bytes)?,
+                                conv_state[cur_c].view(),
+                                conv_state[nxt_c].view(),
+                                gdn.conv_w.view(),
+                                gdn.a_log.view(),
+                                gdn.dt_bias.view(),
+                                q_v.subslice(b * gdn_qk_row_bytes, gdn_qk_row_bytes)?,
+                                k_v.subslice(b * gdn_qk_row_bytes, gdn_qk_row_bytes)?,
+                                v_v.subslice(b * gdn_v_row_bytes, gdn_v_row_bytes)?,
+                                g_v.subslice(b * gdn_hv_f32_bytes, gdn_hv_f32_bytes)?,
+                                beta_v.subslice(b * gdn_hv_f32_bytes, gdn_hv_f32_bytes)?,
+                                gdn_p_single,
+                            )?;
+                        }
+                        batch.barrier()?;
+
+                        // Stage 2: concurrent per-slot in-place `gdn_step_only` (`s = 1` × `B`)
+                        for (b, cache) in caches.iter_mut().enumerate() {
+                            let LayerCache::DeltaNet {
+                                conv_active,
+                                recurrent_state,
+                                ..
+                            } = &mut cache.layers[li]
+                            else {
+                                return Err(EngineError::InvalidInput(
+                                    "mismatched GDN layer cache slot".to_owned(),
+                                ));
+                            };
+                            *conv_active = 1 - *conv_active;
+                            self.pipes.gdn_step_only(
+                                batch,
+                                q_v.subslice(b * gdn_qk_row_bytes, gdn_qk_row_bytes)?,
+                                k_v.subslice(b * gdn_qk_row_bytes, gdn_qk_row_bytes)?,
+                                v_v.subslice(b * gdn_v_row_bytes, gdn_v_row_bytes)?,
+                                g_v.subslice(b * gdn_hv_f32_bytes, gdn_hv_f32_bytes)?,
+                                beta_v.subslice(b * gdn_hv_f32_bytes, gdn_hv_f32_bytes)?,
+                                recurrent_state.view(),
+                                gdn_y_v.subslice(b * gdn_v_row_bytes, gdn_v_row_bytes)?,
+                                recurrent_state.view(),
+                                gdn_p_single,
+                            )?;
+                        }
+                        batch.barrier()?;
                     }
-                    batch.barrier()?;
 
                     // Stage 3: batched stateless `gdn_norm_gated` (`s = B`)
                     self.pipes.gdn_norm_gated(
@@ -1513,134 +1798,209 @@ impl<B: Backend> Qwen4Model<B> {
                         slot_qsa_params.push((qsa_p, idx_p, use_indexed));
                     }
 
-                    // Stage 1: concurrent `qsa_indexer_update` + `qsa_qk_rope_kv` (+ `prep_q` for
-                    // indexed slots) across all `0..B`!
-                    for (b, (cache, &(qsa_p, idx_p, use_indexed))) in
-                        caches.iter().zip(slot_qsa_params.iter()).enumerate()
+                    // Fast pointer-table dense QSA path (`!any_indexed`): 3 launches total with
+                    // invariant uniforms (zero per-step CUDA Graph node mutations!).
+                    if !any_indexed
+                        && let Some((st_v, layer_offs, _)) = slot_table
                     {
-                        let LayerCache::Qsa {
-                            k_cache,
-                            v_cache,
-                            pending_k,
-                            block_keys,
-                            ..
-                        } = &cache.layers[li]
-                        else {
-                            return Err(EngineError::InvalidInput(
-                                "mismatched QSA layer cache slot".to_owned(),
-                            ));
+                        let qsa_slots_v =
+                            st_v.subslice(layer_offs[li], b_usize * QSA_SLOT_DESC_BYTES)?;
+                        let qsa_p_batched = QsaParams {
+                            s,
+                            hq: tc.num_attention_heads,
+                            hk: tc.num_key_value_heads,
+                            d: tc.head_dim,
+                            in_stride: qsa.in_proj.out_dim,
+                            k_off: qsa.splits[0],
+                            v_off: qsa.splits[1],
+                            rotary_dim,
+                            offset: 0,
+                            max_ctx: 0,
+                            eps: tc.rms_norm_eps,
+                            log_theta_inv,
+                            scale: qsa_scale,
                         };
-                        let ip_b = in_proj_v.subslice(b * in_stride_bytes, in_stride_bytes)?;
-                        self.pipes.qsa_indexer_update(
+                        let idx_p_batched = IndexerParams {
+                            s,
+                            in_stride: qsa.in_proj.out_dim,
+                            idx_off: qsa.splits[2],
+                            n_heads: tc.indexer_n_heads,
+                            head_dim: tc.indexer_head_dim,
+                            rotary_dim,
+                            r,
+                            prev_offset: 0,
+                            n_blocks: 0,
+                            block_topk: tc.indexer_budget / r,
+                            eps: tc.rms_norm_eps,
+                            log_theta_inv,
+                            scale: idx_scale,
+                        };
+                        self.pipes.qsa_indexer_update_batched(
                             batch,
-                            ip_b,
+                            in_proj_v,
                             qsa.idx_k_norm.view(),
-                            pending_k.view(),
-                            block_keys.view(),
-                            idx_p,
+                            qsa_slots_v,
+                            idx_p_batched,
                         )?;
-                        self.pipes.qsa_qk_rope_kv(
+                        self.pipes.qsa_qk_rope_kv_batched(
                             batch,
-                            ip_b,
+                            in_proj_v,
                             qsa.q_norm.view(),
                             qsa.k_norm.view(),
-                            q_v.subslice(b * qsa_q_row_bytes, qsa_q_row_bytes)?,
-                            k_cache.view(),
-                            v_cache.view(),
-                            qsa_p,
+                            q_v,
+                            qsa_slots_v,
+                            qsa_p_batched,
                         )?;
-                        if use_indexed {
-                            self.pipes.qsa_indexer_prep_q(
-                                batch,
-                                ip_b,
-                                qsa.idx_q_norm.view(),
-                                q_idx_v.subslice(b * idx_q_row_bytes, idx_q_row_bytes)?,
-                                idx_p,
-                            )?;
+                        batch.barrier()?;
+                        self.pipes.qsa_dense_sdpa_gated_batched(
+                            batch,
+                            q_v,
+                            in_proj_v,
+                            qsa_slots_v,
+                            attn_gated_v,
+                            qsa_p_batched,
+                        )?;
+                        batch.barrier()?;
+                        for cache in caches.iter_mut() {
+                            if let LayerCache::Qsa { offset, .. } = &mut cache.layers[li] {
+                                *offset = offset.saturating_add(1);
+                            }
                         }
-                    }
-                    batch.barrier()?;
-
-                    // Optional Stage 2a/2b for long-context sparse-indexed slots
-                    if any_indexed {
-                        for (b, (cache, &(_, idx_p, use_indexed))) in
+                    } else {
+                        // Stage 1: concurrent `qsa_indexer_update` + `qsa_qk_rope_kv` (+ `prep_q`
+                        // for indexed slots) across all `0..B`!
+                        for (b, (cache, &(qsa_p, idx_p, use_indexed))) in
                             caches.iter().zip(slot_qsa_params.iter()).enumerate()
                         {
-                            if !use_indexed {
-                                continue;
-                            }
-                            let LayerCache::Qsa { block_keys, .. } = &cache.layers[li] else {
-                                continue;
+                            let LayerCache::Qsa {
+                                k_cache,
+                                v_cache,
+                                pending_k,
+                                block_keys,
+                                ..
+                            } = &cache.layers[li]
+                            else {
+                                return Err(EngineError::InvalidInput(
+                                    "mismatched QSA layer cache slot".to_owned(),
+                                ));
                             };
-                            self.pipes.qsa_indexer_score(
+                            let ip_b = in_proj_v.subslice(b * in_stride_bytes, in_stride_bytes)?;
+                            self.pipes.qsa_indexer_update(
                                 batch,
-                                q_idx_v.subslice(b * idx_q_row_bytes, idx_q_row_bytes)?,
+                                ip_b,
+                                qsa.idx_k_norm.view(),
+                                pending_k.view(),
                                 block_keys.view(),
-                                scores_v
-                                    .subslice(b * idx_scores_row_bytes, idx_scores_row_bytes)?,
                                 idx_p,
                             )?;
-                        }
-                        batch.barrier()?;
-                        for (b, &(_, idx_p, use_indexed)) in slot_qsa_params.iter().enumerate() {
-                            if !use_indexed {
-                                continue;
+                            self.pipes.qsa_qk_rope_kv(
+                                batch,
+                                ip_b,
+                                qsa.q_norm.view(),
+                                qsa.k_norm.view(),
+                                q_v.subslice(b * qsa_q_row_bytes, qsa_q_row_bytes)?,
+                                k_cache.view(),
+                                v_cache.view(),
+                                qsa_p,
+                            )?;
+                            if use_indexed {
+                                self.pipes.qsa_indexer_prep_q(
+                                    batch,
+                                    ip_b,
+                                    qsa.idx_q_norm.view(),
+                                    q_idx_v.subslice(b * idx_q_row_bytes, idx_q_row_bytes)?,
+                                    idx_p,
+                                )?;
                             }
-                            self.pipes.qsa_indexer_topk(
-                                batch,
-                                scores_v
-                                    .subslice(b * idx_scores_row_bytes, idx_scores_row_bytes)?,
-                                tok_idx_v.subslice(b * idx_tok_row_bytes, idx_tok_row_bytes)?,
-                                idx_p,
-                            )?;
+                        }
+                        batch.barrier()?;
+
+                        // Optional Stage 2a/2b for long-context sparse-indexed slots
+                        if any_indexed {
+                            for (b, (cache, &(_, idx_p, use_indexed))) in
+                                caches.iter().zip(slot_qsa_params.iter()).enumerate()
+                            {
+                                if !use_indexed {
+                                    continue;
+                                }
+                                let LayerCache::Qsa { block_keys, .. } = &cache.layers[li] else {
+                                    continue;
+                                };
+                                self.pipes.qsa_indexer_score(
+                                    batch,
+                                    q_idx_v.subslice(b * idx_q_row_bytes, idx_q_row_bytes)?,
+                                    block_keys.view(),
+                                    scores_v.subslice(
+                                        b * idx_scores_row_bytes,
+                                        idx_scores_row_bytes,
+                                    )?,
+                                    idx_p,
+                                )?;
+                            }
+                            batch.barrier()?;
+                            for (b, &(_, idx_p, use_indexed)) in slot_qsa_params.iter().enumerate()
+                            {
+                                if !use_indexed {
+                                    continue;
+                                }
+                                self.pipes.qsa_indexer_topk(
+                                    batch,
+                                    scores_v.subslice(
+                                        b * idx_scores_row_bytes,
+                                        idx_scores_row_bytes,
+                                    )?,
+                                    tok_idx_v.subslice(b * idx_tok_row_bytes, idx_tok_row_bytes)?,
+                                    idx_p,
+                                )?;
+                            }
+                            batch.barrier()?;
+                        }
+
+                        // Stage 3: concurrent per-slot SDPA (`dense` or `indexed`) + advance offset
+                        for (b, (cache, &(qsa_p, idx_p, use_indexed))) in
+                            caches.iter_mut().zip(slot_qsa_params.iter()).enumerate()
+                        {
+                            let LayerCache::Qsa {
+                                k_cache,
+                                v_cache,
+                                offset,
+                                ..
+                            } = &mut cache.layers[li]
+                            else {
+                                return Err(EngineError::InvalidInput(
+                                    "mismatched QSA layer cache slot".to_owned(),
+                                ));
+                            };
+                            let ip_b = in_proj_v.subslice(b * in_stride_bytes, in_stride_bytes)?;
+                            let q_b = q_v.subslice(b * qsa_q_row_bytes, qsa_q_row_bytes)?;
+                            let ag_b = attn_gated_v.subslice(b * qsa_q_row_bytes, qsa_q_row_bytes)?;
+                            if use_indexed {
+                                self.pipes.qsa_indexed_sdpa_only(
+                                    batch,
+                                    q_b,
+                                    k_cache.view(),
+                                    v_cache.view(),
+                                    ip_b,
+                                    tok_idx_v.subslice(b * idx_tok_row_bytes, idx_tok_row_bytes)?,
+                                    ag_b,
+                                    qsa_p,
+                                    idx_p,
+                                )?;
+                            } else {
+                                self.pipes.qsa_dense_sdpa_gated_only(
+                                    batch,
+                                    q_b,
+                                    k_cache.view(),
+                                    v_cache.view(),
+                                    ip_b,
+                                    ag_b,
+                                    qsa_p,
+                                )?;
+                            }
+                            *offset = offset.saturating_add(1);
                         }
                         batch.barrier()?;
                     }
-
-                    // Stage 3: concurrent per-slot SDPA (`dense` or `indexed`) + advance offset
-                    for (b, (cache, &(qsa_p, idx_p, use_indexed))) in
-                        caches.iter_mut().zip(slot_qsa_params.iter()).enumerate()
-                    {
-                        let LayerCache::Qsa {
-                            k_cache,
-                            v_cache,
-                            offset,
-                            ..
-                        } = &mut cache.layers[li]
-                        else {
-                            return Err(EngineError::InvalidInput(
-                                "mismatched QSA layer cache slot".to_owned(),
-                            ));
-                        };
-                        let ip_b = in_proj_v.subslice(b * in_stride_bytes, in_stride_bytes)?;
-                        let q_b = q_v.subslice(b * qsa_q_row_bytes, qsa_q_row_bytes)?;
-                        let ag_b = attn_gated_v.subslice(b * qsa_q_row_bytes, qsa_q_row_bytes)?;
-                        if use_indexed {
-                            self.pipes.qsa_indexed_sdpa_only(
-                                batch,
-                                q_b,
-                                k_cache.view(),
-                                v_cache.view(),
-                                ip_b,
-                                tok_idx_v.subslice(b * idx_tok_row_bytes, idx_tok_row_bytes)?,
-                                ag_b,
-                                qsa_p,
-                                idx_p,
-                            )?;
-                        } else {
-                            self.pipes.qsa_dense_sdpa_gated_only(
-                                batch,
-                                q_b,
-                                k_cache.view(),
-                                v_cache.view(),
-                                ip_b,
-                                ag_b,
-                                qsa_p,
-                            )?;
-                        }
-                        *offset = offset.saturating_add(1);
-                    }
-                    batch.barrier()?;
 
                     // Batched `qsa.o_proj` (`s = B`)
                     self.pipes.qmv_or_qmm(

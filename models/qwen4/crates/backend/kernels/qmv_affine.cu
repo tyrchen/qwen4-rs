@@ -1282,7 +1282,7 @@ __device__ __forceinline__ void qmm_tiled_impl(const bfloat* __restrict__ x, con
     QMV_AFFINE_SPLITK_KERNEL(qmm_splitk_m2_##BITS##b, BITS, 2)                                     \
     QMV_AFFINE_SPLITK_KERNEL(qmm_splitk_m3_##BITS##b, BITS, 3)                                     \
     QMV_AFFINE_SPLITK_KERNEL(qmm_splitk_m4_##BITS##b, BITS, 4)                                     \
-    Q4_KERNEL_BOUNDS(128, 8) qmm_splitk_small_m_##BITS##b(QMV_AFFINE_ARGS) {                       \
+    Q4_KERNEL_BOUNDS(512, 2) qmm_splitk_small_m_##BITS##b(QMV_AFFINE_ARGS) {                       \
         qmv_detail::qmm_splitk_small_m_impl<BITS>(x, w_q, scales, biases, y, p,                    \
                                                   threadgroup_position_in_grid().x);               \
     }                                                                                              \

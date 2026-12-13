@@ -56,6 +56,10 @@ pub struct LaunchTuning {
     /// Split-K) for continuous batching `5 <= M <= 32, N > 32` (`true` on SM80+ CUDA, `false` on
     /// Metal).
     pub tc_cb_qmm: bool,
+    /// Use indirect GPU pointer-table batched kernels for per-slot GDN/QSA/PLE decode steps so
+    /// continuous batching emits ONE launch per layer with ZERO per-step CUDA Graph node updates
+    /// (`true` on CUDA, `false` on Metal).
+    pub batched_slot_tables: bool,
 }
 
 /// Output rows each SIMD group computes in Qwen4's warp-per-rows decode kernels.
@@ -138,6 +142,7 @@ mod metal_impl {
             grouped_moe_down_bn: 64,
             grouped_moe_compact_experts: false,
             tc_cb_qmm: false,
+            batched_slot_tables: false,
         }
     }
 
@@ -245,6 +250,7 @@ mod cuda_impl {
                 grouped_moe_down_bn: 32,
                 grouped_moe_compact_experts: true,
                 tc_cb_qmm: self.compute_capability().0 >= 8,
+                batched_slot_tables: true,
             }
         }
     }

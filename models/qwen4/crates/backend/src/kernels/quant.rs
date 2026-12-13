@@ -280,9 +280,18 @@ impl<B: Backend> QuantKernels<B> {
             && (2..=32).contains(&split)
             && w.in_dim.is_multiple_of(split.saturating_mul(w.group_size))
         {
+            // For ultra-narrow projections (e.g. `shared_gate` N=1, K=2048), widen warps/block to
+            // 16 so the lone CTA finishes in ~5 us instead of ~23 us.
+            let eff_split = if w.out_dim <= 4
+                && w.in_dim.is_multiple_of(16_u32.saturating_mul(w.group_size))
+            {
+                16_u32
+            } else {
+                split
+            };
             batch.set_kernel(&kernels[slot])?;
             Self::bind(batch, x, w, y, &params)?;
-            batch.dispatch_threadgroups((w.out_dim as usize, 1, 1), (32, split as usize, 1))?;
+            batch.dispatch_threadgroups((w.out_dim as usize, 1, 1), (32, eff_split as usize, 1))?;
             return Ok(());
         }
         if (5..=32).contains(&m)
