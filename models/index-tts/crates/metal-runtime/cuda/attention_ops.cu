@@ -130,8 +130,8 @@ TENSA_KERNEL sdpa_causal_kv_f32(
         }
         const float score = simd_sum(dot_val) * scale;
         const float new_max = (k_pos == 0u) ? score : fmaxf(running_max, score);
-        const float alpha = (k_pos == 0u) ? 0.0f : expf(running_max - new_max);
-        const float w = expf(score - new_max);
+        const float alpha = (k_pos == 0u) ? 0.0f : __expf(running_max - new_max);
+        const float w = __expf(score - new_max);
         running_sum = fmaf(running_sum, alpha, w);
         running_max = new_max;
 
@@ -286,8 +286,8 @@ TENSA_KERNEL sdpa_full_f32(
         if (has_bias != 0u) score += bias_row[k_pos];
 
         const float new_max = (k_pos == 0u) ? score : fmaxf(running_max, score);
-        const float alpha = (k_pos == 0u) ? 0.0f : expf(running_max - new_max);
-        const float w = expf(score - new_max);
+        const float alpha = (k_pos == 0u) ? 0.0f : __expf(running_max - new_max);
+        const float w = __expf(score - new_max);
         running_sum = fmaf(running_sum, alpha, w);
         running_max = new_max;
 
@@ -497,8 +497,8 @@ TENSA_KERNEL rel_key_attn_f32(
         if (has_bias != 0u) score += bias_row[k_pos];
 
         const float new_max = (k_pos == 0u) ? score : fmaxf(running_max, score);
-        const float alpha = (k_pos == 0u) ? 0.0f : expf(running_max - new_max);
-        const float w = expf(score - new_max);
+        const float alpha = (k_pos == 0u) ? 0.0f : __expf(running_max - new_max);
+        const float w = __expf(score - new_max);
         running_sum = fmaf(running_sum, alpha, w);
         running_max = new_max;
 
@@ -587,8 +587,8 @@ TENSA_KERNEL rel_pos_attn_f32(
         if (has_bias != 0u) score += bias_row[k_pos];
 
         const float new_max = (k_pos == 0u) ? score : fmaxf(running_max, score);
-        const float alpha = (k_pos == 0u) ? 0.0f : expf(running_max - new_max);
-        const float w = expf(score - new_max);
+        const float alpha = (k_pos == 0u) ? 0.0f : __expf(running_max - new_max);
+        const float w = __expf(score - new_max);
         running_sum = fmaf(running_sum, alpha, w);
         running_max = new_max;
 

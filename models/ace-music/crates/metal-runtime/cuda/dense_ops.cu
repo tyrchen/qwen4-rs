@@ -200,26 +200,152 @@ __device__ __forceinline__ void bf16_gemm_64x64_impl(
     const uint sgitg = simdgroup_index_in_threadgroup();
     const uint lane = thread_index_in_simdgroup();
 
-    __shared__ ushort sA[BM * BK_PAD];
-    __shared__ ushort sB[BN * BK_PAD];
+    const bool x_vec = ((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(x) & 15u) == 0u);
+    const bool w_vec = ((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(w) & 15u) == 0u);
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    auto swizzle_c4 = [](uint r, uint c4) -> uint { return (r << 2) | (c4 ^ ((r >> 1) & 3u)); };
+    __shared__ uint4 sA[3][BM * 4u];
+    __shared__ uint4 sB[3][BN * 4u];
+
     const uint sg_m = sgitg >> 1;
     const uint sg_n = sgitg & 1u;
+    const uint warp_m_row = sg_m * 32u;
+    const uint warp_n_row = sg_n * 32u;
+    float acc[2][4][4] = {{{0.f}}};
+
+    const uint num_k = (k_dim + BK - 1u) / BK;
+    if (num_k == 0u) return;
+
+    const uint r0 = tid >> 2;
+    const uint r1 = r0 + 32u;
+    const uint c4 = tid & 3u;
+    const uint c_off = c4 << 3;
+    const uint sw_0 = swizzle_c4(r0, c4);
+    const uint sw_1 = swizzle_c4(r1, c4);
+
+    const uint gr0 = row0 + r0, gr1 = row0 + r1;
+    const uint gc0 = col0 + r0, gc1 = col0 + r1;
+    const bf16_t* x_row0 = x + static_cast<ulong>(min(gr0, m_dim - 1u)) * static_cast<ulong>(k_dim);
+    const bf16_t* x_row1 = x + static_cast<ulong>(min(gr1, m_dim - 1u)) * static_cast<ulong>(k_dim);
+    const bf16_t* w_row0 = w + static_cast<ulong>(min(gc0, n_dim - 1u)) * static_cast<ulong>(k_dim);
+    const bf16_t* w_row1 = w + static_cast<ulong>(min(gc1, n_dim - 1u)) * static_cast<ulong>(k_dim);
+
+    auto load_scalar_u4 = [&](uint4* dst, const bf16_t* rp, uint k_start, bool valid) {
+        ushort tmp[8];
+        if (valid) {
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) tmp[i] = (k_start + i < k_dim) ? __ldg(rp + k_start + i) : 0u;
+        } else {
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) tmp[i] = 0u;
+        }
+        *dst = *reinterpret_cast<const uint4*>(tmp);
+    };
+
+    auto load_stage = [&](uint kt, uint st) {
+        const uint k0 = kt * BK;
+        const bool k_ok = (k0 + c_off < k_dim);
+        const uint safe_kc = k_ok ? (k0 + c_off) : 0u;
+        if (x_vec) {
+            tensa_cp_async_16_z(sA[st] + sw_0, x_row0 + safe_kc, (gr0 < m_dim) && k_ok);
+            tensa_cp_async_16_z(sA[st] + sw_1, x_row1 + safe_kc, (gr1 < m_dim) && k_ok);
+        } else {
+            load_scalar_u4(sA[st] + sw_0, x_row0, k0 + c_off, gr0 < m_dim);
+            load_scalar_u4(sA[st] + sw_1, x_row1, k0 + c_off, gr1 < m_dim);
+        }
+        if (w_vec) {
+            tensa_cp_async_16_z(sB[st] + sw_0, w_row0 + safe_kc, (gc0 < n_dim) && k_ok);
+            tensa_cp_async_16_z(sB[st] + sw_1, w_row1 + safe_kc, (gc1 < n_dim) && k_ok);
+        } else {
+            load_scalar_u4(sB[st] + sw_0, w_row0, k0 + c_off, gc0 < n_dim);
+            load_scalar_u4(sB[st] + sw_1, w_row1, k0 + c_off, gc1 < n_dim);
+        }
+    };
+
+    load_stage(0u, 0u);
+    tensa_cp_async_commit();
+    if (num_k > 1u) load_stage(1u, 1u);
+    tensa_cp_async_commit();
+    tensa_cp_async_wait<1>();
+    __syncthreads();
+
+    const uint mat = lane >> 3;
+    const uint lane8 = lane & 7u;
+    const uint a_row_off = lane8 + ((mat & 1u) << 3);
+    const uint a_c4_off  = mat >> 1;
+    const uint b_row_off = lane8 + ((mat >> 1) << 3);
+    const uint b_c4_off  = mat & 1u;
+
+    uint st = 0u;
+    for (uint kt = 0u; kt < num_k; ++kt) {
+        uint st2 = st + 2u;
+        if (st2 >= 3u) st2 -= 3u;
+        if (kt + 2u < num_k) load_stage(kt + 2u, st2);
+        tensa_cp_async_commit();
+
+#pragma unroll
+        for (uint k_sub = 0u; k_sub < 2u; ++k_sub) {
+            const uint c4_base = k_sub << 1;
+            uint a_frag[2][4];
+            tensa_ldmatrix_x4(a_frag[0], sA[st] + swizzle_c4(warp_m_row + 0u  + a_row_off, c4_base + a_c4_off));
+            tensa_ldmatrix_x4(a_frag[1], sA[st] + swizzle_c4(warp_m_row + 16u + a_row_off, c4_base + a_c4_off));
+            uint b_frag0[4], b_frag1[4];
+            tensa_ldmatrix_x4(b_frag0, sB[st] + swizzle_c4(warp_n_row + 0u  + b_row_off, c4_base + b_c4_off));
+            tensa_ldmatrix_x4(b_frag1, sB[st] + swizzle_c4(warp_n_row + 16u + b_row_off, c4_base + b_c4_off));
+            const uint b0[2] = {b_frag0[0], b_frag0[1]};
+            const uint b1[2] = {b_frag0[2], b_frag0[3]};
+            const uint b2[2] = {b_frag1[0], b_frag1[1]};
+            const uint b3[2] = {b_frag1[2], b_frag1[3]};
+#pragma unroll
+            for (uint mi = 0u; mi < 2u; ++mi) {
+                tensa_mma_m16n8k16_bf16(acc[mi][0], a_frag[mi], b0, acc[mi][0]);
+                tensa_mma_m16n8k16_bf16(acc[mi][1], a_frag[mi], b1, acc[mi][1]);
+                tensa_mma_m16n8k16_bf16(acc[mi][2], a_frag[mi], b2, acc[mi][2]);
+                tensa_mma_m16n8k16_bf16(acc[mi][3], a_frag[mi], b3, acc[mi][3]);
+            }
+        }
+
+        tensa_cp_async_wait<1>();
+        __syncthreads();
+        st = (st == 2u) ? 0u : (st + 1u);
+    }
+
     const uint gid = lane >> 2;
     const uint tid4 = lane & 3u;
-    float acc[2][4][4];
+    const bool aligned_pairs = ((n_dim & 1u) == 0u) && ((reinterpret_cast<size_t>(y) & 3u) == 0u);
 #pragma unroll
     for (uint mi = 0u; mi < 2u; ++mi) {
+        const uint rr0 = row0 + warp_m_row + mi * 16u + gid;
+        const uint rr1 = rr0 + 8u;
 #pragma unroll
         for (uint ni = 0u; ni < 4u; ++ni) {
-            acc[mi][ni][0] = 0.0f;
-            acc[mi][ni][1] = 0.0f;
-            acc[mi][ni][2] = 0.0f;
-            acc[mi][ni][3] = 0.0f;
+            const uint cb = col0 + warp_n_row + ni * 8u + tid4 * 2u;
+            if (cb + 1u < n_dim) {
+                float bv0 = (has_bias != 0u) ? bf16_to_f32(__ldg(bias + cb)) : 0.0f;
+                float bv1 = (has_bias != 0u) ? bf16_to_f32(__ldg(bias + cb + 1u)) : 0.0f;
+                if (rr0 < m_dim) {
+                    uint pk = tensa_f32x2_to_bf16x2(acc[mi][ni][0] + bv0, acc[mi][ni][1] + bv1);
+                    bf16_t* dst = y + static_cast<ulong>(rr0) * static_cast<ulong>(n_dim) + cb;
+                    if (aligned_pairs) *reinterpret_cast<uint*>(dst) = pk;
+                    else { dst[0] = pk & 0xffffu; dst[1] = pk >> 16; }
+                }
+                if (rr1 < m_dim) {
+                    uint pk = tensa_f32x2_to_bf16x2(acc[mi][ni][2] + bv0, acc[mi][ni][3] + bv1);
+                    bf16_t* dst = y + static_cast<ulong>(rr1) * static_cast<ulong>(n_dim) + cb;
+                    if (aligned_pairs) *reinterpret_cast<uint*>(dst) = pk;
+                    else { dst[0] = pk & 0xffffu; dst[1] = pk >> 16; }
+                }
+            } else if (cb < n_dim) {
+                float bv0 = (has_bias != 0u) ? bf16_to_f32(__ldg(bias + cb)) : 0.0f;
+                if (rr0 < m_dim) y[static_cast<ulong>(rr0) * static_cast<ulong>(n_dim) + cb] = f32_to_bf16(acc[mi][ni][0] + bv0);
+                if (rr1 < m_dim) y[static_cast<ulong>(rr1) * static_cast<ulong>(n_dim) + cb] = f32_to_bf16(acc[mi][ni][2] + bv0);
+            }
         }
     }
 #else
+    __shared__ ushort sA[BM * BK_PAD];
+    __shared__ ushort sB[BN * BK_PAD];
     (void)sgitg;
     (void)lane;
     const uint r_base = (tid >> 4) << 3;
@@ -232,10 +358,6 @@ __device__ __forceinline__ void bf16_gemm_64x64_impl(
             acc[dr][dc] = 0.0f;
         }
     }
-#endif
-
-    const bool x_vec = ((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(x) & 15u) == 0u);
-    const bool w_vec = ((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(w) & 15u) == 0u);
 
     for (uint k0 = 0u; k0 < k_dim; k0 += BK) {
         const bool full_k = (k0 + BK <= k_dim);
@@ -278,40 +400,6 @@ __device__ __forceinline__ void bf16_gemm_64x64_impl(
         }
         __syncthreads();
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-#pragma unroll
-        for (uint kk = 0u; kk < BK; kk += 16u) {
-            const uint k_lo = kk + tid4 * 2u;
-            const uint k_hi = k_lo + 8u;
-
-            uint a_frag[2][4];
-#pragma unroll
-            for (uint mi = 0u; mi < 2u; ++mi) {
-                const uint a_r0 = sg_m * 32u + mi * 16u + gid;
-                const uint a_r1 = a_r0 + 8u;
-                a_frag[mi][0] = tensa_pack_bf16x2(sA[a_r0 * BK_PAD + k_lo], sA[a_r0 * BK_PAD + k_lo + 1u]);
-                a_frag[mi][1] = tensa_pack_bf16x2(sA[a_r1 * BK_PAD + k_lo], sA[a_r1 * BK_PAD + k_lo + 1u]);
-                a_frag[mi][2] = tensa_pack_bf16x2(sA[a_r0 * BK_PAD + k_hi], sA[a_r0 * BK_PAD + k_hi + 1u]);
-                a_frag[mi][3] = tensa_pack_bf16x2(sA[a_r1 * BK_PAD + k_hi], sA[a_r1 * BK_PAD + k_hi + 1u]);
-            }
-
-            uint b_frag[4][2];
-#pragma unroll
-            for (uint ni = 0u; ni < 4u; ++ni) {
-                const uint b_r = sg_n * 32u + ni * 8u + gid;
-                b_frag[ni][0] = tensa_pack_bf16x2(sB[b_r * BK_PAD + k_lo], sB[b_r * BK_PAD + k_lo + 1u]);
-                b_frag[ni][1] = tensa_pack_bf16x2(sB[b_r * BK_PAD + k_hi], sB[b_r * BK_PAD + k_hi + 1u]);
-            }
-
-#pragma unroll
-            for (uint mi = 0u; mi < 2u; ++mi) {
-#pragma unroll
-                for (uint ni = 0u; ni < 4u; ++ni) {
-                    tensa_mma_m16n8k16_bf16(acc[mi][ni], a_frag[mi], b_frag[ni], acc[mi][ni]);
-                }
-            }
-        }
-#else
 #pragma unroll
         for (uint kk = 0u; kk < BK; ++kk) {
             float bv[4];
@@ -328,32 +416,9 @@ __device__ __forceinline__ void bf16_gemm_64x64_impl(
                 }
             }
         }
-#endif
         __syncthreads();
     }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    auto write_elem = [&](uint r, uint c, float v) {
-        if (r < m_dim && c < n_dim) {
-            if (has_bias != 0u) v += bf16_to_f32(bias[c]);
-            y[static_cast<ulong>(r) * static_cast<ulong>(n_dim) + static_cast<ulong>(c)] =
-                f32_to_bf16(v);
-        }
-    };
-#pragma unroll
-    for (uint mi = 0u; mi < 2u; ++mi) {
-        const uint r0 = row0 + sg_m * 32u + mi * 16u + gid;
-        const uint r1 = r0 + 8u;
-#pragma unroll
-        for (uint ni = 0u; ni < 4u; ++ni) {
-            const uint cb = col0 + sg_n * 32u + ni * 8u + tid4 * 2u;
-            write_elem(r0, cb,      acc[mi][ni][0]);
-            write_elem(r0, cb + 1u, acc[mi][ni][1]);
-            write_elem(r1, cb,      acc[mi][ni][2]);
-            write_elem(r1, cb + 1u, acc[mi][ni][3]);
-        }
-    }
-#else
 #pragma unroll
     for (uint dr = 0u; dr < 8u; ++dr) {
         const uint gr = row0 + r_base + dr;

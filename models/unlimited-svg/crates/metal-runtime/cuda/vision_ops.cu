@@ -276,8 +276,8 @@ TENSA_KERNEL sam_flash_attn_relpos_bf16(
             const float score = simd_sum(fmaf(qs0, k0, qs1 * k1)) + rh_val + s_rel_w[kw];
 
             const float m_new = fmaxf(m_i, score);
-            const float alpha = expf(m_i - m_new);
-            const float p_val = expf(score - m_new);
+            const float alpha = __expf(m_i - m_new);
+            const float p_val = __expf(score - m_new);
             l_i = fmaf(l_i, alpha, p_val);
             o0 = fmaf(o0, alpha, p_val * bf16_to_f32(__ldg(qkv + v_off + lane)));
             o1 = fmaf(o1, alpha, p_val * bf16_to_f32(__ldg(qkv + v_off + lane + 32u)));
@@ -384,8 +384,8 @@ TENSA_KERNEL clip_flash_attn_bf16(
             qs1 * bf16_to_f32(__ldg(qkv + k_off + lane + 32u))
         ));
         const float m_new = fmaxf(m_i, score);
-        const float alpha = expf(m_i - m_new);
-        const float pv = expf(score - m_new);
+        const float alpha = __expf(m_i - m_new);
+        const float pv = __expf(score - m_new);
         l_i = fmaf(l_i, alpha, pv);
         o0 = fmaf(o0, alpha, pv * bf16_to_f32(__ldg(qkv + v_off + lane)));
         o1 = fmaf(o1, alpha, pv * bf16_to_f32(__ldg(qkv + v_off + lane + 32u)));

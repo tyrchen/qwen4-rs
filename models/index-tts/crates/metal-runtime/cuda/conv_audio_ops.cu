@@ -255,7 +255,7 @@ TENSA_KERNEL kaiser_upsample_2x_snake_f32(
         v = fmaf(xb[static_cast<ulong>(ti) * static_cast<ulong>(channels) + static_cast<ulong>(c)], filt[k], v);
     }
 
-    const float s = sinf(v * exp_alpha[c]);
+    const float s = __sinf(v * exp_alpha[c]);
     const float act = fmaf(inv_beta[c], s * s, v);
     y[(static_cast<ulong>(b) * static_cast<ulong>(2u * t_in) + static_cast<ulong>(t_out))
         * static_cast<ulong>(channels) + static_cast<ulong>(c)] = act;
@@ -291,6 +291,329 @@ TENSA_KERNEL kaiser_downsample_2x_f32(
     }
     y[(static_cast<ulong>(b) * static_cast<ulong>(t_out) + static_cast<ulong>(to))
         * static_cast<ulong>(channels) + static_cast<ulong>(c)] = acc;
+}
+
+// Implicit-GEMM tiled dense 1D convolution (groups == 1): 64x64x16 exact IEEE FP32
+// (8x4 outputs/thread, 64x weight reuse across time steps, 100% active warp lanes).
+// Grid: (ceil(C_out / 64), ceil(T_out / 64), B) blocks, Block: (128, 1, 1).
+TENSA_KERNEL_BOUNDS(128, 4) conv1d_tiled_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    const float* w,
+    const float* bias,
+    float* y,
+    uint batch,
+    uint t_in,
+    uint t_out,
+    uint c_in,
+    uint c_out,
+    uint kernel_size,
+    uint stride,
+    uint dilation,
+    int pad_left,
+    uint has_bias
+) {
+    constexpr uint BT = 64u;
+    constexpr uint BC = 64u;
+    constexpr uint BK = 16u;
+    constexpr uint STRIDE = 68u;
+
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint co0 = tgid.x * BC;
+    const uint t0 = tgid.y * BT;
+    const uint b = tgid.z;
+    if (co0 >= c_out || t0 >= t_out || b >= batch) return;
+
+    const uint tid = thread_index_in_threadgroup();
+    const uint ty = tid >> 4;       // 0..7 -> time steps ty*8 .. ty*8+7
+    const uint tx = tid & 15u;      // 0..15 -> output channels tx*4 .. tx*4+3
+
+    __shared__ float sX[BK * STRIDE];
+    __shared__ float sW[BK * STRIDE];
+
+    float4 acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+
+    const float* xb = x + static_cast<ulong>(b) * static_cast<ulong>(t_in) * static_cast<ulong>(c_in);
+    const uint r_load = tid >> 2;        // 0..31
+    const uint c_load = (tid & 3u) << 2; // 0, 4, 8, 12
+    const uint to0 = t0 + r_load;
+    const uint to1 = t0 + r_load + 32u;
+    const uint co_r0 = co0 + r_load;
+    const uint co_r1 = co0 + r_load + 32u;
+    const bool x_vec = ((c_in & 3u) == 0u) && ((reinterpret_cast<size_t>(xb) & 15u) == 0u);
+    const bool w_vec = ((c_in & 3u) == 0u) && ((reinterpret_cast<size_t>(w) & 15u) == 0u);
+
+    for (uint k = 0u; k < kernel_size; ++k) {
+        const int ti0 = static_cast<int>(to0 * stride + k * dilation) - pad_left;
+        const int ti1 = static_cast<int>(to1 * stride + k * dilation) - pad_left;
+        const bool v_x0 = (to0 < t_out) && (ti0 >= 0) && (static_cast<uint>(ti0) < t_in);
+        const bool v_x1 = (to1 < t_out) && (ti1 >= 0) && (static_cast<uint>(ti1) < t_in);
+        const float* xp0 = v_x0 ? (xb + static_cast<ulong>(ti0) * static_cast<ulong>(c_in)) : nullptr;
+        const float* xp1 = v_x1 ? (xb + static_cast<ulong>(ti1) * static_cast<ulong>(c_in)) : nullptr;
+        const float* wp0 = (co_r0 < c_out)
+            ? (w + (static_cast<ulong>(co_r0) * static_cast<ulong>(kernel_size) + k) * static_cast<ulong>(c_in))
+            : nullptr;
+        const float* wp1 = (co_r1 < c_out)
+            ? (w + (static_cast<ulong>(co_r1) * static_cast<ulong>(kernel_size) + k) * static_cast<ulong>(c_in))
+            : nullptr;
+
+        for (uint ci0 = 0u; ci0 < c_in; ci0 += BK) {
+            const uint ci = ci0 + c_load;
+            const bool full4 = (ci + 4u <= c_in);
+            auto load4 = [&](const float* ptr, bool aligned) -> float4 {
+                if (!ptr) return make_float4(0.f, 0.f, 0.f, 0.f);
+                if (full4 && aligned) return __ldg(reinterpret_cast<const float4*>(ptr + ci));
+                return make_float4(
+                    (ci + 0u < c_in) ? __ldg(ptr + ci + 0u) : 0.f,
+                    (ci + 1u < c_in) ? __ldg(ptr + ci + 1u) : 0.f,
+                    (ci + 2u < c_in) ? __ldg(ptr + ci + 2u) : 0.f,
+                    (ci + 3u < c_in) ? __ldg(ptr + ci + 3u) : 0.f
+                );
+            };
+
+            const float4 x0 = load4(xp0, x_vec);
+            const float4 x1 = load4(xp1, x_vec);
+            const float4 w0 = load4(wp0, w_vec);
+            const float4 w1 = load4(wp1, w_vec);
+
+            sX[(c_load + 0u) * STRIDE + r_load]       = x0.x;
+            sX[(c_load + 1u) * STRIDE + r_load]       = x0.y;
+            sX[(c_load + 2u) * STRIDE + r_load]       = x0.z;
+            sX[(c_load + 3u) * STRIDE + r_load]       = x0.w;
+            sX[(c_load + 0u) * STRIDE + r_load + 32u] = x1.x;
+            sX[(c_load + 1u) * STRIDE + r_load + 32u] = x1.y;
+            sX[(c_load + 2u) * STRIDE + r_load + 32u] = x1.z;
+            sX[(c_load + 3u) * STRIDE + r_load + 32u] = x1.w;
+
+            sW[(c_load + 0u) * STRIDE + r_load]       = w0.x;
+            sW[(c_load + 1u) * STRIDE + r_load]       = w0.y;
+            sW[(c_load + 2u) * STRIDE + r_load]       = w0.z;
+            sW[(c_load + 3u) * STRIDE + r_load]       = w0.w;
+            sW[(c_load + 0u) * STRIDE + r_load + 32u] = w1.x;
+            sW[(c_load + 1u) * STRIDE + r_load + 32u] = w1.y;
+            sW[(c_load + 2u) * STRIDE + r_load + 32u] = w1.z;
+            sW[(c_load + 3u) * STRIDE + r_load + 32u] = w1.w;
+            __syncthreads();
+
+#pragma unroll
+            for (uint kk = 0u; kk < BK; ++kk) {
+                const float4 a_lo = *reinterpret_cast<const float4*>(sX + kk * STRIDE + ty * 8u);
+                const float4 a_hi = *reinterpret_cast<const float4*>(sX + kk * STRIDE + ty * 8u + 4u);
+                const float4 bv   = *reinterpret_cast<const float4*>(sW + kk * STRIDE + tx * 4u);
+                acc[0].x = fmaf(a_lo.x, bv.x, acc[0].x); acc[0].y = fmaf(a_lo.x, bv.y, acc[0].y);
+                acc[0].z = fmaf(a_lo.x, bv.z, acc[0].z); acc[0].w = fmaf(a_lo.x, bv.w, acc[0].w);
+                acc[1].x = fmaf(a_lo.y, bv.x, acc[1].x); acc[1].y = fmaf(a_lo.y, bv.y, acc[1].y);
+                acc[1].z = fmaf(a_lo.y, bv.z, acc[1].z); acc[1].w = fmaf(a_lo.y, bv.w, acc[1].w);
+                acc[2].x = fmaf(a_lo.z, bv.x, acc[2].x); acc[2].y = fmaf(a_lo.z, bv.y, acc[2].y);
+                acc[2].z = fmaf(a_lo.z, bv.z, acc[2].z); acc[2].w = fmaf(a_lo.z, bv.w, acc[2].w);
+                acc[3].x = fmaf(a_lo.w, bv.x, acc[3].x); acc[3].y = fmaf(a_lo.w, bv.y, acc[3].y);
+                acc[3].z = fmaf(a_lo.w, bv.z, acc[3].z); acc[3].w = fmaf(a_lo.w, bv.w, acc[3].w);
+                acc[4].x = fmaf(a_hi.x, bv.x, acc[4].x); acc[4].y = fmaf(a_hi.x, bv.y, acc[4].y);
+                acc[4].z = fmaf(a_hi.x, bv.z, acc[4].z); acc[4].w = fmaf(a_hi.x, bv.w, acc[4].w);
+                acc[5].x = fmaf(a_hi.y, bv.x, acc[5].x); acc[5].y = fmaf(a_hi.y, bv.y, acc[5].y);
+                acc[5].z = fmaf(a_hi.y, bv.z, acc[5].z); acc[5].w = fmaf(a_hi.y, bv.w, acc[5].w);
+                acc[6].x = fmaf(a_hi.z, bv.x, acc[6].x); acc[6].y = fmaf(a_hi.z, bv.y, acc[6].y);
+                acc[6].z = fmaf(a_hi.z, bv.z, acc[6].z); acc[6].w = fmaf(a_hi.z, bv.w, acc[6].w);
+                acc[7].x = fmaf(a_hi.w, bv.x, acc[7].x); acc[7].y = fmaf(a_hi.w, bv.y, acc[7].y);
+                acc[7].z = fmaf(a_hi.w, bv.z, acc[7].z); acc[7].w = fmaf(a_hi.w, bv.w, acc[7].w);
+            }
+            __syncthreads();
+        }
+    }
+
+    const uint co_base = co0 + tx * 4u;
+    const bool full_c = (co_base + 3u < c_out);
+    const bool vec_out = full_c && ((c_out & 3u) == 0u) && ((reinterpret_cast<size_t>(y) & 15u) == 0u);
+    float4 bv = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (has_bias != 0u) {
+        bv.x = (co_base + 0u < c_out) ? __ldg(bias + co_base + 0u) : 0.f;
+        bv.y = (co_base + 1u < c_out) ? __ldg(bias + co_base + 1u) : 0.f;
+        bv.z = (co_base + 2u < c_out) ? __ldg(bias + co_base + 2u) : 0.f;
+        bv.w = (co_base + 3u < c_out) ? __ldg(bias + co_base + 3u) : 0.f;
+    }
+
+    float* yb = y + static_cast<ulong>(b) * static_cast<ulong>(t_out) * static_cast<ulong>(c_out);
+#pragma unroll
+    for (uint dr = 0u; dr < 8u; ++dr) {
+        const uint to = t0 + ty * 8u + dr;
+        if (to >= t_out) continue;
+        float4 v = acc[dr];
+        if (has_bias != 0u) { v.x += bv.x; v.y += bv.y; v.z += bv.z; v.w += bv.w; }
+        float* dst = yb + static_cast<ulong>(to) * static_cast<ulong>(c_out) + co_base;
+        if (vec_out) {
+            *reinterpret_cast<float4*>(dst) = v;
+        } else {
+            if (co_base + 0u < c_out) dst[0] = v.x;
+            if (co_base + 1u < c_out) dst[1] = v.y;
+            if (co_base + 2u < c_out) dst[2] = v.z;
+            if (co_base + 3u < c_out) dst[3] = v.w;
+        }
+    }
+}
+
+// Phase-grouped implicit-GEMM tiled 1D transposed convolution: 64x64x16 exact IEEE FP32.
+// Grid: (ceil(C_out / 64), ceil(ceil(T_out / stride) / 64), B * stride), Block: (128, 1, 1).
+TENSA_KERNEL_BOUNDS(128, 4) conv_transpose1d_tiled_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    const float* w,
+    const float* bias,
+    float* y,
+    uint batch,
+    uint t_in,
+    uint t_out_len,
+    uint left_skip,
+    uint c_in,
+    uint c_out,
+    uint kernel_size,
+    uint stride,
+    uint has_bias
+) {
+    constexpr uint BT = 64u;
+    constexpr uint BC = 64u;
+    constexpr uint BK = 16u;
+    constexpr uint STRIDE = 68u;
+
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint co0 = tgid.x * BC;
+    const uint p0 = tgid.y * BT;
+    const uint b = tgid.z / stride;
+    const uint phase = tgid.z - b * stride;
+    if (co0 >= c_out || b >= batch) return;
+
+    const uint rem = left_skip % stride;
+    const uint first_out = (phase >= rem) ? (phase - rem) : (phase + stride - rem);
+    if (first_out + p0 * stride >= t_out_len) return;
+
+    const uint tid = thread_index_in_threadgroup();
+    const uint ty = tid >> 4;
+    const uint tx = tid & 15u;
+
+    __shared__ float sX[BK * STRIDE];
+    __shared__ float sW[BK * STRIDE];
+
+    float4 acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+
+    const float* xb = x + static_cast<ulong>(b) * static_cast<ulong>(t_in) * static_cast<ulong>(c_in);
+    const uint r_load = tid >> 2;
+    const uint c_load = (tid & 3u) << 2;
+    const uint out0 = first_out + (p0 + r_load) * stride;
+    const uint out1 = first_out + (p0 + r_load + 32u) * stride;
+    const uint co_r0 = co0 + r_load;
+    const uint co_r1 = co0 + r_load + 32u;
+    const bool x_vec = ((c_in & 3u) == 0u) && ((reinterpret_cast<size_t>(xb) & 15u) == 0u);
+    const bool w_vec = ((c_in & 3u) == 0u) && ((reinterpret_cast<size_t>(w) & 15u) == 0u);
+
+    for (uint k = phase; k < kernel_size; k += stride) {
+        const uint tr0 = left_skip + out0;
+        const uint tr1 = left_skip + out1;
+        const bool v_x0 = (out0 < t_out_len) && (tr0 >= k) && (((tr0 - k) / stride) < t_in);
+        const bool v_x1 = (out1 < t_out_len) && (tr1 >= k) && (((tr1 - k) / stride) < t_in);
+        const float* xp0 = v_x0 ? (xb + static_cast<ulong>((tr0 - k) / stride) * static_cast<ulong>(c_in)) : nullptr;
+        const float* xp1 = v_x1 ? (xb + static_cast<ulong>((tr1 - k) / stride) * static_cast<ulong>(c_in)) : nullptr;
+        const float* wp0 = (co_r0 < c_out)
+            ? (w + (static_cast<ulong>(co_r0) * static_cast<ulong>(kernel_size) + k) * static_cast<ulong>(c_in))
+            : nullptr;
+        const float* wp1 = (co_r1 < c_out)
+            ? (w + (static_cast<ulong>(co_r1) * static_cast<ulong>(kernel_size) + k) * static_cast<ulong>(c_in))
+            : nullptr;
+
+        for (uint ci0 = 0u; ci0 < c_in; ci0 += BK) {
+            const uint ci = ci0 + c_load;
+            const bool full4 = (ci + 4u <= c_in);
+            auto load4 = [&](const float* ptr, bool aligned) -> float4 {
+                if (!ptr) return make_float4(0.f, 0.f, 0.f, 0.f);
+                if (full4 && aligned) return __ldg(reinterpret_cast<const float4*>(ptr + ci));
+                return make_float4(
+                    (ci + 0u < c_in) ? __ldg(ptr + ci + 0u) : 0.f,
+                    (ci + 1u < c_in) ? __ldg(ptr + ci + 1u) : 0.f,
+                    (ci + 2u < c_in) ? __ldg(ptr + ci + 2u) : 0.f,
+                    (ci + 3u < c_in) ? __ldg(ptr + ci + 3u) : 0.f
+                );
+            };
+
+            const float4 x0 = load4(xp0, x_vec);
+            const float4 x1 = load4(xp1, x_vec);
+            const float4 w0 = load4(wp0, w_vec);
+            const float4 w1 = load4(wp1, w_vec);
+
+            sX[(c_load + 0u) * STRIDE + r_load]       = x0.x;
+            sX[(c_load + 1u) * STRIDE + r_load]       = x0.y;
+            sX[(c_load + 2u) * STRIDE + r_load]       = x0.z;
+            sX[(c_load + 3u) * STRIDE + r_load]       = x0.w;
+            sX[(c_load + 0u) * STRIDE + r_load + 32u] = x1.x;
+            sX[(c_load + 1u) * STRIDE + r_load + 32u] = x1.y;
+            sX[(c_load + 2u) * STRIDE + r_load + 32u] = x1.z;
+            sX[(c_load + 3u) * STRIDE + r_load + 32u] = x1.w;
+
+            sW[(c_load + 0u) * STRIDE + r_load]       = w0.x;
+            sW[(c_load + 1u) * STRIDE + r_load]       = w0.y;
+            sW[(c_load + 2u) * STRIDE + r_load]       = w0.z;
+            sW[(c_load + 3u) * STRIDE + r_load]       = w0.w;
+            sW[(c_load + 0u) * STRIDE + r_load + 32u] = w1.x;
+            sW[(c_load + 1u) * STRIDE + r_load + 32u] = w1.y;
+            sW[(c_load + 2u) * STRIDE + r_load + 32u] = w1.z;
+            sW[(c_load + 3u) * STRIDE + r_load + 32u] = w1.w;
+            __syncthreads();
+
+#pragma unroll
+            for (uint kk = 0u; kk < BK; ++kk) {
+                const float4 a_lo = *reinterpret_cast<const float4*>(sX + kk * STRIDE + ty * 8u);
+                const float4 a_hi = *reinterpret_cast<const float4*>(sX + kk * STRIDE + ty * 8u + 4u);
+                const float4 bv   = *reinterpret_cast<const float4*>(sW + kk * STRIDE + tx * 4u);
+                acc[0].x = fmaf(a_lo.x, bv.x, acc[0].x); acc[0].y = fmaf(a_lo.x, bv.y, acc[0].y);
+                acc[0].z = fmaf(a_lo.x, bv.z, acc[0].z); acc[0].w = fmaf(a_lo.x, bv.w, acc[0].w);
+                acc[1].x = fmaf(a_lo.y, bv.x, acc[1].x); acc[1].y = fmaf(a_lo.y, bv.y, acc[1].y);
+                acc[1].z = fmaf(a_lo.y, bv.z, acc[1].z); acc[1].w = fmaf(a_lo.y, bv.w, acc[1].w);
+                acc[2].x = fmaf(a_lo.z, bv.x, acc[2].x); acc[2].y = fmaf(a_lo.z, bv.y, acc[2].y);
+                acc[2].z = fmaf(a_lo.z, bv.z, acc[2].z); acc[2].w = fmaf(a_lo.z, bv.w, acc[2].w);
+                acc[3].x = fmaf(a_lo.w, bv.x, acc[3].x); acc[3].y = fmaf(a_lo.w, bv.y, acc[3].y);
+                acc[3].z = fmaf(a_lo.w, bv.z, acc[3].z); acc[3].w = fmaf(a_lo.w, bv.w, acc[3].w);
+                acc[4].x = fmaf(a_hi.x, bv.x, acc[4].x); acc[4].y = fmaf(a_hi.x, bv.y, acc[4].y);
+                acc[4].z = fmaf(a_hi.x, bv.z, acc[4].z); acc[4].w = fmaf(a_hi.x, bv.w, acc[4].w);
+                acc[5].x = fmaf(a_hi.y, bv.x, acc[5].x); acc[5].y = fmaf(a_hi.y, bv.y, acc[5].y);
+                acc[5].z = fmaf(a_hi.y, bv.z, acc[5].z); acc[5].w = fmaf(a_hi.y, bv.w, acc[5].w);
+                acc[6].x = fmaf(a_hi.z, bv.x, acc[6].x); acc[6].y = fmaf(a_hi.z, bv.y, acc[6].y);
+                acc[6].z = fmaf(a_hi.z, bv.z, acc[6].z); acc[6].w = fmaf(a_hi.z, bv.w, acc[6].w);
+                acc[7].x = fmaf(a_hi.w, bv.x, acc[7].x); acc[7].y = fmaf(a_hi.w, bv.y, acc[7].y);
+                acc[7].z = fmaf(a_hi.w, bv.z, acc[7].z); acc[7].w = fmaf(a_hi.w, bv.w, acc[7].w);
+            }
+            __syncthreads();
+        }
+    }
+
+    const uint co_base = co0 + tx * 4u;
+    const bool full_c = (co_base + 3u < c_out);
+    const bool vec_out = full_c && ((c_out & 3u) == 0u) && ((reinterpret_cast<size_t>(y) & 15u) == 0u);
+    float4 bv = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (has_bias != 0u) {
+        bv.x = (co_base + 0u < c_out) ? __ldg(bias + co_base + 0u) : 0.f;
+        bv.y = (co_base + 1u < c_out) ? __ldg(bias + co_base + 1u) : 0.f;
+        bv.z = (co_base + 2u < c_out) ? __ldg(bias + co_base + 2u) : 0.f;
+        bv.w = (co_base + 3u < c_out) ? __ldg(bias + co_base + 3u) : 0.f;
+    }
+
+    float* yb = y + static_cast<ulong>(b) * static_cast<ulong>(t_out_len) * static_cast<ulong>(c_out);
+#pragma unroll
+    for (uint dr = 0u; dr < 8u; ++dr) {
+        const uint out_idx = first_out + (p0 + ty * 8u + dr) * stride;
+        if (out_idx >= t_out_len) continue;
+        float4 v = acc[dr];
+        if (has_bias != 0u) { v.x += bv.x; v.y += bv.y; v.z += bv.z; v.w += bv.w; }
+        float* dst = yb + static_cast<ulong>(out_idx) * static_cast<ulong>(c_out) + co_base;
+        if (vec_out) {
+            *reinterpret_cast<float4*>(dst) = v;
+        } else {
+            if (co_base + 0u < c_out) dst[0] = v.x;
+            if (co_base + 1u < c_out) dst[1] = v.y;
+            if (co_base + 2u < c_out) dst[2] = v.z;
+            if (co_base + 3u < c_out) dst[3] = v.w;
+        }
+    }
 }
 
 // General NHWC 2D convolution in native FP32.

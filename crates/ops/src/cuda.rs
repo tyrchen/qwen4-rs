@@ -278,6 +278,7 @@ impl SharedBf16Ops {
         } else if allow_nax
             && let Some(nax) = &self.bf16_gemm_nax
             && m >= 64
+            && n >= 64
         {
             batch.set_pipeline(nax);
             batch.set_slice(0, x);
@@ -288,7 +289,7 @@ impl SharedBf16Ops {
             batch.set_bytes(5, &k_u);
             batch.set_bytes(6, &n_u);
             batch.set_bytes(7, &has_bias);
-            batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(128), 1), (256, 1, 1));
+            batch.dispatch_threadgroups((n.div_ceil(128), m.div_ceil(128), 1), (256, 1, 1));
         } else {
             batch.set_pipeline(&self.bf16_gemm);
             batch.set_slice(0, x);

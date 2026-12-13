@@ -356,27 +356,190 @@ __device__ __forceinline__ void gemm_64x64_impl(
     if (row0 >= m_dim || col0 >= n_dim) return;
 
     const uint tid = thread_index_in_threadgroup();
-
-    __shared__ ushort sA[BM * BK_PAD];
-    __shared__ ushort sB[BN * BK_PAD];
+    const bool x_vec = ((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(x) & 15u) == 0u);
+    const bool w_vec = IS_INT8
+        ? (((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(w_ptr) & 7u) == 0u))
+        : (((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(w_ptr) & 15u) == 0u));
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    auto swizzle_c4 = [](uint r, uint c4) -> uint { return (r << 2) | (c4 ^ ((r >> 1) & 3u)); };
+    __shared__ uint4 sA[3][BM * 4u];
+    __shared__ uint4 sB[3][BN * 4u];
+
     const uint sgitg = simdgroup_index_in_threadgroup();
     const uint lane = thread_index_in_simdgroup();
-    const uint sg_m = sgitg >> 1;
-    const uint sg_n = sgitg & 1u;
-    float c[2][4][4];
+    const uint warp_m_row = (sgitg >> 1) * 32u;
+    const uint warp_n_row = (sgitg & 1u) * 32u;
+    float c[2][4][4] = {{{0.f}}};
+
+    const uint num_k = (k_dim + BK - 1u) / BK;
+    if (num_k == 0u) return;
+
+    const uint r0 = tid >> 2;
+    const uint r1 = r0 + 32u;
+    const uint c4 = tid & 3u;
+    const uint c_off = c4 << 3;
+    const uint sw_0 = swizzle_c4(r0, c4);
+    const uint sw_1 = swizzle_c4(r1, c4);
+
+    const uint gr0 = row0 + r0, gr1 = row0 + r1;
+    const uint gc0 = col0 + r0, gc1 = col0 + r1;
+    const bf16_t* x_row0 = x + static_cast<ulong>(min(gr0, m_dim - 1u)) * static_cast<ulong>(k_dim);
+    const bf16_t* x_row1 = x + static_cast<ulong>(min(gr1, m_dim - 1u)) * static_cast<ulong>(k_dim);
+
+    auto load_bf16_u4 = [&](uint4* dst, const bf16_t* rp, uint k_start, bool valid) {
+        ushort tmp[8];
+        if (valid) {
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) tmp[i] = (k_start + i < k_dim) ? __ldg(rp + k_start + i) : 0u;
+        } else {
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) tmp[i] = 0u;
+        }
+        *dst = *reinterpret_cast<const uint4*>(tmp);
+    };
+
+    auto load_int8_u4 = [&](uint4* dst, const signed char* wp, uint row_g, uint k_start, bool full_k) {
+        if (row_g >= n_dim) {
+            *dst = make_uint4(0u, 0u, 0u, 0u);
+            return;
+        }
+        const signed char* rp = wp + static_cast<ulong>(row_g) * static_cast<ulong>(k_dim) + k_start;
+        if (full_k && w_vec) {
+            const uint2 packed = __ldg(reinterpret_cast<const uint2*>(rp));
+            const signed char* b = reinterpret_cast<const signed char*>(&packed);
+            *dst = make_uint4(
+                tensa_f32x2_to_bf16x2(float(b[0]), float(b[1])),
+                tensa_f32x2_to_bf16x2(float(b[2]), float(b[3])),
+                tensa_f32x2_to_bf16x2(float(b[4]), float(b[5])),
+                tensa_f32x2_to_bf16x2(float(b[6]), float(b[7]))
+            );
+        } else {
+            ushort tmp[8];
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                tmp[i] = (k_start + i < k_dim) ? f32_to_bf16(float(__ldg(rp + i))) : 0u;
+            }
+            *dst = *reinterpret_cast<const uint4*>(tmp);
+        }
+    };
+
+    auto load_stage = [&](uint kt, uint st) {
+        const uint k0 = kt * BK;
+        const bool full_k = (k0 + BK <= k_dim);
+        const bool k_ok = (k0 + c_off < k_dim);
+        const uint safe_kc = k_ok ? (k0 + c_off) : 0u;
+        if (x_vec) {
+            tensa_cp_async_16_z(sA[st] + sw_0, x_row0 + safe_kc, (gr0 < m_dim) && k_ok);
+            tensa_cp_async_16_z(sA[st] + sw_1, x_row1 + safe_kc, (gr1 < m_dim) && k_ok);
+        } else {
+            load_bf16_u4(sA[st] + sw_0, x_row0, k0 + c_off, gr0 < m_dim);
+            load_bf16_u4(sA[st] + sw_1, x_row1, k0 + c_off, gr1 < m_dim);
+        }
+        if constexpr (IS_INT8) {
+            const signed char* wp = static_cast<const signed char*>(w_ptr);
+            load_int8_u4(sB[st] + sw_0, wp, gc0, k0 + c_off, full_k);
+            load_int8_u4(sB[st] + sw_1, wp, gc1, k0 + c_off, full_k);
+        } else {
+            const bf16_t* wb = static_cast<const bf16_t*>(w_ptr);
+            const bf16_t* w_row0 = wb + static_cast<ulong>(min(gc0, n_dim - 1u)) * static_cast<ulong>(k_dim);
+            const bf16_t* w_row1 = wb + static_cast<ulong>(min(gc1, n_dim - 1u)) * static_cast<ulong>(k_dim);
+            if (w_vec) {
+                tensa_cp_async_16_z(sB[st] + sw_0, w_row0 + safe_kc, (gc0 < n_dim) && k_ok);
+                tensa_cp_async_16_z(sB[st] + sw_1, w_row1 + safe_kc, (gc1 < n_dim) && k_ok);
+            } else {
+                load_bf16_u4(sB[st] + sw_0, w_row0, k0 + c_off, gc0 < n_dim);
+                load_bf16_u4(sB[st] + sw_1, w_row1, k0 + c_off, gc1 < n_dim);
+            }
+        }
+    };
+
+    load_stage(0u, 0u);
+    tensa_cp_async_commit();
+    if (num_k > 1u) load_stage(1u, 1u);
+    tensa_cp_async_commit();
+    tensa_cp_async_wait<1>();
+    __syncthreads();
+
+    const uint mat = lane >> 3;
+    const uint lane8 = lane & 7u;
+    const uint a_row_off = lane8 + ((mat & 1u) << 3);
+    const uint a_c4_off  = mat >> 1;
+    const uint b_row_off = lane8 + ((mat >> 1) << 3);
+    const uint b_c4_off  = mat & 1u;
+
+    uint st = 0u;
+    for (uint kt = 0u; kt < num_k; ++kt) {
+        uint st2 = st + 2u;
+        if (st2 >= 3u) st2 -= 3u;
+        if (kt + 2u < num_k) load_stage(kt + 2u, st2);
+        tensa_cp_async_commit();
+
+#pragma unroll
+        for (uint k_sub = 0u; k_sub < 2u; ++k_sub) {
+            const uint c4_base = k_sub << 1;
+            uint a_frag[2][4];
+            tensa_ldmatrix_x4(a_frag[0], sA[st] + swizzle_c4(warp_m_row + 0u  + a_row_off, c4_base + a_c4_off));
+            tensa_ldmatrix_x4(a_frag[1], sA[st] + swizzle_c4(warp_m_row + 16u + a_row_off, c4_base + a_c4_off));
+            uint b_frag0[4], b_frag1[4];
+            tensa_ldmatrix_x4(b_frag0, sB[st] + swizzle_c4(warp_n_row + 0u  + b_row_off, c4_base + b_c4_off));
+            tensa_ldmatrix_x4(b_frag1, sB[st] + swizzle_c4(warp_n_row + 16u + b_row_off, c4_base + b_c4_off));
+            const uint b0[2] = {b_frag0[0], b_frag0[1]};
+            const uint b1[2] = {b_frag0[2], b_frag0[3]};
+            const uint b2[2] = {b_frag1[0], b_frag1[1]};
+            const uint b3[2] = {b_frag1[2], b_frag1[3]};
+#pragma unroll
+            for (uint mi = 0u; mi < 2u; ++mi) {
+                tensa_mma_m16n8k16_bf16(c[mi][0], a_frag[mi], b0, c[mi][0]);
+                tensa_mma_m16n8k16_bf16(c[mi][1], a_frag[mi], b1, c[mi][1]);
+                tensa_mma_m16n8k16_bf16(c[mi][2], a_frag[mi], b2, c[mi][2]);
+                tensa_mma_m16n8k16_bf16(c[mi][3], a_frag[mi], b3, c[mi][3]);
+            }
+        }
+
+        tensa_cp_async_wait<1>();
+        __syncthreads();
+        st = (st == 2u) ? 0u : (st + 1u);
+    }
+
+    const uint gid = lane >> 2;
+    const uint tid4 = lane & 3u;
+    const bool aligned_pairs = ((n_dim & 1u) == 0u) && ((reinterpret_cast<size_t>(y) & 3u) == 0u);
 #pragma unroll
     for (uint im = 0u; im < 2u; ++im) {
+        const uint rr0 = row0 + warp_m_row + im * 16u + gid;
+        const uint rr1 = rr0 + 8u;
 #pragma unroll
         for (uint in_ = 0u; in_ < 4u; ++in_) {
-            c[im][in_][0] = 0.f;
-            c[im][in_][1] = 0.f;
-            c[im][in_][2] = 0.f;
-            c[im][in_][3] = 0.f;
+            const uint cb = col0 + warp_n_row + in_ * 8u + tid4 * 2u;
+            if (cb + 1u < n_dim) {
+                float sc0 = IS_INT8 ? __ldg(scale + cb) : 1.0f;
+                float sc1 = IS_INT8 ? __ldg(scale + cb + 1u) : 1.0f;
+                float bv0 = (has_bias != 0u) ? bf16_to_f32(__ldg(bias + cb)) : 0.0f;
+                float bv1 = (has_bias != 0u) ? bf16_to_f32(__ldg(bias + cb + 1u)) : 0.0f;
+                if (rr0 < m_dim) {
+                    uint pk = tensa_f32x2_to_bf16x2(fmaf(c[im][in_][0], sc0, bv0), fmaf(c[im][in_][1], sc1, bv1));
+                    bf16_t* dst = y + static_cast<ulong>(rr0) * static_cast<ulong>(n_dim) + cb;
+                    if (aligned_pairs) *reinterpret_cast<uint*>(dst) = pk;
+                    else { dst[0] = pk & 0xffffu; dst[1] = pk >> 16; }
+                }
+                if (rr1 < m_dim) {
+                    uint pk = tensa_f32x2_to_bf16x2(fmaf(c[im][in_][2], sc0, bv0), fmaf(c[im][in_][3], sc1, bv1));
+                    bf16_t* dst = y + static_cast<ulong>(rr1) * static_cast<ulong>(n_dim) + cb;
+                    if (aligned_pairs) *reinterpret_cast<uint*>(dst) = pk;
+                    else { dst[0] = pk & 0xffffu; dst[1] = pk >> 16; }
+                }
+            } else if (cb < n_dim) {
+                float sc0 = IS_INT8 ? __ldg(scale + cb) : 1.0f;
+                float bv0 = (has_bias != 0u) ? bf16_to_f32(__ldg(bias + cb)) : 0.0f;
+                if (rr0 < m_dim) y[static_cast<ulong>(rr0) * static_cast<ulong>(n_dim) + cb] = f32_to_bf16(fmaf(c[im][in_][0], sc0, bv0));
+                if (rr1 < m_dim) y[static_cast<ulong>(rr1) * static_cast<ulong>(n_dim) + cb] = f32_to_bf16(fmaf(c[im][in_][2], sc0, bv0));
+            }
         }
     }
 #else
+    __shared__ ushort sA[BM * BK_PAD];
+    __shared__ ushort sB[BN * BK_PAD];
     float acc[8][4];
 #pragma unroll
     for (uint dr = 0u; dr < 8u; ++dr) {
@@ -385,20 +548,14 @@ __device__ __forceinline__ void gemm_64x64_impl(
         acc[dr][2] = 0.f;
         acc[dr][3] = 0.f;
     }
-#endif
-
-    const bool x_vec = ((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(x) & 15u) == 0u);
-    const bool w_vec = IS_INT8
-        ? (((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(w_ptr) & 7u) == 0u))
-        : (((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(w_ptr) & 15u) == 0u));
 
     for (uint k0 = 0u; k0 < k_dim; k0 += BK) {
         const bool full_k = (k0 + BK <= k_dim);
 #pragma unroll
         for (uint step = 0u; step < 2u; ++step) {
             const uint idx = step * 128u + tid;
-            const uint r = idx >> 2;         // 0..63
-            const uint cc = (idx & 3u) << 3; // 0, 8, 16, 24
+            const uint r = idx >> 2;
+            const uint cc = (idx & 3u) << 3;
             load_bf16_8(sA + r * BK_PAD + cc, x, row0 + r, m_dim, k0, cc, k_dim, full_k, x_vec);
             if constexpr (IS_INT8) {
                 load_int8_8_as_bf16(
@@ -416,9 +573,6 @@ __device__ __forceinline__ void gemm_64x64_impl(
         }
         __syncthreads();
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        mma_tile_64x64x32(sA, sB, BK_PAD, sg_m, sg_n, lane, c);
-#else
         const uint r_base = (tid / 16u) * 8u;
         const uint c_base = (tid % 16u) * 4u;
 #pragma unroll
@@ -436,40 +590,16 @@ __device__ __forceinline__ void gemm_64x64_impl(
                 acc[dr][3] = fmaf(av, b3, acc[dr][3]);
             }
         }
-#endif
         __syncthreads();
     }
 
     auto write_elem = [&](uint rr, uint cc, float v) {
         if (rr < m_dim && cc < n_dim) {
-            if constexpr (IS_INT8) {
-                v *= __ldg(scale + cc);
-            }
-            if (has_bias != 0u) {
-                v += bf16_to_f32(__ldg(bias + cc));
-            }
-            y[static_cast<ulong>(rr) * static_cast<ulong>(n_dim) + static_cast<ulong>(cc)] =
-                f32_to_bf16(v);
+            if constexpr (IS_INT8) v *= __ldg(scale + cc);
+            if (has_bias != 0u) v += bf16_to_f32(__ldg(bias + cc));
+            y[static_cast<ulong>(rr) * static_cast<ulong>(n_dim) + static_cast<ulong>(cc)] = f32_to_bf16(v);
         }
     };
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    const uint gid = lane >> 2;
-    const uint tid4 = lane & 3u;
-#pragma unroll
-    for (uint im = 0u; im < 2u; ++im) {
-        const uint r0 = row0 + sg_m * 32u + im * 16u + gid;
-        const uint r1 = r0 + 8u;
-#pragma unroll
-        for (uint in_ = 0u; in_ < 4u; ++in_) {
-            const uint c_base = col0 + sg_n * 32u + in_ * 8u + tid4 * 2u;
-            write_elem(r0, c_base,      c[im][in_][0]);
-            write_elem(r0, c_base + 1u, c[im][in_][1]);
-            write_elem(r1, c_base,      c[im][in_][2]);
-            write_elem(r1, c_base + 1u, c[im][in_][3]);
-        }
-    }
-#else
     const uint r_base = row0 + (tid / 16u) * 8u;
     const uint c_base = col0 + (tid % 16u) * 4u;
 #pragma unroll

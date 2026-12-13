@@ -61,10 +61,29 @@ TENSA_KERNEL rms_norm_bf16(
     const bf16_t* xr = x + static_cast<ulong>(row) * static_cast<ulong>(p.dim);
     bf16_t* yr = out + static_cast<ulong>(row) * static_cast<ulong>(p.dim);
 
+    const bool vec8 = ((p.dim & 7u) == 0u)
+        && ((reinterpret_cast<size_t>(xr) & 15u) == 0u)
+        && ((reinterpret_cast<size_t>(weight) & 15u) == 0u)
+        && ((reinterpret_cast<size_t>(yr) & 15u) == 0u);
+
     float ss = 0.0f;
-    for (uint d = tid; d < p.dim; d += 256u) {
-        const float v = bf16_to_f32(__ldg(xr + d));
-        ss = fmaf(v, v, ss);
+    if (vec8) {
+        const uint d8 = p.dim >> 3;
+        const uint4* xv4 = reinterpret_cast<const uint4*>(xr);
+        for (uint i = tid; i < d8; i += 256u) {
+            uint4 v = __ldg(xv4 + i);
+            float f0 = bf16_to_f32(v.x & 0xffffu), f1 = bf16_to_f32(v.x >> 16);
+            float f2 = bf16_to_f32(v.y & 0xffffu), f3 = bf16_to_f32(v.y >> 16);
+            float f4 = bf16_to_f32(v.z & 0xffffu), f5 = bf16_to_f32(v.z >> 16);
+            float f6 = bf16_to_f32(v.w & 0xffffu), f7 = bf16_to_f32(v.w >> 16);
+            ss = fmaf(f0, f0, fmaf(f1, f1, fmaf(f2, f2, fmaf(f3, f3,
+                 fmaf(f4, f4, fmaf(f5, f5, fmaf(f6, f6, fmaf(f7, f7, ss))))))));
+        }
+    } else {
+        for (uint d = tid; d < p.dim; d += 256u) {
+            const float v = bf16_to_f32(__ldg(xr + d));
+            ss = fmaf(v, v, ss);
+        }
     }
     const float sg_ss = simd_sum(ss);
     __shared__ float s_buf[8];
@@ -79,8 +98,29 @@ TENSA_KERNEL rms_norm_bf16(
     __syncthreads();
     const float inv_rms = s_buf[0];
 
-    for (uint d = tid; d < p.dim; d += 256u) {
-        yr[d] = f32_to_bf16(bf16_to_f32(__ldg(xr + d)) * inv_rms * bf16_to_f32(__ldg(weight + d)));
+    if (vec8) {
+        const uint d8 = p.dim >> 3;
+        const uint4* xv4 = reinterpret_cast<const uint4*>(xr);
+        const uint4* wv4 = reinterpret_cast<const uint4*>(weight);
+        uint4* yv4 = reinterpret_cast<uint4*>(yr);
+        for (uint i = tid; i < d8; i += 256u) {
+            uint4 xv = __ldg(xv4 + i);
+            uint4 wv = __ldg(wv4 + i);
+            yv4[i] = make_uint4(
+                static_cast<uint>(f32_to_bf16(bf16_to_f32(xv.x & 0xffffu) * inv_rms * bf16_to_f32(wv.x & 0xffffu)))
+                    | (static_cast<uint>(f32_to_bf16(bf16_to_f32(xv.x >> 16) * inv_rms * bf16_to_f32(wv.x >> 16))) << 16),
+                static_cast<uint>(f32_to_bf16(bf16_to_f32(xv.y & 0xffffu) * inv_rms * bf16_to_f32(wv.y & 0xffffu)))
+                    | (static_cast<uint>(f32_to_bf16(bf16_to_f32(xv.y >> 16) * inv_rms * bf16_to_f32(wv.y >> 16))) << 16),
+                static_cast<uint>(f32_to_bf16(bf16_to_f32(xv.z & 0xffffu) * inv_rms * bf16_to_f32(wv.z & 0xffffu)))
+                    | (static_cast<uint>(f32_to_bf16(bf16_to_f32(xv.z >> 16) * inv_rms * bf16_to_f32(wv.z >> 16))) << 16),
+                static_cast<uint>(f32_to_bf16(bf16_to_f32(xv.w & 0xffffu) * inv_rms * bf16_to_f32(wv.w & 0xffffu)))
+                    | (static_cast<uint>(f32_to_bf16(bf16_to_f32(xv.w >> 16) * inv_rms * bf16_to_f32(wv.w >> 16))) << 16)
+            );
+        }
+    } else {
+        for (uint d = tid; d < p.dim; d += 256u) {
+            yr[d] = f32_to_bf16(bf16_to_f32(__ldg(xr + d)) * inv_rms * bf16_to_f32(__ldg(weight + d)));
+        }
     }
 }
 
@@ -189,8 +229,8 @@ TENSA_KERNEL causal_flash_attn_bf16(
         const float score = simd_sum(dot);
 
         const float m_new = fmaxf(m_i, score);
-        const float alpha = expf(m_i - m_new);
-        const float pv = expf(score - m_new);
+        const float alpha = __expf(m_i - m_new);
+        const float pv = __expf(score - m_new);
         l_i = fmaf(l_i, alpha, pv);
 
         const float4 vf = bf16x4_to_f32x4(v_cache + kv_off);
@@ -248,8 +288,8 @@ TENSA_KERNEL decode_flash_attn_split_bf16(
         const float score = simd_sum(dot);
 
         const float m_new = fmaxf(m_i, score);
-        const float alpha = expf(m_i - m_new);
-        const float pv = expf(score - m_new);
+        const float alpha = __expf(m_i - m_new);
+        const float pv = __expf(score - m_new);
         l_i = fmaf(l_i, alpha, pv);
 
         const float4 vf = bf16x4_to_f32x4(v_cache + kv_off);
