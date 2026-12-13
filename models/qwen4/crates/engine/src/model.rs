@@ -353,7 +353,6 @@ struct BatchedMtpWorkspace<B: Backend> {
     draft_out_buf: B::Buffer,
     draft_h_in: B::Buffer,
     prime_ids_buf: B::Buffer,
-    prime_h_in: B::Buffer,
     verify_ids_buf: B::Buffer,
     verify_out_buf: B::Buffer,
     verify_h_out: B::Buffer,
@@ -361,6 +360,7 @@ struct BatchedMtpWorkspace<B: Backend> {
     spec_gdn_conv: Vec<Vec<B::Buffer>>,
     spec_ple_conv: Vec<Vec<B::Buffer>>,
     spec_ple_tail: Vec<Vec<B::Buffer>>,
+    dummy_mtp_qsa: LayerCache<B>,
     slot_table: B::Buffer,
     mtp_prime_qsa_off: usize,
     mtp_draft_qsa_off: usize,
@@ -1560,9 +1560,6 @@ impl<B: Backend> Qwen4Model<B> {
             .ctx
             .alloc_buffer(cap_usize * hc_d_bytes, Placement::Device)?;
         let prime_ids_buf = self.ctx.alloc_buffer(io_b, Placement::Host)?;
-        let prime_h_in = self
-            .ctx
-            .alloc_buffer(cap_usize * hc_d_bytes, Placement::Device)?;
         let verify_ids_buf = self.ctx.alloc_buffer(io_2b, Placement::Host)?;
         let verify_out_buf = self.ctx.alloc_buffer(io_2b, Placement::Host)?;
         let verify_h_out = self
@@ -1662,6 +1659,7 @@ impl<B: Backend> Qwen4Model<B> {
             }
         }
 
+        let dummy_mtp_qsa = ModelCache::new_qsa_layer(&*self.ctx, tc, 4)?;
         let slot_table = self.ctx.alloc_buffer(cursor.max(64), Placement::Host)?;
         ws.mtp = Some(BatchedMtpWorkspace {
             verify_scratch,
@@ -1669,7 +1667,6 @@ impl<B: Backend> Qwen4Model<B> {
             draft_out_buf,
             draft_h_in,
             prime_ids_buf,
-            prime_h_in,
             verify_ids_buf,
             verify_out_buf,
             verify_h_out,
@@ -1677,6 +1674,7 @@ impl<B: Backend> Qwen4Model<B> {
             spec_gdn_conv,
             spec_ple_conv,
             spec_ple_tail,
+            dummy_mtp_qsa,
             slot_table,
             mtp_prime_qsa_off,
             mtp_draft_qsa_off,
@@ -2529,46 +2527,86 @@ impl<B: Backend> Qwen4Model<B> {
             }
         }
 
-        // Update every slot's `cache.last_h` + prime `(h_0, draft)` into `mtp_layer` for accepted
-        // slots in ONE tiny finalize batch (`< 0.08 ms`, skips MoE & `draft_lm_head`!).
+        // Update every slot's `cache.last_h` + prime `(h_0, draft)` into `mtp_layer` at FIXED
+        // `s = B` (routing rejected slots to `dummy_mtp_qsa` so the Prime batch stays 100%
+        // CUDA Graph captured instead of busting the graph cache on variable `n_acc`!).
         let n_acc = accepted_indices.len();
         if n_acc > 0 {
-            let prime_ids: Vec<i32> = accepted_indices.iter().map(|&(_, id)| id).collect();
+            let mut prime_ids = vec![0_i32; b];
+            let mut is_accepted = vec![false; b];
+            for &(slot_i, id) in &accepted_indices {
+                prime_ids[slot_i] = id;
+                is_accepted[slot_i] = true;
+            }
             mtp_ws.prime_ids_buf.write_slice(&prime_ids)?;
+            let LayerCache::Qsa {
+                k_cache: dk,
+                v_cache: dv,
+                pending_k: dpk,
+                block_keys: dbk,
+                max_ctx: dmax,
+                ..
+            } = &mtp_ws.dummy_mtp_qsa
+            else {
+                return Err(EngineError::InvalidInput(
+                    "invalid dummy_mtp_qsa cache".to_owned(),
+                ));
+            };
+            let (Some(dk_a), Some(dv_a), Some(dpk_a), Some(dbk_a)) = (
+                dk.view().gpu_address(),
+                dv.view().gpu_address(),
+                dpk.view().gpu_address(),
+                dbk.view().gpu_address(),
+            ) else {
+                return Err(EngineError::InvalidInput(
+                    "missing dummy_mtp_qsa GPU addresses".to_owned(),
+                ));
+            };
             let bytes = mtp_ws.slot_table.as_mut_bytes()?;
-            for (j, &(slot_i, _)) in accepted_indices.iter().enumerate() {
-                let Some(LayerCache::Qsa {
-                    k_cache,
-                    v_cache,
-                    pending_k,
-                    block_keys,
-                    offset,
-                    max_ctx,
-                }) = caches[slot_i].mtp_layer.as_ref()
-                else {
-                    return Err(EngineError::InvalidInput(
-                        "missing mtp_layer QSA cache on prime".to_owned(),
-                    ));
-                };
-                let (Some(kc), Some(vc), Some(pk), Some(bk)) = (
-                    k_cache.view().gpu_address(),
-                    v_cache.view().gpu_address(),
-                    pending_k.view().gpu_address(),
-                    block_keys.view().gpu_address(),
-                ) else {
-                    return Err(EngineError::InvalidInput(
-                        "missing GPU addresses on prime".to_owned(),
-                    ));
-                };
-                let off = mtp_ws.mtp_prime_qsa_off + j * QSA_SLOT_DESC_BYTES;
-                write_u64(bytes, off, kc);
-                write_u64(bytes, off + 8, vc);
-                write_u64(bytes, off + 16, pk);
-                write_u64(bytes, off + 24, bk);
-                write_u32(bytes, off + 32, *offset);
-                write_u32(bytes, off + 36, *max_ctx);
-                write_u32(bytes, off + 40, (*offset + 1) / r_idx);
-                write_u32(bytes, off + 44, 0);
+            for slot_i in 0..b {
+                let off = mtp_ws.mtp_prime_qsa_off + slot_i * QSA_SLOT_DESC_BYTES;
+                if is_accepted[slot_i] {
+                    let Some(LayerCache::Qsa {
+                        k_cache,
+                        v_cache,
+                        pending_k,
+                        block_keys,
+                        offset,
+                        max_ctx,
+                    }) = caches[slot_i].mtp_layer.as_ref()
+                    else {
+                        return Err(EngineError::InvalidInput(
+                            "missing mtp_layer QSA cache on prime".to_owned(),
+                        ));
+                    };
+                    let (Some(kc), Some(vc), Some(pk), Some(bk)) = (
+                        k_cache.view().gpu_address(),
+                        v_cache.view().gpu_address(),
+                        pending_k.view().gpu_address(),
+                        block_keys.view().gpu_address(),
+                    ) else {
+                        return Err(EngineError::InvalidInput(
+                            "missing GPU addresses on prime".to_owned(),
+                        ));
+                    };
+                    write_u64(bytes, off, kc);
+                    write_u64(bytes, off + 8, vc);
+                    write_u64(bytes, off + 16, pk);
+                    write_u64(bytes, off + 24, bk);
+                    write_u32(bytes, off + 32, *offset);
+                    write_u32(bytes, off + 36, *max_ctx);
+                    write_u32(bytes, off + 40, (*offset + 1) / r_idx);
+                    write_u32(bytes, off + 44, 0);
+                } else {
+                    write_u64(bytes, off, dk_a);
+                    write_u64(bytes, off + 8, dv_a);
+                    write_u64(bytes, off + 16, dpk_a);
+                    write_u64(bytes, off + 24, dbk_a);
+                    write_u32(bytes, off + 32, 0);
+                    write_u32(bytes, off + 36, *dmax);
+                    write_u32(bytes, off + 40, 0);
+                    write_u32(bytes, off + 44, 0);
+                }
             }
         }
         {
@@ -2585,29 +2623,21 @@ impl<B: Backend> Qwen4Model<B> {
                     )?;
                 }
             }
-            for (j, &(slot_i, _)) in accepted_indices.iter().enumerate() {
-                self.pipes.copy_bf16_slice(
-                    &mut batch,
-                    mtp_ws.verify_h_out.view(),
-                    mtp_ws.prime_h_in.view(),
-                    u32::try_from(slot_i).unwrap_or(0) * hc_d,
-                    u32::try_from(j).unwrap_or(0) * hc_d,
-                    hc_d,
-                )?;
-            }
             if n_acc > 0 {
-                batch.barrier()?;
+                // `verify_h_out[0..B]` already holds `[h_0[0], h_0[1], ..., h_0[B-1]]`
+                // contiguously! Zero extra copies needed for `prime_h_in` — pass
+                // `verify_h_out[0..B]` directly!
                 let prime_slots_v = mtp_ws
                     .slot_table
-                    .slice(mtp_ws.mtp_prime_qsa_off, n_acc * QSA_SLOT_DESC_BYTES)?;
+                    .slice(mtp_ws.mtp_prime_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
                 mtp.encode_batched_step(
                     &mut batch,
                     &self.pipes,
                     tc,
                     &self.embed,
-                    mtp_ws.prime_h_in.view(),
+                    mtp_ws.verify_h_out.slice(0, b * hc_d_bytes)?,
                     mtp_ws.prime_ids_buf.view(),
-                    u32::try_from(n_acc).unwrap_or(1),
+                    b_u32,
                     prime_slots_v,
                     &ws.scratch,
                     None,

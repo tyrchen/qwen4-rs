@@ -159,6 +159,14 @@ struct MtpDecodeState<B: Backend> {
 enum StreamPhase<B: Backend> {
     Prefill(Box<PrefillState<B>>),
     DecodeSingle(Box<SingleDecodeState<B>>),
+    /// Lightweight post-prefill state for MTP-enabled sessions (`cache.last_h` & `cache.mtp_layer`
+    /// already aligned!). Defers allocating solo `VerifyTrace` + `verify_scratch` until an actual
+    /// solo `B = 1` MTP step executes, eliminating ~45 ms/session of wasted
+    /// `cuMemAlloc`/`cuMemFree` churn when entering continuous batching (`B >= 2`)!
+    DecodeMtpPending {
+        last_tok: u32,
+        decode_start: Instant,
+    },
     DecodeMtp(Box<MtpDecodeState<B>>),
     Finished,
 }
@@ -195,6 +203,7 @@ impl<B: Backend> std::fmt::Debug for StreamSession<B> {
         let phase_name = match &self.phase {
             StreamPhase::Prefill(_) => "Prefill",
             StreamPhase::DecodeSingle(_) => "DecodeSingle",
+            StreamPhase::DecodeMtpPending { .. } => "DecodeMtpPending",
             StreamPhase::DecodeMtp(_) => "DecodeMtp",
             StreamPhase::Finished => "Finished",
         };
@@ -687,90 +696,15 @@ impl<B: Backend> StreamSession<B> {
                     return Ok(StreamStepOutcome::Continue);
                 }
 
-                // Transition to Single-CommandBuffer Lightning MTP decode.
-                let verify_scratch = model.new_scratch_for_ctx(self.m_verify, cache.max_ctx)?;
-                let verify_trace = model.new_verify_trace(self.m_verify)?;
-                let verify_ids_buf = model
-                    .ctx
-                    .alloc_buffer((self.m_verify as usize) * 4, Placement::Host)?;
-                let pending_toks_buf = model
-                    .ctx
-                    .alloc_buffer((self.m_verify as usize) * 4, Placement::Host)?;
-                let rollback_ids_buf = model
-                    .ctx
-                    .alloc_buffer((self.m_verify as usize) * 4, Placement::Host)?;
-                let draft_tok_bufs: Vec<B::Buffer> = (0..self.k_depth)
-                    .map(|_| model.ctx.alloc_buffer(4, Placement::Host))
-                    .collect::<std::result::Result<Vec<_>, BackendError>>()?;
-                let draft_prob_bufs: Vec<B::Buffer> = (0..self.k_depth)
-                    .map(|_| model.ctx.alloc_buffer(4, Placement::Host))
-                    .collect::<std::result::Result<Vec<_>, BackendError>>()?;
-                let target_draft_probs_buf =
-                    model.ctx.alloc_buffer(self.k_depth * 4, Placement::Host)?;
-                let mtp_chain_h = [
-                    model
-                        .ctx
-                        .alloc_buffer((hc_d as usize) * 2, Placement::DeviceUntracked)?,
-                    model
-                        .ctx
-                        .alloc_buffer((hc_d as usize) * 2, Placement::DeviceUntracked)?,
-                ];
-                let saved_verify_h = model.ctx.alloc_buffer(
-                    (self.m_verify as usize) * (hc_d as usize) * 2,
-                    Placement::DeviceUntracked,
-                )?;
-                if let Some(ref lh) = prev_chunk_last_h {
-                    let mut b0 = model.ctx.begin_concurrent_batch(true)?;
-                    model.pipes.copy_bf16_slice(
-                        &mut b0,
-                        lh.view(),
-                        saved_verify_h.view(),
-                        0,
-                        0,
-                        hc_d,
-                    )?;
-                    b0.commit_and_wait()?;
-                }
-                let mut pending_sync_toks = Vec::with_capacity(self.m_verify as usize);
-                pending_sync_toks.push(i32::try_from(first_tok).unwrap_or(0));
-                let lookup = if self.sampling.is_greedy() {
-                    let mut pl = PromptLookupDrafter::new(&self.new_prompt_ids);
-                    pl.extend(&[first_tok]);
-                    Some(pl)
-                } else {
-                    None
-                };
-                let mtp_synced_offset: u32 = match cache.mtp_layer.as_ref() {
-                    Some(LayerCache::Qsa { offset, .. }) => *offset,
-                    _ => 0,
-                };
-                self.phase = StreamPhase::DecodeMtp(Box::new(MtpDecodeState {
-                    verify_scratch,
-                    verify_trace,
-                    verify_ids_buf,
-                    pending_toks_buf,
-                    rollback_ids_buf,
-                    draft_tok_bufs,
-                    draft_prob_bufs,
-                    target_draft_probs_buf,
-                    mtp_chain_h,
-                    saved_verify_h,
-                    pending_sync_toks,
-                    last_committed_tok: first_tok,
-                    lookup,
-                    total_drafted: 0,
-                    total_accepted: 0,
-                    verify_cycles: 0,
-                    mtp_synced_offset,
-                    last_saved_h_row: 0,
-                    last_cycle_unsynced_drafts: 0,
-                    prev_qsa_offsets: vec![0_u32; cache.layers.len()],
-                    pending_rollback: None,
-                    verify_ids_arr: [0_i32; 8],
-                    target_ids_arr: [0_u32; 8],
-                    p_targets_arr: [0.0_f32; 8],
+                // Store `last_h` directly on `cache` and defer allocating solo `VerifyTrace` /
+                // `verify_scratch` until a solo `B = 1` MTP step actually runs! Continuous-batching
+                // sessions (`B >= 2`) go straight into zero-copy Batched MTP with zero wasted
+                // `cuMemAlloc`/`cuMemFree` latency.
+                cache.last_h = prev_chunk_last_h;
+                self.phase = StreamPhase::DecodeMtpPending {
+                    last_tok: first_tok,
                     decode_start: Instant::now(),
-                }));
+                };
                 Ok(StreamStepOutcome::Continue)
             }
 
@@ -899,6 +833,107 @@ impl<B: Backend> StreamSession<B> {
                     self.phase = StreamPhase::DecodeSingle(st);
                     Ok(StreamStepOutcome::Continue)
                 }
+            }
+
+            StreamPhase::DecodeMtpPending {
+                last_tok,
+                decode_start,
+            } => {
+                // First solo `B = 1` MTP step: promote lazily into `DecodeMtp`.
+                let tc = &model.config.text_config;
+                let hc_d = tc.hc_count * tc.hidden_size;
+                let verify_scratch = model.new_scratch_for_ctx(self.m_verify, cache.max_ctx)?;
+                let verify_trace = model.new_verify_trace(self.m_verify)?;
+                let verify_ids_buf = model
+                    .ctx
+                    .alloc_buffer((self.m_verify as usize) * 4, Placement::Host)?;
+                let pending_toks_buf = model
+                    .ctx
+                    .alloc_buffer((self.m_verify as usize) * 4, Placement::Host)?;
+                let rollback_ids_buf = model
+                    .ctx
+                    .alloc_buffer((self.m_verify as usize) * 4, Placement::Host)?;
+                let draft_tok_bufs: Vec<B::Buffer> = (0..self.k_depth)
+                    .map(|_| model.ctx.alloc_buffer(4, Placement::Host))
+                    .collect::<std::result::Result<Vec<_>, BackendError>>()?;
+                let draft_prob_bufs: Vec<B::Buffer> = (0..self.k_depth)
+                    .map(|_| model.ctx.alloc_buffer(4, Placement::Host))
+                    .collect::<std::result::Result<Vec<_>, BackendError>>()?;
+                let target_draft_probs_buf =
+                    model.ctx.alloc_buffer(self.k_depth * 4, Placement::Host)?;
+                let mtp_chain_h = [
+                    model
+                        .ctx
+                        .alloc_buffer((hc_d as usize) * 2, Placement::DeviceUntracked)?,
+                    model
+                        .ctx
+                        .alloc_buffer((hc_d as usize) * 2, Placement::DeviceUntracked)?,
+                ];
+                let saved_verify_h = model.ctx.alloc_buffer(
+                    (self.m_verify as usize) * (hc_d as usize) * 2,
+                    Placement::DeviceUntracked,
+                )?;
+                if let Some(ref lh) = cache.last_h.take() {
+                    let mut b0 = model.ctx.begin_concurrent_batch(true)?;
+                    model.pipes.copy_bf16_slice(
+                        &mut b0,
+                        lh.view(),
+                        saved_verify_h.view(),
+                        0,
+                        0,
+                        hc_d,
+                    )?;
+                    b0.commit_and_wait()?;
+                }
+                let mut pending_sync_toks = Vec::with_capacity(self.m_verify as usize);
+                pending_sync_toks.push(i32::try_from(last_tok).unwrap_or(0));
+                let lookup = if self.sampling.is_greedy() {
+                    let mut pl = PromptLookupDrafter::new(&self.new_prompt_ids);
+                    pl.extend(&[last_tok]);
+                    Some(pl)
+                } else {
+                    None
+                };
+                let mtp_synced_offset: u32 = match cache.mtp_layer.as_ref() {
+                    Some(LayerCache::Qsa { offset, .. }) => *offset,
+                    _ => 0,
+                };
+                self.phase = StreamPhase::DecodeMtp(Box::new(MtpDecodeState {
+                    verify_scratch,
+                    verify_trace,
+                    verify_ids_buf,
+                    pending_toks_buf,
+                    rollback_ids_buf,
+                    draft_tok_bufs,
+                    draft_prob_bufs,
+                    target_draft_probs_buf,
+                    mtp_chain_h,
+                    saved_verify_h,
+                    pending_sync_toks,
+                    last_committed_tok: last_tok,
+                    lookup,
+                    total_drafted: 0,
+                    total_accepted: 0,
+                    verify_cycles: 0,
+                    mtp_synced_offset,
+                    last_saved_h_row: 0,
+                    last_cycle_unsynced_drafts: 0,
+                    prev_qsa_offsets: vec![0_u32; cache.layers.len()],
+                    pending_rollback: None,
+                    verify_ids_arr: [0_i32; 8],
+                    target_ids_arr: [0_u32; 8],
+                    p_targets_arr: [0.0_f32; 8],
+                    decode_start,
+                }));
+                self.step(
+                    model,
+                    cache,
+                    cancel,
+                    max_decode_cycles,
+                    grammar,
+                    on_checkpoint,
+                    on_token,
+                )
             }
 
             StreamPhase::DecodeMtp(mut st) => {
@@ -1442,7 +1477,9 @@ impl<B: Backend> StreamSession<B> {
     pub const fn is_decode_ready(&self) -> bool {
         matches!(
             self.phase,
-            StreamPhase::DecodeSingle(_) | StreamPhase::DecodeMtp(_)
+            StreamPhase::DecodeSingle(_)
+                | StreamPhase::DecodeMtpPending { .. }
+                | StreamPhase::DecodeMtp(_)
         )
     }
 
@@ -1461,6 +1498,26 @@ impl<B: Backend> StreamSession<B> {
         cancel: &AtomicBool,
         grammar: Option<&mut dyn GrammarDriver>,
     ) -> Result<BatchedSlotPrep<B>> {
+        // Zero-allocation transition `DecodeMtpPending -> DecodeSingle`: preserves aligned
+        // `cache.mtp_layer` and `cache.last_h` directly for zero-copy Batched MTP (`B >= 2`)!
+        if let StreamPhase::DecodeMtpPending {
+            last_tok,
+            decode_start,
+        } = self.phase
+        {
+            let in_buf = model.ctx.alloc_buffer(4, Placement::Host)?;
+            self.phase = StreamPhase::DecodeSingle(Box::new(SingleDecodeState {
+                decode_scratch: None,
+                in_buf,
+                last_tok,
+                decode_start,
+                prior_mtp_used: false,
+                prior_drafted: 0,
+                prior_accepted: 0,
+                prior_verify_cycles: 0,
+            }));
+        }
+
         // Transition `DecodeMtp -> DecodeSingle` cleanly on first batched step.
         if matches!(self.phase, StreamPhase::DecodeMtp(_)) {
             let prev = std::mem::replace(&mut self.phase, StreamPhase::Finished);
