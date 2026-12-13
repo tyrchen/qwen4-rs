@@ -7,12 +7,11 @@
     reason = "Metal shader `uint` dimensions and tensor axes"
 )]
 
-use tensa_metal::ComputePipeline;
 use tensa_ops::SharedF32Ops;
 
 use crate::{
     MetalError,
-    context::{BufferSlice, CommandBatch, MetalBuffer, MetalContext},
+    context::{BufferSlice, CommandBatch, ComputePipeline, MetalBuffer, MetalContext},
     loader::{AnyLinearF32, LinearWeightF32, QuantizedLinearF32},
 };
 

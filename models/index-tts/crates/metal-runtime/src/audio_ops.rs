@@ -7,11 +7,9 @@
     reason = "Metal shader `uint` dimensions and tensor axes"
 )]
 
-use tensa_metal::ComputePipeline;
-
 use crate::{
     MetalError,
-    context::{BufferSlice, CommandBatch, MetalBuffer, MetalContext},
+    context::{BufferSlice, CommandBatch, ComputePipeline, MetalBuffer, MetalContext},
 };
 
 /// Precompiled FP32 convolution and audio-model compute pipelines.
