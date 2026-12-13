@@ -984,6 +984,9 @@ fn run_gpu_thread(
         default_max_active_sessions(working_set_bytes)
     };
     let max_active_sessions = base_active_sessions.min(cfg.max_concurrency.max(1));
+    let max_prefix_cache = cfg
+        .max_prefix_cache
+        .max(max_active_sessions.saturating_mul(2));
 
     tracing::info!(
         device = model.device_name(),
@@ -1003,7 +1006,7 @@ fn run_gpu_thread(
         has_mtp = model.has_mtp(),
         mtp_enabled = cfg.mtp_enabled,
         mtp_draft_depth = cfg.mtp_draft_depth,
-        prefix_cache_entries = cfg.max_prefix_cache,
+        prefix_cache_entries = max_prefix_cache,
         prefix_cache_tokens = prefix_token_budget,
         max_active_sessions,
         "qwen4-gpu actor loaded and warmed up the model"
@@ -1029,11 +1032,12 @@ fn run_gpu_thread(
     }
 
     let mut state_pool = StatePool::new(cfg.max_states, state_token_budget);
-    let mut prefix_cache = PrefixCache::new(cfg.max_prefix_cache, prefix_token_budget);
+    let mut prefix_cache = PrefixCache::new(max_prefix_cache, prefix_token_budget);
     let mut pending_gens: VecDeque<GenerateCommand> = VecDeque::new();
     let mut active_sessions: Vec<ActiveSession> = Vec::new();
     let mut batched_ws: Option<BatchedDecodeWorkspace<EngineBackend>> = None;
     let mut prefill_cursor: usize = 0;
+    let mut consecutive_short_prefills: usize = 0;
 
     while !shutdown.load(Ordering::Acquire) {
         if active_sessions.is_empty() && pending_gens.is_empty() {
@@ -1145,19 +1149,28 @@ fn run_gpu_thread(
                 active,
                 outcome,
             );
-            // During a cold burst of short prompts, keep draining waiting short prefills (and
-            // newly arrived peers from `rx`) before launching batched decode so the full wave
-            // enters `step_batched_decode` at target `B` in unison.
-            let more_burst_prefill = burst_cold_start
-                && was_short_prefill
-                && ((active_sessions.len() < max_active_sessions
-                    && (!pending_gens.is_empty() || !rx.is_empty()))
-                    || active_sessions.iter().any(|s| s.session.is_prefill()));
-            if more_burst_prefill {
+            // Coalesce consecutive short prefills (`<= 512` remaining tokens) before launching the
+            // next decode step so a burst of concurrent arrivals enters `step_batched_mtp_decode`
+            // together at full target `B` instead of capturing `B-1` intermediate CUDA graphs and
+            // staggering tail TTFT. Bounded to `max_active_sessions` during cold start (and 32
+            // chunks during mid-decode burst joins) so long prompts never stall active decoders.
+            let has_waiting_peers = (active_sessions.len() < max_active_sessions
+                && (!pending_gens.is_empty() || !rx.is_empty()))
+                || active_sessions.iter().any(|s| s.session.is_short_prefill());
+            let burst_limit = if burst_cold_start {
+                max_active_sessions.saturating_mul(2)
+            } else {
+                32
+            };
+            if was_short_prefill && has_waiting_peers && consecutive_short_prefills < burst_limit {
+                consecutive_short_prefills += 1;
                 continue;
             }
+            consecutive_short_prefills = 0;
             // Otherwise fall through to step active decode sessions this turn too so prefill
             // arrivals never starve steady-state decoders!
+        } else {
+            consecutive_short_prefills = 0;
         }
 
         // 2. Iteration-Level Continuous Batching Decode:
@@ -1316,7 +1329,15 @@ fn run_gpu_thread(
                             let use_batched_mtp = all_mtp_eligible && {
                                 let cache_refs: Vec<&mut EngineCache> =
                                     cur_sessions.iter_mut().map(|s| &mut s.cache).collect();
-                                model.can_batched_mtp(&cache_refs)
+                                let ok = model.can_batched_mtp(&cache_refs);
+                                if !ok {
+                                    tracing::debug!(
+                                        batch = cache_refs.len(),
+                                        "falling back to non-MTP batched decode because a slot \
+                                         lacks aligned MTP cache"
+                                    );
+                                }
+                                ok
                             };
 
                             let mut next_sessions: Vec<ActiveSession> =
@@ -1975,13 +1996,24 @@ fn start_active_session(
         .take()
         .map(|m| OwnedGrammarDriver::new(m, req.matcher_activate_after));
 
-    let checkpoints: &[usize] = if req.base_state_id.is_none() {
+    let raw_checkpoints: &[usize] = if req.base_state_id.is_none() {
         &req.checkpoint_offsets
     } else {
         &[]
     };
     let (header_checkpoint_len, pregen_checkpoint_len) =
-        classify_checkpoints(req.prompt_ids.len(), checkpoints);
+        classify_checkpoints(req.prompt_ids.len(), raw_checkpoints);
+    // Avoid splitting short prompts (`< 128` tokens) into two 40-layer prefill passes + a
+    // synchronous mid-prefill `clone_cache`; `finalize_generation` still caches the completed
+    // conversation zero-copy. Preserve `SystemHeader` (`>= 64`) and longer `PreGen` (`>= 128`).
+    let mut filtered_checkpoints: Vec<usize> = Vec::with_capacity(raw_checkpoints.len());
+    for &cp in raw_checkpoints {
+        let is_header = header_checkpoint_len == Some(cp);
+        let min_cp = if is_header { 64 } else { 128 };
+        if cp >= min_cp {
+            filtered_checkpoints.push(cp);
+        }
+    }
     let new_prompt_slice = req.prompt_ids.get(slice_start..).unwrap_or_default();
 
     let session = match model.start_stream_session(
@@ -1993,7 +2025,7 @@ fn start_active_session(
         cfg.mtp_enabled,
         cfg.mtp_draft_depth,
         grammar.is_some(),
-        checkpoints,
+        &filtered_checkpoints,
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -2040,7 +2072,7 @@ mod tests {
 
         assert_eq!(default_max_active_sessions(32 * GIB), 4);
         assert_eq!(default_max_active_sessions(48 * GIB), 8);
-        assert_eq!(default_max_active_sessions(96 * GIB), 16);
+        assert_eq!(default_max_active_sessions(96 * GIB), 32);
     }
 
     #[test]

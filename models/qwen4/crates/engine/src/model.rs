@@ -349,10 +349,12 @@ impl BatchedMtpSlotOutcome {
 /// execution.
 struct BatchedMtpWorkspace<B: Backend> {
     verify_scratch: Scratch<B>,
-    draft_ids_buf: B::Buffer,
-    draft_out_buf: B::Buffer,
     draft_h_in: B::Buffer,
     prime_ids_buf: B::Buffer,
+    /// Shared `[2 * max_batch]` token-ID buffer: `[0..B]` holds current input tokens for Draft &
+    /// Verify, and Draft's `argmax_bf16_mapped` writes candidate draft tokens directly into
+    /// `[B..2B]` on GPU so Draft + 40-layer Verify execute as ONE fused CUDA Graph with zero
+    /// intermediate host-device synchronization!
     verify_ids_buf: B::Buffer,
     verify_out_buf: B::Buffer,
     verify_h_out: B::Buffer,
@@ -1554,8 +1556,6 @@ impl<B: Backend> Qwen4Model<B> {
             Scratch::for_batched_decode(&*self.ctx, tc, two_cap, ws.max_ctx, self.active_vocab())?;
         let io_b = cap_usize.saturating_mul(4).max(16);
         let io_2b = two_cap_usize.saturating_mul(4).max(16);
-        let draft_ids_buf = self.ctx.alloc_buffer(io_b, Placement::Host)?;
-        let draft_out_buf = self.ctx.alloc_buffer(io_b, Placement::Host)?;
         let draft_h_in = self
             .ctx
             .alloc_buffer(cap_usize * hc_d_bytes, Placement::Device)?;
@@ -1663,8 +1663,6 @@ impl<B: Backend> Qwen4Model<B> {
         let slot_table = self.ctx.alloc_buffer(cursor.max(64), Placement::Host)?;
         ws.mtp = Some(BatchedMtpWorkspace {
             verify_scratch,
-            draft_ids_buf,
-            draft_out_buf,
             draft_h_in,
             prime_ids_buf,
             verify_ids_buf,
@@ -1765,9 +1763,13 @@ impl<B: Backend> Qwen4Model<B> {
         };
 
         // -------------------------------------------------------------------
-        // 1. Batched 1-layer MTP Draft (`S = B`)
+        // 1. Populate Unified Draft (`S = B`) + Verify (`S = 2 * B`) Slot Table & Input Tokens
+        //    Token layout in `verify_ids_buf`: `[cur_tok[0..B], draft_tok[0..B]]`. Draft's
+        //    `argmax_bf16_mapped` writes `draft_tok[0..B]` directly into `verify_ids_buf[B..2B]` on
+        //    GPU so Draft + 40-layer Verify execute as ONE fused CUDA Graph with ZERO intermediate
+        //    host-device synchronization!
         // -------------------------------------------------------------------
-        mtp_ws.draft_ids_buf.write_slice(cur_toks)?;
+        mtp_ws.verify_ids_buf.write_slice(cur_toks)?;
         {
             let bytes = mtp_ws.slot_table.as_mut_bytes()?;
             for (slot_i, cache) in caches.iter().enumerate() {
@@ -1804,65 +1806,6 @@ impl<B: Backend> Qwen4Model<B> {
                 write_u32(bytes, off + 40, (*offset + 1) / r_idx);
                 write_u32(bytes, off + 44, 0);
             }
-        }
-        {
-            let mut batch = self.ctx.begin_concurrent_batch(false)?;
-            for (slot_i, cache) in caches.iter().enumerate() {
-                let Some(last_h) = cache.last_h.as_ref() else {
-                    return Err(EngineError::InvalidInput(
-                        "missing last_h on batched MTP slot".to_owned(),
-                    ));
-                };
-                self.pipes.copy_bf16_slice(
-                    &mut batch,
-                    last_h.view(),
-                    mtp_ws.draft_h_in.view(),
-                    0,
-                    u32::try_from(slot_i).unwrap_or(0) * hc_d,
-                    hc_d,
-                )?;
-            }
-            batch.barrier()?;
-            let mtp_slots_v = mtp_ws
-                .slot_table
-                .slice(mtp_ws.mtp_draft_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
-            mtp.encode_batched_step(
-                &mut batch,
-                &self.pipes,
-                tc,
-                &self.embed,
-                mtp_ws.draft_h_in.view(),
-                mtp_ws.draft_ids_buf.view(),
-                b_u32,
-                mtp_slots_v,
-                &ws.scratch,
-                Some(mtp_ws.draft_out_buf.view()),
-            )?;
-            batch.commit_and_wait()?;
-        }
-        // Every slot's `mtp_layer` just consumed `(last_h, cur_tok)` at its current offset.
-        for cache in caches.iter_mut() {
-            if let Some(LayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut() {
-                *offset += 1;
-            }
-        }
-
-        let mut draft_toks = Vec::with_capacity(b);
-        let mut verify_ids = Vec::with_capacity(b * 2);
-        verify_ids.extend_from_slice(cur_toks);
-        for slot_i in 0..b {
-            let dt = mtp_ws.draft_out_buf.read_scalar::<u32>(slot_i)?;
-            draft_toks.push(dt);
-            verify_ids.push(i32::try_from(dt).unwrap_or(0));
-        }
-
-        // -------------------------------------------------------------------
-        // 2. Populate Verify Slot Table & Run 40-Layer Verify (`S = 2 * B`) Token layout:
-        //    `[cur_tok[0..B], draft_tok[0..B]]`
-        // -------------------------------------------------------------------
-        mtp_ws.verify_ids_buf.write_slice(&verify_ids)?;
-        {
-            let bytes = mtp_ws.slot_table.as_mut_bytes()?;
             for (li, layer) in self.layers.iter().enumerate() {
                 if layer.ple.is_some() && mtp_ws.ple_ver0_offs[li] != usize::MAX {
                     for (slot_i, cache) in caches.iter().enumerate() {
@@ -1996,8 +1939,9 @@ impl<B: Backend> Qwen4Model<B> {
             }
         }
 
-        // Encode 40-layer main-model verify pass (`S = 2 * B`) in ONE GPU command list (100% CUDA
-        // Graph!)
+        // -------------------------------------------------------------------
+        // 2. Fused 1-Layer MTP Draft (`S = B`) + 40-Layer Verify (`S = 2 * B`) in ONE GPU Graph!
+        // -------------------------------------------------------------------
         {
             let scratch = &mtp_ws.verify_scratch;
             let a = &scratch.arena;
@@ -2044,6 +1988,40 @@ impl<B: Backend> Qwen4Model<B> {
             let st_v = mtp_ws.slot_table.view();
 
             let mut batch = self.ctx.begin_concurrent_batch(false)?;
+            for (slot_i, cache) in caches.iter().enumerate() {
+                let Some(last_h) = cache.last_h.as_ref() else {
+                    return Err(EngineError::InvalidInput(
+                        "missing last_h on batched MTP slot".to_owned(),
+                    ));
+                };
+                self.pipes.copy_bf16_slice(
+                    &mut batch,
+                    last_h.view(),
+                    mtp_ws.draft_h_in.view(),
+                    0,
+                    u32::try_from(slot_i).unwrap_or(0) * hc_d,
+                    hc_d,
+                )?;
+            }
+            batch.barrier()?;
+            let mtp_slots_v = mtp_ws
+                .slot_table
+                .slice(mtp_ws.mtp_draft_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
+            let draft_in_v = mtp_ws.verify_ids_buf.slice(0, b * 4)?;
+            let draft_out_v = mtp_ws.verify_ids_buf.slice(b * 4, b * 4)?;
+            mtp.encode_batched_step(
+                &mut batch,
+                &self.pipes,
+                tc,
+                &self.embed,
+                mtp_ws.draft_h_in.view(),
+                draft_in_v,
+                b_u32,
+                mtp_slots_v,
+                &ws.scratch,
+                Some(draft_out_v),
+            )?;
+            batch.barrier()?;
             self.pipes.embedding_tile(
                 &mut batch,
                 mtp_ws.verify_ids_buf.view(),
@@ -2436,6 +2414,14 @@ impl<B: Backend> Qwen4Model<B> {
             batch.commit_and_wait()?;
         }
 
+        // Every slot's `mtp_layer` just consumed `(last_h, cur_tok)` during Draft inside the fused
+        // graph.
+        for cache in caches.iter_mut() {
+            if let Some(LayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut() {
+                *offset += 1;
+            }
+        }
+
         // -------------------------------------------------------------------
         // 3. Zero-Copy O(1) Pointer-Swap Commit + Lightweight MTP Prime
         // -------------------------------------------------------------------
@@ -2446,7 +2432,7 @@ impl<B: Backend> Qwen4Model<B> {
         for slot_i in 0..b {
             let pred0 = mtp_ws.verify_out_buf.read_scalar::<u32>(slot_i)?;
             let pred1 = mtp_ws.verify_out_buf.read_scalar::<u32>(b + slot_i)?;
-            let draft = draft_toks[slot_i];
+            let draft = mtp_ws.verify_ids_buf.read_scalar::<u32>(b + slot_i)?;
             let can_emit_two = max_accept[slot_i] >= 2 && !eos_ids.contains(&pred0);
             let accepted = draft == pred0 && can_emit_two;
 

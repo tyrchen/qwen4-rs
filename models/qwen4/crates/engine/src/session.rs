@@ -1452,15 +1452,17 @@ impl<B: Backend> StreamSession<B> {
         matches!(self.phase, StreamPhase::Prefill(_))
     }
 
-    /// Returns `true` if this session is in `Prefill` with at most one chunk (`<= 512` tokens)
-    /// remaining, so burst-arrival coalescing can admit peers into the same decode wave without
-    /// head-of-line stalls behind multi-thousand-token prompts.
+    /// Returns `true` if this session is in `Prefill` with at most `512` prompt tokens remaining,
+    /// so burst-arrival coalescing can admit peers into the same decode wave without head-of-line
+    /// stalls behind multi-thousand-token prompts (even when mid-prefill prefix checkpoints split
+    /// a short prompt into two chunks).
     #[must_use]
     pub fn is_short_prefill(&self) -> bool {
         match &self.phase {
-            StreamPhase::Prefill(st) => {
-                st.chunk_bounds.len().saturating_sub(st.next_chunk_idx) <= 1
-            }
+            StreamPhase::Prefill(st) => st
+                .chunk_bounds
+                .get(st.next_chunk_idx)
+                .is_some_and(|&(start, _, _)| st.prompt_i32.len().saturating_sub(start) <= 512),
             _ => false,
         }
     }
@@ -1518,30 +1520,14 @@ impl<B: Backend> StreamSession<B> {
             }));
         }
 
-        // Transition `DecodeMtp -> DecodeSingle` cleanly on first batched step.
+        // Transition `DecodeMtp -> DecodeSingle` cleanly on first batched step: flush any
+        // deferred rollback and sync remaining accepted drafts via `finalize_mtp_state` so
+        // `cache.mtp_layer` and `cache.last_h` remain 100% aligned for zero-copy Batched MTP
+        // (`B >= 2`) even when a request ran solo MTP steps before concurrent peers arrived!
         if matches!(self.phase, StreamPhase::DecodeMtp(_)) {
             let prev = std::mem::replace(&mut self.phase, StreamPhase::Finished);
             if let StreamPhase::DecodeMtp(mut mtp_st) = prev {
-                let had_unsynced = mtp_st.pending_rollback.is_some()
-                    || mtp_st.last_cycle_unsynced_drafts > 0
-                    || mtp_st.verify_cycles > 0;
-                if let Some(rb_len) = mtp_st.pending_rollback.take() {
-                    let mut b_rb = model.begin_decode_batch()?;
-                    model.encode_rollback_partial_verify(
-                        &mut b_rb,
-                        cache,
-                        &mtp_st.verify_trace,
-                        mtp_st.rollback_ids_buf.view(),
-                        rb_len,
-                    )?;
-                    b_rb.commit_and_wait()?;
-                }
-                // Keep aligned `mtp_layer` + `last_h` intact when transitioning directly from
-                // prefill into batched MTP; only drop if prior solo MTP left unaligned state.
-                if had_unsynced {
-                    cache.mtp_layer = None;
-                    cache.last_h = None;
-                }
+                self.finalize_mtp_state(model, cache, &mut mtp_st)?;
                 let in_buf = model.ctx.alloc_buffer(4, Placement::Host)?;
                 self.phase = StreamPhase::DecodeSingle(Box::new(SingleDecodeState {
                     decode_scratch: None,
