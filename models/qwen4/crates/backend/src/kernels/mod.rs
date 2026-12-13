@@ -1565,7 +1565,8 @@ impl<B: Backend> Qwen4Kernels<B> {
         } else {
             params.e as usize
         };
-        batch.dispatch_threadgroups(((params.i as usize).div_ceil(gu_bn), 1, grid_z), (32, 4, 1))?;
+        batch
+            .dispatch_threadgroups(((params.i as usize).div_ceil(gu_bn), 1, grid_z), (32, 4, 1))?;
         batch.barrier()?;
 
         // 3. Expert-grouped tiled `down_proj` (`TM=32, BN=64, BK=64`).
@@ -1580,7 +1581,8 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_buffer(7, expert_out_buf)?;
         batch.set_bytes(8, &params)?;
         let dn_bn = self.quant.tuning().grouped_moe_down_bn.max(1) as usize;
-        batch.dispatch_threadgroups(((params.d as usize).div_ceil(dn_bn), 1, grid_z), (32, 4, 1))?;
+        batch
+            .dispatch_threadgroups(((params.d as usize).div_ceil(dn_bn), 1, grid_z), (32, 4, 1))?;
         batch.barrier()?;
 
         // 4. Vectorized `bfloat4` reduction across `top_k` slots + `sigmoid(shared_gate) *

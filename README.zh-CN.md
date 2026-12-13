@@ -75,8 +75,9 @@
 | :--- | :--- | :--- | ---: | :--- |
 | **LLM（`batch=1`）** | **`tensa 0.1.0`**（原生 CUDA，MTP `K=2`） | `Qwen4-35B-A3B`（`oQ4e-mtp`） | **236.9–251.8 tok/s** | 较 `vLLM` 单路快 **2.15×**；空闲显存 `0.00 GiB` |
 | **LLM（`batch=1`）** | **`tensa 0.1.0`**（原生 CUDA，贪心无 MTP） | `Qwen4-35B-A3B`（`oQ4e-mtp`） | **195.4–200.1 tok/s** | 较 `vLLM` 单路快 **1.71×**，较 `Ollama` 快 **2.08×** |
+| **LLM（`batch=8 / 16 / 32`）** | **`tensa 0.1.0`**（原生 CUDA 连续批处理） | `Qwen4-35B-A3B`（`oQ4e-mtp`，8-bit Dense） | **521.4 / 740.5 / 864.3 tok/s** | 16 条异构 Prompt（每层激活约 101 专家）；HTTP/SSE `b=16` 为 `593.6`（异构）/ `647.5 tok/s`（同构）；`16.4 s` 加载且可卸载回 `0.00 GiB` |
 | **LLM（`batch=1`）** | **`vLLM 0.35.0`**（torch 2.14.0+cu130，CUDA Graph） | `Brian6145/Qwen4-35B-A3B-AWQ-INT4` | **116.5–117.1 tok/s** | 引擎初始化 `38.67 s`；常驻显存 `36.14 GiB` |
-| **LLM（`batch=8 / 16`）** | **`vLLM 0.35.0`**（高并发批处理） | `Brian6145/Qwen4-35B-A3B-AWQ-INT4` | **697.7 / 1,174.4 tok/s** | 单路 `87.2 / 73.4 tok/s`（vLLM 连续批处理强项） |
+| **LLM（`batch=8 / 16`）** | **`vLLM 0.35.0`**（高并发批处理） | `Brian6145/Qwen4-35B-A3B-AWQ-INT4` | **697.7 / 1,174.4 tok/s** | `[prompt] * B` 同构 AWQ-INT4 Marlin Tensor Core MoE（单路 `87.2 / 73.4 tok/s`） |
 | **LLM（`batch=1`）** | **`Ollama 0.40.22`**（libggml-cuda v13，全层 GPU） | `qwen3.5:35b`（40L 256 专家 Q4_K_M） | **96.1–96.2 tok/s** | 256t 贪心，CUDA Graph 复用 521 次 |
 | **ASR（同一 `5.76 s` 音频）** | **`tensa 0.1.0`**（原生 CUDA 双轨） | `cohere-transcribe-2.0-nano` | **125.3–132.8 ms（`39.8×` 实时）** | 单次编码同时产出逐字+净化+口癖 Diff |
 | **ASR（同一 `5.76 s` 音频）** | **`faster-whisper 1.2.1`**（CTranslate2 fp16） | `large-v3-turbo`（`beam=1 / 5`） | **158.1 / 218.9 ms（`36.4× / 26.3×` 实时）** | 模型加载 `2.16 s` |

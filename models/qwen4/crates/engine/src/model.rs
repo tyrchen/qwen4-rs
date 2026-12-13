@@ -1436,8 +1436,7 @@ impl<B: Backend> Qwen4Model<B> {
                 };
                 // Batched or concurrent per-slot `ple_hash_lookup`
                 if let Some((st_v, _, ple_offs)) = slot_table {
-                    let ple_slots_v =
-                        st_v.subslice(ple_offs[li], b_usize * PLE_SLOT_DESC_BYTES)?;
+                    let ple_slots_v = st_v.subslice(ple_offs[li], b_usize * PLE_SLOT_DESC_BYTES)?;
                     self.pipes.ple_hash_lookup_batched(
                         batch,
                         ple_slots_v,
@@ -1512,8 +1511,7 @@ impl<B: Backend> Qwen4Model<B> {
                 batch.barrier()?;
                 // Batched or concurrent per-slot `ple_short_conv_add`
                 if let Some((st_v, _, ple_offs)) = slot_table {
-                    let ple_slots_v =
-                        st_v.subslice(ple_offs[li], b_usize * PLE_SLOT_DESC_BYTES)?;
+                    let ple_slots_v = st_v.subslice(ple_offs[li], b_usize * PLE_SLOT_DESC_BYTES)?;
                     self.pipes.ple_short_conv_add_batched(
                         batch,
                         ple_cin_v,
@@ -1802,9 +1800,7 @@ impl<B: Backend> Qwen4Model<B> {
 
                     // Fast pointer-table dense QSA path (`!any_indexed`): 3 launches total with
                     // invariant uniforms (zero per-step CUDA Graph node mutations!).
-                    if !any_indexed
-                        && let Some((st_v, layer_offs, _)) = slot_table
-                    {
+                    if !any_indexed && let Some((st_v, layer_offs, _)) = slot_table {
                         let qsa_slots_v =
                             st_v.subslice(layer_offs[li], b_usize * QSA_SLOT_DESC_BYTES)?;
                         let qsa_p_batched = QsaParams {
@@ -1932,10 +1928,8 @@ impl<B: Backend> Qwen4Model<B> {
                                     batch,
                                     q_idx_v.subslice(b * idx_q_row_bytes, idx_q_row_bytes)?,
                                     block_keys.view(),
-                                    scores_v.subslice(
-                                        b * idx_scores_row_bytes,
-                                        idx_scores_row_bytes,
-                                    )?,
+                                    scores_v
+                                        .subslice(b * idx_scores_row_bytes, idx_scores_row_bytes)?,
                                     idx_p,
                                 )?;
                             }
@@ -1947,10 +1941,8 @@ impl<B: Backend> Qwen4Model<B> {
                                 }
                                 self.pipes.qsa_indexer_topk(
                                     batch,
-                                    scores_v.subslice(
-                                        b * idx_scores_row_bytes,
-                                        idx_scores_row_bytes,
-                                    )?,
+                                    scores_v
+                                        .subslice(b * idx_scores_row_bytes, idx_scores_row_bytes)?,
                                     tok_idx_v.subslice(b * idx_tok_row_bytes, idx_tok_row_bytes)?,
                                     idx_p,
                                 )?;
@@ -1975,7 +1967,8 @@ impl<B: Backend> Qwen4Model<B> {
                             };
                             let ip_b = in_proj_v.subslice(b * in_stride_bytes, in_stride_bytes)?;
                             let q_b = q_v.subslice(b * qsa_q_row_bytes, qsa_q_row_bytes)?;
-                            let ag_b = attn_gated_v.subslice(b * qsa_q_row_bytes, qsa_q_row_bytes)?;
+                            let ag_b =
+                                attn_gated_v.subslice(b * qsa_q_row_bytes, qsa_q_row_bytes)?;
                             if use_indexed {
                                 self.pipes.qsa_indexed_sdpa_only(
                                     batch,
