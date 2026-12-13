@@ -1106,6 +1106,7 @@ fn run_gpu_thread(
                 &metrics,
                 &mut state_pool,
                 &mut prefix_cache,
+                &pending_gens,
                 req,
             ) {
                 active_sessions.push(session);
@@ -1979,6 +1980,7 @@ fn start_active_session(
     metrics: &ServerMetrics,
     state_pool: &mut StatePool,
     prefix_cache: &mut PrefixCache,
+    pending_gens: &VecDeque<GenerateCommand>,
     mut req: GenerateCommand,
 ) -> Option<ActiveSession> {
     if req.cancel.load(Ordering::Relaxed) {
@@ -2003,14 +2005,22 @@ fn start_active_session(
     };
     let (header_checkpoint_len, pregen_checkpoint_len) =
         classify_checkpoints(req.prompt_ids.len(), raw_checkpoints);
-    // Avoid splitting short prompts (`< 128` tokens) into two 40-layer prefill passes + a
+    // Avoid splitting short distinct prompts (`< 128` tokens) into two 40-layer prefill passes + a
     // synchronous mid-prefill `clone_cache`; `finalize_generation` still caches the completed
-    // conversation zero-copy. Preserve `SystemHeader` (`>= 64`) and longer `PreGen` (`>= 128`).
+    // conversation zero-copy. Preserve `SystemHeader` (`>= 64`), longer `PreGen` (`>= 128`), and
+    // any short `PreGen` (`>= 16`) that matches a waiting sibling request in `pending_gens` so
+    // shared-prompt bursts (`same_prompt`) immediately hit `PreGen` on peers #1..N!
     let mut filtered_checkpoints: Vec<usize> = Vec::with_capacity(raw_checkpoints.len());
     for &cp in raw_checkpoints {
         let is_header = header_checkpoint_len == Some(cp);
         let min_cp = if is_header { 64 } else { 128 };
-        if cp >= min_cp {
+        let sibling_shares = cp >= MIN_AUTO_PREFIX_HIT
+            && req.prompt_ids.get(..cp).is_some_and(|prefix| {
+                pending_gens
+                    .iter()
+                    .any(|p| p.prompt_ids.get(..cp) == Some(prefix))
+            });
+        if cp >= min_cp || sibling_shares {
             filtered_checkpoints.push(cp);
         }
     }
