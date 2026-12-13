@@ -82,6 +82,22 @@ pub(crate) enum LinearWeight<B: Backend> {
 
 impl<B: Backend> LinearWeight<B> {
     #[inline]
+    pub(crate) const fn bits(&self) -> u32 {
+        match self {
+            Self::Raw(q) => q.bits,
+            Self::Marlin(m) => m.bits,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len_bytes(&self) -> usize {
+        match self {
+            Self::Raw(q) => q.w_q.len_bytes() + q.scales.len_bytes() + q.biases.len_bytes(),
+            Self::Marlin(m) => m.w_marlin.len_bytes() + m.sb_marlin.len_bytes(),
+        }
+    }
+
+    #[inline]
     pub(crate) const fn out_dim(&self) -> u32 {
         match self {
             Self::Raw(q) => q.out_dim,
@@ -349,7 +365,7 @@ pub struct Qwen4Model<B: Backend> {
     pub(crate) embed: QuantWeight<B>,
     layers: Vec<Layer<B>>,
     final_hc: GatedResidual<B>,
-    lm_head: QuantWeight<B>,
+    lm_head: LinearWeight<B>,
     vocab_map: Option<Arc<VocabProjectionMap<B>>>,
     pub(crate) mtp: Option<MtpHead<B>>,
     eos_token_id: i32,
@@ -784,6 +800,21 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             lm_head = lm_head.requantize(&*ctx, &pipes, target_bits)?;
         }
 
+        // Repack `lm_head` to SM80+ Marlin (lossless 6-bit -> 8-bit Marlin or 4-bit Marlin)
+        // when Marlin is enabled, dropping the raw `lm_head` buffers immediately.
+        let lm_head = if pipes.has_marlin()
+            && matches!(lm_head.bits, 4 | 6 | 8)
+            && matches!(lm_head.group_size, 64 | 128)
+            && lm_head.in_dim.is_multiple_of(64)
+        {
+            let mut batch = ctx.begin_batch()?;
+            let m = pipes.marlin_repack_linear(&*ctx, &mut batch, &lm_head)?;
+            batch.commit_and_wait()?;
+            LinearWeight::Marlin(m)
+        } else {
+            LinearWeight::Raw(lm_head)
+        };
+
         // Keep all active model weight buffers resident through the backend residency set (a
         // queue-attached `MTLResidencySet` on Metal, eliminating per-token IOAccelerator
         // wire/unwire overhead across ~1,800+ model buffers!).
@@ -800,7 +831,7 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
                 h.up.push_buffers(v);
             }
             push_qw(&mut bufs, &embed);
-            push_qw(&mut bufs, &lm_head);
+            lm_head.push_buffers(&mut bufs);
             if let Some(vm) = &vocab_map {
                 bufs.push(&vm.compact_to_orig);
                 bufs.push(&vm.orig_to_compact);
@@ -855,9 +886,7 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             ctx.wire_buffers(&bufs).ok()
         };
 
-        let lm_head_mib =
-            (lm_head.w_q.len_bytes() + lm_head.scales.len_bytes() + lm_head.biases.len_bytes())
-                / (1024 * 1024);
+        let lm_head_mib = lm_head.len_bytes() / (1024 * 1024);
         let (ple_bits_actual, ple_mib) =
             layers
                 .iter()
@@ -876,8 +905,8 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             marlin_repack_ms = format_args!("{marlin_repack_ms:.1}"),
             dense_bits = %dense_bits,
             vocab_filter = %opts.vocab_filter,
-            active_vocab = lm_head.out_dim,
-            lm_head_bits = lm_head.bits,
+            active_vocab = lm_head.out_dim(),
+            lm_head_bits = lm_head.bits(),
             lm_head_mib,
             ple_bits = ple_bits_actual,
             ple_mib,
@@ -909,13 +938,13 @@ impl<B: Backend> Qwen4Model<B> {
     /// Returns the active output vocabulary size (`<= config.text_config.vocab_size`).
     #[must_use]
     pub const fn active_vocab(&self) -> u32 {
-        self.lm_head.out_dim
+        self.lm_head.out_dim()
     }
 
-    /// Returns the loaded `lm_head` quantization bit-width (`6` or `4`).
+    /// Returns the loaded `lm_head` quantization bit-width (`8`, `6`, or `4`).
     #[must_use]
     pub const fn lm_head_bits(&self) -> u32 {
-        self.lm_head.bits
+        self.lm_head.bits()
     }
 
     #[inline]
@@ -2381,8 +2410,8 @@ impl<B: Backend> Qwen4Model<B> {
         )?;
         let _ = final_h;
 
-        self.pipes
-            .qmv_or_qmm(batch, mixed_v, self.lm_head.as_view(), logits_v, s)?;
+        self.lm_head
+            .encode_matmul(&self.pipes, batch, mixed_v, logits_v, s)?;
         batch.barrier()?;
 
         // 4. Batched GPU Sampling:
@@ -3037,8 +3066,8 @@ impl<B: Backend> Qwen4Model<B> {
                 .copy_bf16_slice(batch, h_view, h_dst, 0, 0, s_hc_d)?;
         }
 
-        self.pipes
-            .qmv_or_qmm(batch, mixed_v, self.lm_head.as_view(), logits_v, proj_s)?;
+        self.lm_head
+            .encode_matmul(&self.pipes, batch, mixed_v, logits_v, proj_s)?;
         batch.barrier()?;
 
         // 4. GPU Sampling (Fast BF16 Argmax, or Penalties/Grammar Mask + GPU Top-P)
@@ -4721,8 +4750,8 @@ impl<B: Backend> Qwen4Model<B> {
         })?;
 
         let ms_lm = bench(&mut |b| {
-            self.pipes
-                .qmv_or_qmm(b, mixed_v, self.lm_head.as_view(), logits_v, 1)?;
+            self.lm_head
+                .encode_matmul(&self.pipes, b, mixed_v, logits_v, 1)?;
             b.barrier()?;
             self.pipes.argmax_bf16_mapped(
                 b,
@@ -5123,8 +5152,8 @@ impl<B: Backend> Qwen4Model<B> {
         })?;
 
         let ms_lm = bench(&mut |b| {
-            self.pipes
-                .qmv_or_qmm(b, mixed_v, self.lm_head.as_view(), logits_v, s)?;
+            self.lm_head
+                .encode_matmul(&self.pipes, b, mixed_v, logits_v, s)?;
             b.barrier()?;
             self.pipes.argmax_bf16_mapped(
                 b,
@@ -5541,15 +5570,38 @@ pub(crate) fn encode_moe_block<B: Backend>(
             batch.barrier()?;
         }
 
-        // Stage 2 (concurrent): [Marlin shared_down || moe_build_marlin_tasks]
-        // Neither collides on buffers (`moe_build_marlin_tasks` uses `moe_tasks`, while
-        // `shared_down` uses `marlin_partial/done`), hiding `shared_down` completely!
+        // Stage 2 (concurrent): for S <= 2, run `shared_down` + direct Marlin MoE GEMV
+        // (zero `moe_build_marlin_tasks`, zero `expert_out` DRAM round-trip, zero
+        // `combine_shared`); for S >= 3, overlap `shared_down` with `moe_build_marlin_tasks` and
+        // run persistent hybrid 2-warp Marlin MoE (`m_cnt <= 2` register fast-path + `m_cnt >= 3`
+        // TC MMA).
+        if s <= 2 {
+            mlp.shared_down
+                .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
+            batch.barrier()?;
+            pipes.moe_marlin_gemv_exec_and_combine_4b(
+                batch,
+                mixed_v,
+                moe_idx_v,
+                moe_w_v,
+                gu.as_view(),
+                down.as_view(),
+                sh_out_v,
+                sh_gate_v,
+                moe_inter_v,
+                block_out_v,
+                moe_p,
+            )?;
+            batch.barrier()?;
+            return Ok(());
+        }
+
         mlp.shared_down
             .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
         pipes.moe_build_marlin_tasks(batch, moe_idx_v, expert_offsets_v, sorted_slots_v, moe_p)?;
         batch.barrier()?;
 
-        // Stages 3-5: persistent Marlin gate_up_swiglu -> down -> combine_shared
+        // Stages 3-5: persistent hybrid Marlin gate_up_swiglu -> down -> combine_shared
         pipes.moe_marlin_exec_and_combine_4b(
             batch,
             mixed_v,

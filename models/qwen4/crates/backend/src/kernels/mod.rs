@@ -1418,7 +1418,7 @@ impl<B: Backend> Qwen4Kernels<B> {
             && params.s.div_ceil(16) <= FUSED_ATOMIC_MAX_S
             && let (Some(tc_kernel), Some(done)) = (&self.moe_router_topk_tc, &self.moe_router_done)
         {
-            let blocks_x = (params.e as usize).div_ceil(64);
+            let blocks_x = (params.e as usize).div_ceil(8);
             let blocks_y = (params.s as usize).div_ceil(16);
             batch.set_kernel(tc_kernel)?;
             batch.set_buffer(0, x)?;
@@ -3212,6 +3212,48 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_bytes(4, &params)?;
         let d4 = (params.d as usize) / 4;
         batch.dispatch_threads((d4, params.s as usize, 1), (d4.min(256), 1, 1))
+    }
+
+    /// Small-S (`S <= 2`) direct Marlin MoE GEMV path: `moe_marlin_gemv_gate_up_swiglu_4b` ->
+    /// `moe_marlin_gemv_down_combine_4b` (skips task queue, `expert_out`, and
+    /// `moe_combine_shared`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn moe_marlin_gemv_exec_and_combine_4b(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        top_idx: B::View<'_>,
+        top_weights: B::View<'_>,
+        gu_marlin: MarlinView<'_, B>,
+        down_marlin: MarlinView<'_, B>,
+        shared_out: B::View<'_>,
+        shared_gate_logit: B::View<'_>,
+        inter_buf: B::View<'_>,
+        out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let Some(mk) = &self.marlin else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_marlin_gemv_exec_and_combine_4b",
+                reason: "Marlin SM80+ kernels unavailable on this backend".to_owned(),
+            });
+        };
+        mk.moe_gemv_gate_up_swiglu_4b(batch, x, top_idx, gu_marlin, inter_buf, params)?;
+        batch.barrier()?;
+        mk.moe_gemv_down_combine_4b(
+            batch,
+            inter_buf,
+            top_idx,
+            top_weights,
+            down_marlin,
+            shared_out,
+            shared_gate_logit,
+            out,
+            params,
+        )
     }
 
     /// Encodes batched pointer-table QSA sparse indexer block-key update across `params.s` slots

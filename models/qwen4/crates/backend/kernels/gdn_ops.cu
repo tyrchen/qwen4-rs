@@ -558,45 +558,68 @@ Q4_KERNEL_BOUNDS(256, 4) gdn_step_norm_gated_batched_native(
     const size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
     const size_t v_head_base = (size_t(b) * size_t(p.HV) + size_t(hv)) * size_t(dk);
 
-    // 8 warps x 16 rows = 128 Dv rows, processed in 4 chunks of 4 rows to keep register footprint low.
+    // 8 warps x 16 rows = 128 Dv rows, processed in 4 chunks of 4 rows with streaming L2-bypass
+    // (`__ldcs` / `__stcs`) so 4 GiB of single-use `rec_state` never evicts hot weights from L2,
+    // plus software-pipelined chunk prefetching (`st_nxt`) to hide HBM2e read latency.
     const uint dv_warp_base = warp * 16u;
+    float st_cur[4][4];
+#pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+        const size_t row_off = st_head_base + size_t(dv_warp_base + r) * size_t(dk) + lane * 4u;
+        const float4 sv = __ldcs(reinterpret_cast<const float4*>(state + row_off));
+        st_cur[r][0] = sv.x;
+        st_cur[r][1] = sv.y;
+        st_cur[r][2] = sv.z;
+        st_cur[r][3] = sv.w;
+    }
+
 #pragma unroll
     for (uint ch = 0u; ch < 4u; ++ch) {
         const uint dv0 = dv_warp_base + ch * 4u;
-        float st[4][4];
+        float st_nxt[4][4];
+        if (ch + 1u < 4u) {
+            const uint dv_n = dv_warp_base + (ch + 1u) * 4u;
 #pragma unroll
-        for (uint r = 0u; r < 4u; ++r) {
-            const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
-            const float4 sv = *reinterpret_cast<const float4*>(state + row_off);
-            st[r][0] = sv.x;
-            st[r][1] = sv.y;
-            st[r][2] = sv.z;
-            st[r][3] = sv.w;
+            for (uint r = 0u; r < 4u; ++r) {
+                const size_t row_off = st_head_base + size_t(dv_n + r) * size_t(dk) + lane * 4u;
+                const float4 sv = __ldcs(reinterpret_cast<const float4*>(state + row_off));
+                st_nxt[r][0] = sv.x;
+                st_nxt[r][1] = sv.y;
+                st_nxt[r][2] = sv.z;
+                st_nxt[r][3] = sv.w;
+            }
         }
 #pragma unroll
         for (uint r = 0u; r < 4u; ++r) {
-            st[r][0] *= gt;
-            st[r][1] *= gt;
-            st[r][2] *= gt;
-            st[r][3] *= gt;
-            const float kv_part = fmaf(st[r][0], kv[0], fmaf(st[r][1], kv[1], fmaf(st[r][2], kv[2], st[r][3] * kv[3])));
+            st_cur[r][0] *= gt;
+            st_cur[r][1] *= gt;
+            st_cur[r][2] *= gt;
+            st_cur[r][3] *= gt;
+            const float kv_part = fmaf(st_cur[r][0], kv[0], fmaf(st_cur[r][1], kv[1], fmaf(st_cur[r][2], kv[2], st_cur[r][3] * kv[3])));
             const float kv_mem = simd_sum(kv_part);
             const float delta = (float(v[v_head_base + dv0 + r]) - kv_mem) * bt;
-            st[r][0] = fmaf(kv[0], delta, st[r][0]);
-            st[r][1] = fmaf(kv[1], delta, st[r][1]);
-            st[r][2] = fmaf(kv[2], delta, st[r][2]);
-            st[r][3] = fmaf(kv[3], delta, st[r][3]);
-            const float y_part = fmaf(st[r][0], qv[0], fmaf(st[r][1], qv[1], fmaf(st[r][2], qv[2], st[r][3] * qv[3])));
+            st_cur[r][0] = fmaf(kv[0], delta, st_cur[r][0]);
+            st_cur[r][1] = fmaf(kv[1], delta, st_cur[r][1]);
+            st_cur[r][2] = fmaf(kv[2], delta, st_cur[r][2]);
+            st_cur[r][3] = fmaf(kv[3], delta, st_cur[r][3]);
+            const float y_part = fmaf(st_cur[r][0], qv[0], fmaf(st_cur[r][1], qv[1], fmaf(st_cur[r][2], qv[2], st_cur[r][3] * qv[3])));
             const float y_val = simd_sum(y_part);
             if (lane == 0u) {
                 // Match bf16 round-trip of gdn_y before RMSNorm for bit-exact parity.
                 s_y[dv0 + r] = float(bfloat(y_val));
             }
-        }
-#pragma unroll
-        for (uint r = 0u; r < 4u; ++r) {
             const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
-            *reinterpret_cast<float4*>(state + row_off) = make_float4(st[r][0], st[r][1], st[r][2], st[r][3]);
+            __stcs(reinterpret_cast<float4*>(state + row_off),
+                   make_float4(st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3]));
+        }
+        if (ch + 1u < 4u) {
+#pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                st_cur[r][0] = st_nxt[r][0];
+                st_cur[r][1] = st_nxt[r][1];
+                st_cur[r][2] = st_nxt[r][2];
+                st_cur[r][3] = st_nxt[r][3];
+            }
         }
     }
     threadgroup_barrier_all();

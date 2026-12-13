@@ -19,10 +19,10 @@ use tensa_core::{
 use crate::{params::MoeParams, qwen4_backend::LaunchTuning};
 
 /// Maximum number of `(tile_id, split)` FP32 accumulators backed by `marlin_partial`
-/// (`512 * 32 * 64 * 4 = 4 MiB`).
-const MARLIN_SPLIT_K_MAX_TILE_SPLITS: usize = 512;
-/// Maximum number of output tiles tracked by `marlin_done` (`N <= 8192 -> 128` tiles of 64 cols).
-const MARLIN_SPLIT_K_MAX_TILES: usize = 128;
+/// (`1024 * 32 * 64 * 4 = 8 MiB`).
+const MARLIN_SPLIT_K_MAX_TILE_SPLITS: usize = 1024;
+/// Maximum number of output tiles tracked by `marlin_done` (`256` tiles).
+const MARLIN_SPLIT_K_MAX_TILES: usize = 256;
 /// Maximum number of `BM=16` MoE tasks stored in `moe_tasks` (`256 + 512*8/16 = 512` tasks ->
 /// `4096` bytes; we allocate `1024` entries = `8 KiB` for headroom up to `S = 1024`).
 const MARLIN_MOE_MAX_TASKS: usize = 1024;
@@ -141,6 +141,7 @@ impl<B: Backend> MarlinWeight<B> {
 #[derive(Debug)]
 pub(crate) struct MarlinKernels<B: Backend> {
     repack_4b: B::Kernel,
+    repack_6b_to_8b: B::Kernel,
     repack_8b: B::Kernel,
     repack_gu_4b: B::Kernel,
     repack_gu_8b: B::Kernel,
@@ -148,17 +149,27 @@ pub(crate) struct MarlinKernels<B: Backend> {
     gemm32_4b: B::Kernel,
     gemm16_8b: B::Kernel,
     gemm32_8b: B::Kernel,
+    gemm_bn32_16_4b: B::Kernel,
+    gemm_bn32_32_4b: B::Kernel,
+    gemm_bn32_16_8b: B::Kernel,
+    gemm_bn32_32_8b: B::Kernel,
+    qmv_4b: B::Kernel,
+    qmv_8b: B::Kernel,
+    qmv_swiglu_4b: B::Kernel,
+    qmv_swiglu_8b: B::Kernel,
     swiglu16_4b: B::Kernel,
     swiglu32_4b: B::Kernel,
     swiglu16_8b: B::Kernel,
     swiglu32_8b: B::Kernel,
     hc_up16_4b: B::Kernel,
-    hc_up32_4b: B::Kernel,
     hc_up16_8b: B::Kernel,
-    hc_up32_8b: B::Kernel,
+    hc_up_gemv_4b: B::Kernel,
+    hc_up_gemv_8b: B::Kernel,
     moe_build_tasks: B::Kernel,
     moe_gate_up_4b: B::Kernel,
     moe_down_4b: B::Kernel,
+    moe_gemv_gate_up_4b: B::Kernel,
+    moe_gemv_down_combine_4b: B::Kernel,
     partial: B::Buffer,
     done: B::Buffer,
     moe_tasks: B::Buffer,
@@ -186,6 +197,7 @@ impl<B: Backend> MarlinKernels<B> {
         let moe_tasks_meta = dev.alloc_zeroed_buffer(16, Placement::Device)?;
         Ok(Some(Self {
             repack_4b: lib.kernel("marlin_repack_4b")?,
+            repack_6b_to_8b: lib.kernel("marlin_repack_6b_to_8b")?,
             repack_8b: lib.kernel("marlin_repack_8b")?,
             repack_gu_4b: lib.kernel("marlin_repack_gate_up_4b")?,
             repack_gu_8b: lib.kernel("marlin_repack_gate_up_8b")?,
@@ -193,17 +205,27 @@ impl<B: Backend> MarlinKernels<B> {
             gemm32_4b: lib.kernel("qmm_marlin32_4b")?,
             gemm16_8b: lib.kernel("qmm_marlin16_8b")?,
             gemm32_8b: lib.kernel("qmm_marlin32_8b")?,
+            gemm_bn32_16_4b: lib.kernel("qmm_marlin_bn32_16_4b")?,
+            gemm_bn32_32_4b: lib.kernel("qmm_marlin_bn32_32_4b")?,
+            gemm_bn32_16_8b: lib.kernel("qmm_marlin_bn32_16_8b")?,
+            gemm_bn32_32_8b: lib.kernel("qmm_marlin_bn32_32_8b")?,
+            qmv_4b: lib.kernel("qmv_marlin_4b")?,
+            qmv_8b: lib.kernel("qmv_marlin_8b")?,
+            qmv_swiglu_4b: lib.kernel("qmv_marlin_swiglu_4b")?,
+            qmv_swiglu_8b: lib.kernel("qmv_marlin_swiglu_8b")?,
             swiglu16_4b: lib.kernel("qmm_marlin_swiglu16_4b")?,
             swiglu32_4b: lib.kernel("qmm_marlin_swiglu32_4b")?,
             swiglu16_8b: lib.kernel("qmm_marlin_swiglu16_8b")?,
             swiglu32_8b: lib.kernel("qmm_marlin_swiglu32_8b")?,
             hc_up16_4b: lib.kernel("hc_up_post_mix_marlin16_4b")?,
-            hc_up32_4b: lib.kernel("hc_up_post_mix_marlin32_4b")?,
             hc_up16_8b: lib.kernel("hc_up_post_mix_marlin16_8b")?,
-            hc_up32_8b: lib.kernel("hc_up_post_mix_marlin32_8b")?,
+            hc_up_gemv_4b: lib.kernel("hc_up_post_mix_marlin_gemv_4b")?,
+            hc_up_gemv_8b: lib.kernel("hc_up_post_mix_marlin_gemv_8b")?,
             moe_build_tasks: lib.kernel("moe_build_marlin_tasks_native")?,
             moe_gate_up_4b: lib.kernel("moe_marlin_gate_up_swiglu_4b")?,
             moe_down_4b: lib.kernel("moe_marlin_down_4b")?,
+            moe_gemv_gate_up_4b: lib.kernel("moe_marlin_gemv_gate_up_swiglu_4b")?,
+            moe_gemv_down_combine_4b: lib.kernel("moe_marlin_gemv_down_combine_4b")?,
             partial,
             done,
             moe_tasks,
@@ -258,7 +280,7 @@ impl<B: Backend> MarlinKernels<B> {
         bits: u32,
         g: u32,
     ) -> Result<MarlinWeight<B>> {
-        if !matches!(bits, 4 | 8) || !matches!(g, 64 | 128) || k == 0 || !k.is_multiple_of(64) {
+        if !matches!(bits, 4 | 6 | 8) || !matches!(g, 64 | 128) || k == 0 || !k.is_multiple_of(64) {
             return Err(BackendError::InvalidArgs {
                 kernel: "marlin_repack",
                 reason: format!("unsupported spec: E={e}, N={n}, K={k}, bits={bits}, G={g}"),
@@ -273,14 +295,17 @@ impl<B: Backend> MarlinKernels<B> {
                 kernel: "marlin_repack",
                 reason: "tile count overflow".to_owned(),
             })?;
-        let w_tile_bytes: usize = if bits == 4 { 512 } else { 1024 };
+        // 6-bit weights unpack losslessly into 8-bit Marlin tiles (exact same integer values and
+        // scales/biases, zero quantization drift).
+        let stored_bits = if bits == 4 { 4 } else { 8 };
+        let w_tile_bytes: usize = if stored_bits == 4 { 512 } else { 1024 };
         let w_marlin = dev.alloc_buffer(total_tiles * w_tile_bytes, Placement::Device)?;
         let sb_marlin = dev.alloc_buffer(total_tiles * 64, Placement::Device)?;
         let params = MarlinRepackParams { n, k, g, e };
-        let kernel = if bits == 4 {
-            &self.repack_4b
-        } else {
-            &self.repack_8b
+        let kernel = match bits {
+            4 => &self.repack_4b,
+            6 => &self.repack_6b_to_8b,
+            _ => &self.repack_8b,
         };
         batch.set_kernel(kernel)?;
         batch.set_buffer(0, w_q)?;
@@ -295,7 +320,7 @@ impl<B: Backend> MarlinKernels<B> {
             sb_marlin,
             out_dim: n,
             in_dim: k,
-            bits,
+            bits: stored_bits,
             num_experts: e,
         })
     }
@@ -378,15 +403,17 @@ impl<B: Backend> MarlinKernels<B> {
         if total_tiles == 0 || total_tiles > MARLIN_SPLIT_K_MAX_TILES || k_tiles < 4 {
             return 1;
         }
-        let target_blocks = (self.sm_count as usize).saturating_mul(2).max(192);
+        let target_blocks = (self.sm_count as usize).saturating_mul(2).max(216);
         if total_tiles >= target_blocks {
             return 1;
         }
         let desired = target_blocks.div_ceil(total_tiles);
         let max_by_k = k_tiles / 2;
         let max_by_buf = MARLIN_SPLIT_K_MAX_TILE_SPLITS / total_tiles;
-        let raw = desired.min(max_by_k).min(max_by_buf).min(16);
-        if raw >= 16 {
+        let raw = desired.min(max_by_k).min(max_by_buf).min(32);
+        if raw >= 32 {
+            32
+        } else if raw >= 16 {
             16
         } else if raw >= 8 {
             8
@@ -399,8 +426,32 @@ impl<B: Backend> MarlinKernels<B> {
         }
     }
 
-    /// Encodes `y [M, N] = x [M, K] @ dequant(W)^T` using Zero-SMEM Marlin Tensor Core GEMM
-    /// (`BN=64, BK=64`, `BM=16` for `M <= 16`, `BM=32` for `M >= 17`).
+    fn choose_qmv_split_k(&self, n_tiles: usize, k_tiles: usize) -> u32 {
+        if n_tiles == 0 || n_tiles > MARLIN_SPLIT_K_MAX_TILES || k_tiles < 16 {
+            return 1;
+        }
+        let target_blocks = (self.sm_count as usize).max(108);
+        if n_tiles >= target_blocks {
+            return 1;
+        }
+        let desired = target_blocks.div_ceil(n_tiles);
+        let max_by_k = k_tiles / 8;
+        let max_by_buf = MARLIN_SPLIT_K_MAX_TILE_SPLITS / n_tiles;
+        let raw = desired.min(max_by_k).min(max_by_buf).min(8);
+        if raw >= 8 {
+            8
+        } else if raw >= 4 {
+            4
+        } else if raw >= 2 {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Encodes `y [M, N] = x [M, K] @ dequant(W)^T` using direct Marlin GEMV (`M <= 4`),
+    /// narrow-N `BN=32` 2-warp Marlin Tensor Core GEMM (`M >= 5 && N <= 512`), or standard `BN=64`
+    /// 3-stage `cp.async` Marlin Tensor Core GEMM.
     ///
     /// # Errors
     ///
@@ -413,6 +464,71 @@ impl<B: Backend> MarlinKernels<B> {
         y: B::View<'_>,
         m: u32,
     ) -> Result<()> {
+        let k_tiles = (w.in_dim as usize) / 64;
+        if m <= 4 {
+            let kernel = match w.bits {
+                4 => &self.qmv_4b,
+                8 => &self.qmv_8b,
+                _ => {
+                    return Err(BackendError::InvalidArgs {
+                        kernel: "qmv_marlin",
+                        reason: format!("unsupported Marlin bit-width {}", w.bits),
+                    });
+                }
+            };
+            let n_tiles = (w.out_dim as usize).div_ceil(16);
+            let split_k = self.choose_qmv_split_k(n_tiles, k_tiles);
+            let params = MarlinGemmParams {
+                m,
+                n: w.out_dim,
+                k: w.in_dim,
+                split_k,
+            };
+            batch.set_kernel(kernel)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, w.w_marlin)?;
+            batch.set_buffer(2, w.sb_marlin)?;
+            batch.set_buffer(3, y)?;
+            batch.set_buffer(4, self.partial.view())?;
+            batch.set_buffer(5, self.done.view())?;
+            batch.set_bytes(6, &params)?;
+            return batch.dispatch_threadgroups((n_tiles, 1, split_k as usize), (32, 4, 1));
+        }
+
+        if w.out_dim <= 512 {
+            let (bm, kernel) = match (m <= 16, w.bits) {
+                (true, 4) => (16_usize, &self.gemm_bn32_16_4b),
+                (false, 4) => (32_usize, &self.gemm_bn32_32_4b),
+                (true, 8) => (16_usize, &self.gemm_bn32_16_8b),
+                (false, 8) => (32_usize, &self.gemm_bn32_32_8b),
+                _ => {
+                    return Err(BackendError::InvalidArgs {
+                        kernel: "qmm_marlin_bn32",
+                        reason: format!("unsupported Marlin bit-width {}", w.bits),
+                    });
+                }
+            };
+            let tg_x = (w.out_dim as usize).div_ceil(32);
+            let tg_y = (m as usize).div_ceil(bm);
+            let total_tiles = tg_x.saturating_mul(tg_y);
+            let split_k = self.choose_split_k(total_tiles, k_tiles);
+            let params = MarlinGemmParams {
+                m,
+                n: w.out_dim,
+                k: w.in_dim,
+                split_k,
+            };
+            batch.set_kernel(kernel)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, w.w_marlin)?;
+            batch.set_buffer(2, w.sb_marlin)?;
+            batch.set_buffer(3, y)?;
+            batch.set_buffer(4, self.partial.view())?;
+            batch.set_buffer(5, self.done.view())?;
+            batch.set_bytes(6, &params)?;
+            return batch.dispatch_threadgroups((tg_x, tg_y, split_k as usize), (32, 2, 1));
+        }
+
         let (bm, kernel) = match (m <= 16, w.bits) {
             (true, 4) => (16_usize, &self.gemm16_4b),
             (false, 4) => (32_usize, &self.gemm32_4b),
@@ -428,7 +544,6 @@ impl<B: Backend> MarlinKernels<B> {
         let tg_x = (w.out_dim as usize).div_ceil(64);
         let tg_y = (m as usize).div_ceil(bm);
         let total_tiles = tg_x.saturating_mul(tg_y);
-        let k_tiles = (w.in_dim as usize) / 64;
         let split_k = self.choose_split_k(total_tiles, k_tiles);
         let params = MarlinGemmParams {
             m,
@@ -460,6 +575,36 @@ impl<B: Backend> MarlinKernels<B> {
         y: B::View<'_>,
         m: u32,
     ) -> Result<()> {
+        let k_tiles = (w.in_dim as usize) / 64;
+        if m <= 4 {
+            let kernel = match w.bits {
+                4 => &self.qmv_swiglu_4b,
+                8 => &self.qmv_swiglu_8b,
+                _ => {
+                    return Err(BackendError::InvalidArgs {
+                        kernel: "qmv_marlin_swiglu",
+                        reason: format!("unsupported Marlin bit-width {}", w.bits),
+                    });
+                }
+            };
+            let pair_tiles = (w.out_dim as usize).div_ceil(8);
+            let split_k = self.choose_qmv_split_k(pair_tiles, k_tiles);
+            let params = MarlinGemmParams {
+                m,
+                n: w.out_dim,
+                k: w.in_dim,
+                split_k,
+            };
+            batch.set_kernel(kernel)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, w.w_marlin)?;
+            batch.set_buffer(2, w.sb_marlin)?;
+            batch.set_buffer(3, y)?;
+            batch.set_buffer(4, self.partial.view())?;
+            batch.set_buffer(5, self.done.view())?;
+            batch.set_bytes(6, &params)?;
+            return batch.dispatch_threadgroups((pair_tiles, 1, split_k as usize), (32, 4, 1));
+        }
         let (bm, kernel) = match (m <= 16, w.bits) {
             (true, 4) => (16_usize, &self.swiglu16_4b),
             (false, 4) => (32_usize, &self.swiglu32_4b),
@@ -475,7 +620,6 @@ impl<B: Backend> MarlinKernels<B> {
         let tg_x = (w.out_dim as usize).div_ceil(32);
         let tg_y = (m as usize).div_ceil(bm);
         let total_tiles = tg_x.saturating_mul(tg_y);
-        let k_tiles = (w.in_dim as usize) / 64;
         let split_k = self.choose_split_k(total_tiles, k_tiles);
         let params = MarlinGemmParams {
             m,
@@ -495,7 +639,8 @@ impl<B: Backend> MarlinKernels<B> {
     }
 
     /// Encodes fused `hc_scale_silu + hc.up (Marlin) + hc_post_mix + inject` for any `S >= 1`
-    /// (`HC == 4`, `D % 16 == 0`, `lowrank % 64 == 0`).
+    /// (`HC == 4`, `D % 16 == 0`, `lowrank % 64 == 0`). Uses direct Marlin GEMV for `S <= 4` and
+    /// low-SMEM `BM=16` (`256` CTAs at `B=32`, zero wave-tail!) for `S >= 5`.
     ///
     /// # Errors
     ///
@@ -516,18 +661,6 @@ impl<B: Backend> MarlinKernels<B> {
         down_dim: u32,
         emit_inject: bool,
     ) -> Result<()> {
-        let (bm, kernel) = match (s <= 16, up.bits) {
-            (true, 4) => (16_usize, &self.hc_up16_4b),
-            (false, 4) => (32_usize, &self.hc_up32_4b),
-            (true, 8) => (16_usize, &self.hc_up16_8b),
-            (false, 8) => (32_usize, &self.hc_up32_8b),
-            _ => {
-                return Err(BackendError::InvalidArgs {
-                    kernel: "hc_up_post_mix_marlin",
-                    reason: format!("unsupported Marlin bit-width {}", up.bits),
-                });
-            }
-        };
         let params = MarlinHcUpParams {
             s,
             hc,
@@ -536,6 +669,39 @@ impl<B: Backend> MarlinKernels<B> {
             down_dim,
             emit_inject: u32::from(emit_inject),
         };
+        let tg_x = (d as usize).div_ceil(16);
+        if s <= 4 {
+            let kernel = match up.bits {
+                4 => &self.hc_up_gemv_4b,
+                8 => &self.hc_up_gemv_8b,
+                _ => {
+                    return Err(BackendError::InvalidArgs {
+                        kernel: "hc_up_post_mix_marlin_gemv",
+                        reason: format!("unsupported Marlin bit-width {}", up.bits),
+                    });
+                }
+            };
+            batch.set_kernel(kernel)?;
+            batch.set_buffer(0, down)?;
+            batch.set_buffer(1, normed)?;
+            batch.set_buffer(2, up.w_marlin)?;
+            batch.set_buffer(3, up.sb_marlin)?;
+            batch.set_buffer(4, mixed_out)?;
+            batch.set_buffer(5, inject_out)?;
+            batch.set_bytes(6, &params)?;
+            return batch.dispatch_threadgroups((tg_x, 1, 1), (32, 4, 1));
+        }
+        let kernel = match up.bits {
+            4 => &self.hc_up16_4b,
+            8 => &self.hc_up16_8b,
+            _ => {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "hc_up_post_mix_marlin",
+                    reason: format!("unsupported Marlin bit-width {}", up.bits),
+                });
+            }
+        };
+        let tg_y = (s as usize).div_ceil(16);
         batch.set_kernel(kernel)?;
         batch.set_buffer(0, down)?;
         batch.set_buffer(1, normed)?;
@@ -544,8 +710,6 @@ impl<B: Backend> MarlinKernels<B> {
         batch.set_buffer(4, mixed_out)?;
         batch.set_buffer(5, inject_out)?;
         batch.set_bytes(6, &params)?;
-        let tg_x = (d as usize).div_ceil(16);
-        let tg_y = (s as usize).div_ceil(bm);
         batch.dispatch_threadgroups((tg_x, tg_y, 1), (32, 4, 1))
     }
 
@@ -668,5 +832,84 @@ impl<B: Backend> MarlinKernels<B> {
         batch.set_buffer(7, expert_out)?;
         batch.set_bytes(8, &mp)?;
         batch.dispatch_threadgroups((grid_x, 1, 1), (32, 2, 1))
+    }
+
+    /// Small-S (`S <= 2`) direct Marlin MoE Gate+Up+SwiGLU GEMV (`(I/8, top_k, S)` CTAs, zero task
+    /// queue).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_gemv_gate_up_swiglu_4b(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        top_idx: B::View<'_>,
+        gu_marlin: MarlinView<'_, B>,
+        inter_out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let pair_tiles = (params.i as usize).div_ceil(8);
+        let mp = MarlinMoeParams {
+            s: params.s,
+            d: params.d,
+            i: params.i,
+            e: params.e,
+            top_k: params.top_k,
+            grid_x: u32::try_from(pair_tiles).unwrap_or(u32::MAX),
+        };
+        batch.set_kernel(&self.moe_gemv_gate_up_4b)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, top_idx)?;
+        batch.set_buffer(2, gu_marlin.w_marlin)?;
+        batch.set_buffer(3, gu_marlin.sb_marlin)?;
+        batch.set_buffer(4, inter_out)?;
+        batch.set_bytes(5, &mp)?;
+        batch.dispatch_threadgroups(
+            (pair_tiles, params.top_k as usize, params.s as usize),
+            (32, 4, 1),
+        )
+    }
+
+    /// Small-S (`S <= 2`) fused Marlin MoE Down + Weighted Sum + Shared Combine GEMV (zero
+    /// `expert_out` DRAM round-trip, zero `moe_combine_shared` launch).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_gemv_down_combine_4b(
+        &self,
+        batch: &mut B::Batch,
+        inter: B::View<'_>,
+        top_idx: B::View<'_>,
+        top_weights: B::View<'_>,
+        down_marlin: MarlinView<'_, B>,
+        shared_out: B::View<'_>,
+        shared_gate_logit: B::View<'_>,
+        block_out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let n_tiles = (params.d as usize).div_ceil(16);
+        let mp = MarlinMoeParams {
+            s: params.s,
+            d: params.d,
+            i: params.i,
+            e: params.e,
+            top_k: params.top_k,
+            grid_x: u32::try_from(n_tiles).unwrap_or(u32::MAX),
+        };
+        batch.set_kernel(&self.moe_gemv_down_combine_4b)?;
+        batch.set_buffer(0, inter)?;
+        batch.set_buffer(1, top_idx)?;
+        batch.set_buffer(2, top_weights)?;
+        batch.set_buffer(3, down_marlin.w_marlin)?;
+        batch.set_buffer(4, down_marlin.sb_marlin)?;
+        batch.set_buffer(5, shared_out)?;
+        batch.set_buffer(6, shared_gate_logit)?;
+        batch.set_buffer(7, block_out)?;
+        batch.set_bytes(8, &mp)?;
+        batch.dispatch_threadgroups((n_tiles, params.s as usize, 1), (32, 4, 1))
     }
 }
