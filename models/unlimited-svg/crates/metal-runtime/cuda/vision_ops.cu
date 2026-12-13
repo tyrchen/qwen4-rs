@@ -120,9 +120,27 @@ TENSA_KERNEL layernorm_bf16(
     const bf16_t* xr = x + static_cast<ulong>(row) * static_cast<ulong>(p.dim);
     bf16_t* yr = out + static_cast<ulong>(row) * static_cast<ulong>(p.dim);
 
+    const bool vec8 = ((p.dim & 7u) == 0u)
+        && ((reinterpret_cast<size_t>(xr) & 15u) == 0u)
+        && ((reinterpret_cast<size_t>(weight) & 15u) == 0u)
+        && ((reinterpret_cast<size_t>(bias) & 15u) == 0u)
+        && ((reinterpret_cast<size_t>(yr) & 15u) == 0u);
+
     float local_sum = 0.0f;
-    for (uint d = tid; d < p.dim; d += 256u) {
-        local_sum += bf16_to_f32(__ldg(xr + d));
+    if (vec8) {
+        const uint d8 = p.dim >> 3;
+        const uint4* xv4 = reinterpret_cast<const uint4*>(xr);
+        for (uint i = tid; i < d8; i += 256u) {
+            uint4 v = __ldg(xv4 + i);
+            local_sum += (bf16_to_f32(v.x & 0xffffu) + bf16_to_f32(v.x >> 16))
+                       + (bf16_to_f32(v.y & 0xffffu) + bf16_to_f32(v.y >> 16))
+                       + (bf16_to_f32(v.z & 0xffffu) + bf16_to_f32(v.z >> 16))
+                       + (bf16_to_f32(v.w & 0xffffu) + bf16_to_f32(v.w >> 16));
+        }
+    } else {
+        for (uint d = tid; d < p.dim; d += 256u) {
+            local_sum += bf16_to_f32(__ldg(xr + d));
+        }
     }
     const float sg_sum = simd_sum(local_sum);
     __shared__ float s_buf[8];
@@ -138,9 +156,23 @@ TENSA_KERNEL layernorm_bf16(
     const float mean = s_buf[0];
 
     float local_var = 0.0f;
-    for (uint d = tid; d < p.dim; d += 256u) {
-        const float diff = bf16_to_f32(__ldg(xr + d)) - mean;
-        local_var = fmaf(diff, diff, local_var);
+    if (vec8) {
+        const uint d8 = p.dim >> 3;
+        const uint4* xv4 = reinterpret_cast<const uint4*>(xr);
+        for (uint i = tid; i < d8; i += 256u) {
+            uint4 v = __ldg(xv4 + i);
+            float d0 = bf16_to_f32(v.x & 0xffffu) - mean, d1 = bf16_to_f32(v.x >> 16) - mean;
+            float d2 = bf16_to_f32(v.y & 0xffffu) - mean, d3 = bf16_to_f32(v.y >> 16) - mean;
+            float d4 = bf16_to_f32(v.z & 0xffffu) - mean, d5 = bf16_to_f32(v.z >> 16) - mean;
+            float d6 = bf16_to_f32(v.w & 0xffffu) - mean, d7 = bf16_to_f32(v.w >> 16) - mean;
+            local_var = fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, fmaf(d3, d3,
+                        fmaf(d4, d4, fmaf(d5, d5, fmaf(d6, d6, fmaf(d7, d7, local_var))))))));
+        }
+    } else {
+        for (uint d = tid; d < p.dim; d += 256u) {
+            const float diff = bf16_to_f32(__ldg(xr + d)) - mean;
+            local_var = fmaf(diff, diff, local_var);
+        }
     }
     const float sg_var = simd_sum(local_var);
     if (lane == 0u) s_buf[sgitg] = sg_var;
@@ -154,9 +186,37 @@ TENSA_KERNEL layernorm_bf16(
     __syncthreads();
     const float inv_std = s_buf[0];
 
-    for (uint d = tid; d < p.dim; d += 256u) {
-        const float norm = (bf16_to_f32(__ldg(xr + d)) - mean) * inv_std;
-        yr[d] = f32_to_bf16(fmaf(norm, bf16_to_f32(__ldg(weight + d)), bf16_to_f32(__ldg(bias + d))));
+    if (vec8) {
+        const uint d8 = p.dim >> 3;
+        const uint4* xv4 = reinterpret_cast<const uint4*>(xr);
+        const uint4* wv4 = reinterpret_cast<const uint4*>(weight);
+        const uint4* bv4 = reinterpret_cast<const uint4*>(bias);
+        uint4* yv4 = reinterpret_cast<uint4*>(yr);
+        auto pack2 = [](float a, float b) -> uint {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            return tensa_f32x2_to_bf16x2(a, b);
+#else
+            return static_cast<uint>(f32_to_bf16(a)) | (static_cast<uint>(f32_to_bf16(b)) << 16);
+#endif
+        };
+        for (uint i = tid; i < d8; i += 256u) {
+            uint4 xv = __ldg(xv4 + i), wv = __ldg(wv4 + i), bv = __ldg(bv4 + i);
+            yv4[i] = make_uint4(
+                pack2(fmaf((bf16_to_f32(xv.x & 0xffffu) - mean) * inv_std, bf16_to_f32(wv.x & 0xffffu), bf16_to_f32(bv.x & 0xffffu)),
+                      fmaf((bf16_to_f32(xv.x >> 16)     - mean) * inv_std, bf16_to_f32(wv.x >> 16),     bf16_to_f32(bv.x >> 16))),
+                pack2(fmaf((bf16_to_f32(xv.y & 0xffffu) - mean) * inv_std, bf16_to_f32(wv.y & 0xffffu), bf16_to_f32(bv.y & 0xffffu)),
+                      fmaf((bf16_to_f32(xv.y >> 16)     - mean) * inv_std, bf16_to_f32(wv.y >> 16),     bf16_to_f32(bv.y >> 16))),
+                pack2(fmaf((bf16_to_f32(xv.z & 0xffffu) - mean) * inv_std, bf16_to_f32(wv.z & 0xffffu), bf16_to_f32(bv.z & 0xffffu)),
+                      fmaf((bf16_to_f32(xv.z >> 16)     - mean) * inv_std, bf16_to_f32(wv.z >> 16),     bf16_to_f32(bv.z >> 16))),
+                pack2(fmaf((bf16_to_f32(xv.w & 0xffffu) - mean) * inv_std, bf16_to_f32(wv.w & 0xffffu), bf16_to_f32(bv.w & 0xffffu)),
+                      fmaf((bf16_to_f32(xv.w >> 16)     - mean) * inv_std, bf16_to_f32(wv.w >> 16),     bf16_to_f32(bv.w >> 16)))
+            );
+        }
+    } else {
+        for (uint d = tid; d < p.dim; d += 256u) {
+            const float norm = (bf16_to_f32(__ldg(xr + d)) - mean) * inv_std;
+            yr[d] = f32_to_bf16(fmaf(norm, bf16_to_f32(__ldg(weight + d)), bf16_to_f32(__ldg(bias + d))));
+        }
     }
 }
 

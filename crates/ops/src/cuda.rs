@@ -363,6 +363,7 @@ impl SharedBf16Ops {
             batch.set_bytes(9, &has_bias);
             batch.dispatch_threadgroups((n.div_ceil(8), 1, 1), (128, 1, 1));
         } else if m >= 64
+            && n >= 64
             && let Some(nax) = match bits {
                 8 => self.qmm_nax_8b.as_ref(),
                 4 => self.qmm_nax_4b.as_ref(),
@@ -381,7 +382,7 @@ impl SharedBf16Ops {
             batch.set_bytes(8, &n_u);
             batch.set_bytes(9, &gs_u);
             batch.set_bytes(10, &has_bias);
-            batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(128), 1), (256, 1, 1));
+            batch.dispatch_threadgroups((n.div_ceil(128), m.div_ceil(128), 1), (256, 1, 1));
         } else {
             let pso = match bits {
                 8 => &self.qmm_affine_8b,

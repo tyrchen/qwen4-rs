@@ -146,28 +146,48 @@ __device__ __forceinline__ void mma_warp_k32(
     const uint b_row_off = lane8 + ((mat >> 1) << 3);
     const uint b_c4_off  = mat & 1u;
 
+    uint a_cur[M_TILES][4];
+    uint b0_cur[4], b1_cur[4];
 #pragma unroll
-    for (uint k_sub = 0u; k_sub < 2u; ++k_sub) {
-        const uint c4_base = k_sub << 1;
-        uint a_frag[M_TILES][4];
+    for (int mi = 0; mi < M_TILES; ++mi) {
+        tensa_ldmatrix_x4(a_cur[mi], sA + swizzle_c4(warp_m_row + static_cast<uint>(mi) * 16u + a_row_off, a_c4_off));
+    }
+    tensa_ldmatrix_x4(b0_cur, sB + swizzle_c4(warp_n_row + 0u  + b_row_off, b_c4_off));
+    tensa_ldmatrix_x4(b1_cur, sB + swizzle_c4(warp_n_row + 16u + b_row_off, b_c4_off));
+
+    uint a_nxt[M_TILES][4];
+    uint b0_nxt[4], b1_nxt[4];
+#pragma unroll
+    for (int mi = 0; mi < M_TILES; ++mi) {
+        tensa_ldmatrix_x4(a_nxt[mi], sA + swizzle_c4(warp_m_row + static_cast<uint>(mi) * 16u + a_row_off, 2u + a_c4_off));
+    }
+    tensa_ldmatrix_x4(b0_nxt, sB + swizzle_c4(warp_n_row + 0u  + b_row_off, 2u + b_c4_off));
+    tensa_ldmatrix_x4(b1_nxt, sB + swizzle_c4(warp_n_row + 16u + b_row_off, 2u + b_c4_off));
+
+    {
+        const uint b0[2] = {b0_cur[0], b0_cur[1]};
+        const uint b1[2] = {b0_cur[2], b0_cur[3]};
+        const uint b2[2] = {b1_cur[0], b1_cur[1]};
+        const uint b3[2] = {b1_cur[2], b1_cur[3]};
 #pragma unroll
         for (int mi = 0; mi < M_TILES; ++mi) {
-            tensa_ldmatrix_x4(a_frag[mi], sA + swizzle_c4(warp_m_row + static_cast<uint>(mi) * 16u + a_row_off, c4_base + a_c4_off));
+            tensa_mma_m16n8k16_bf16(c[mi][0], a_cur[mi], b0, c[mi][0]);
+            tensa_mma_m16n8k16_bf16(c[mi][1], a_cur[mi], b1, c[mi][1]);
+            tensa_mma_m16n8k16_bf16(c[mi][2], a_cur[mi], b2, c[mi][2]);
+            tensa_mma_m16n8k16_bf16(c[mi][3], a_cur[mi], b3, c[mi][3]);
         }
-        uint b_frag0[4];
-        uint b_frag1[4];
-        tensa_ldmatrix_x4(b_frag0, sB + swizzle_c4(warp_n_row + 0u  + b_row_off, c4_base + b_c4_off));
-        tensa_ldmatrix_x4(b_frag1, sB + swizzle_c4(warp_n_row + 16u + b_row_off, c4_base + b_c4_off));
+    }
+    {
+        const uint b0[2] = {b0_nxt[0], b0_nxt[1]};
+        const uint b1[2] = {b0_nxt[2], b0_nxt[3]};
+        const uint b2[2] = {b1_nxt[0], b1_nxt[1]};
+        const uint b3[2] = {b1_nxt[2], b1_nxt[3]};
 #pragma unroll
         for (int mi = 0; mi < M_TILES; ++mi) {
-            const uint b0[2] = {b_frag0[0], b_frag0[1]};
-            const uint b1[2] = {b_frag0[2], b_frag0[3]};
-            const uint b2[2] = {b_frag1[0], b_frag1[1]};
-            const uint b3[2] = {b_frag1[2], b_frag1[3]};
-            tensa_mma_m16n8k16_bf16(c[mi][0], a_frag[mi], b0, c[mi][0]);
-            tensa_mma_m16n8k16_bf16(c[mi][1], a_frag[mi], b1, c[mi][1]);
-            tensa_mma_m16n8k16_bf16(c[mi][2], a_frag[mi], b2, c[mi][2]);
-            tensa_mma_m16n8k16_bf16(c[mi][3], a_frag[mi], b3, c[mi][3]);
+            tensa_mma_m16n8k16_bf16(c[mi][0], a_nxt[mi], b0, c[mi][0]);
+            tensa_mma_m16n8k16_bf16(c[mi][1], a_nxt[mi], b1, c[mi][1]);
+            tensa_mma_m16n8k16_bf16(c[mi][2], a_nxt[mi], b2, c[mi][2]);
+            tensa_mma_m16n8k16_bf16(c[mi][3], a_nxt[mi], b3, c[mi][3]);
         }
     }
 }

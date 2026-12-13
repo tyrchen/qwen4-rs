@@ -51,8 +51,8 @@ __device__ __forceinline__ void load_bf16_row_scalar_to_u4(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
-// Warp MMA core: computes C[M_TILES * 16, 32] += A_tile[M_TILES * 16, 32] @ B_tile[32, 32]^T
-// from XOR-swizzled shared memory using ldmatrix.sync.aligned.m8n8.x4.
+// Warp MMA core with register-fragment double buffering across k_sub={0,1}:
+// overlaps ldmatrix.x4 loads of k_sub=1 with mma.sync.m16n8k16 execution of k_sub=0.
 template <int M_TILES>
 __device__ __forceinline__ void mma_warp_k32(
     const uint4* sA,
@@ -69,32 +69,49 @@ __device__ __forceinline__ void mma_warp_k32(
     const uint b_row_off = lane8 + ((mat >> 1) << 3);   // 0..7 for mat 0,1; 8..15 for mat 2,3
     const uint b_c4_off  = mat & 1u;                    // 0 for mat 0,2; 1 for mat 1,3
 
+    uint a_cur[M_TILES][4];
+    uint b0_cur[4], b1_cur[4];
 #pragma unroll
-    for (uint k_sub = 0u; k_sub < 2u; ++k_sub) {
-        const uint c4_base = k_sub << 1;  // 0 or 2
+    for (int mi = 0; mi < M_TILES; ++mi) {
+        tensa_ldmatrix_x4(a_cur[mi], sA + swizzle_c4(warp_m_row + static_cast<uint>(mi) * 16u + a_row_off, a_c4_off));
+    }
+    tensa_ldmatrix_x4(b0_cur, sB + swizzle_c4(warp_n_row + 0u  + b_row_off, b_c4_off));
+    tensa_ldmatrix_x4(b1_cur, sB + swizzle_c4(warp_n_row + 16u + b_row_off, b_c4_off));
 
-        uint a_frag[M_TILES][4];
+    // Prefetch k_sub = 1 fragments into registers while issuing k_sub = 0 MMAs
+    uint a_nxt[M_TILES][4];
+    uint b0_nxt[4], b1_nxt[4];
+#pragma unroll
+    for (int mi = 0; mi < M_TILES; ++mi) {
+        tensa_ldmatrix_x4(a_nxt[mi], sA + swizzle_c4(warp_m_row + static_cast<uint>(mi) * 16u + a_row_off, 2u + a_c4_off));
+    }
+    tensa_ldmatrix_x4(b0_nxt, sB + swizzle_c4(warp_n_row + 0u  + b_row_off, 2u + b_c4_off));
+    tensa_ldmatrix_x4(b1_nxt, sB + swizzle_c4(warp_n_row + 16u + b_row_off, 2u + b_c4_off));
+
+    {
+        const uint b0[2] = {b0_cur[0], b0_cur[1]};
+        const uint b1[2] = {b0_cur[2], b0_cur[3]};
+        const uint b2[2] = {b1_cur[0], b1_cur[1]};
+        const uint b3[2] = {b1_cur[2], b1_cur[3]};
 #pragma unroll
         for (int mi = 0; mi < M_TILES; ++mi) {
-            const uint r = warp_m_row + static_cast<uint>(mi) * 16u + a_row_off;
-            tensa_ldmatrix_x4(a_frag[mi], sA + swizzle_c4(r, c4_base + a_c4_off));
+            tensa_mma_m16n8k16_bf16(c[mi][0], a_cur[mi], b0, c[mi][0]);
+            tensa_mma_m16n8k16_bf16(c[mi][1], a_cur[mi], b1, c[mi][1]);
+            tensa_mma_m16n8k16_bf16(c[mi][2], a_cur[mi], b2, c[mi][2]);
+            tensa_mma_m16n8k16_bf16(c[mi][3], a_cur[mi], b3, c[mi][3]);
         }
-
-        uint b_frag0[4];
-        uint b_frag1[4];
-        tensa_ldmatrix_x4(b_frag0, sB + swizzle_c4(warp_n_row + 0u  + b_row_off, c4_base + b_c4_off));
-        tensa_ldmatrix_x4(b_frag1, sB + swizzle_c4(warp_n_row + 16u + b_row_off, c4_base + b_c4_off));
-
+    }
+    {
+        const uint b0[2] = {b0_nxt[0], b0_nxt[1]};
+        const uint b1[2] = {b0_nxt[2], b0_nxt[3]};
+        const uint b2[2] = {b1_nxt[0], b1_nxt[1]};
+        const uint b3[2] = {b1_nxt[2], b1_nxt[3]};
 #pragma unroll
         for (int mi = 0; mi < M_TILES; ++mi) {
-            const uint b0[2] = {b_frag0[0], b_frag0[1]};
-            const uint b1[2] = {b_frag0[2], b_frag0[3]};
-            const uint b2[2] = {b_frag1[0], b_frag1[1]};
-            const uint b3[2] = {b_frag1[2], b_frag1[3]};
-            tensa_mma_m16n8k16_bf16(c[mi][0], a_frag[mi], b0, c[mi][0]);
-            tensa_mma_m16n8k16_bf16(c[mi][1], a_frag[mi], b1, c[mi][1]);
-            tensa_mma_m16n8k16_bf16(c[mi][2], a_frag[mi], b2, c[mi][2]);
-            tensa_mma_m16n8k16_bf16(c[mi][3], a_frag[mi], b3, c[mi][3]);
+            tensa_mma_m16n8k16_bf16(c[mi][0], a_nxt[mi], b0, c[mi][0]);
+            tensa_mma_m16n8k16_bf16(c[mi][1], a_nxt[mi], b1, c[mi][1]);
+            tensa_mma_m16n8k16_bf16(c[mi][2], a_nxt[mi], b2, c[mi][2]);
+            tensa_mma_m16n8k16_bf16(c[mi][3], a_nxt[mi], b3, c[mi][3]);
         }
     }
 }
@@ -980,9 +997,10 @@ __device__ __forceinline__ void qmm_small_impl(
 }
 
 // ---------------------------------------------------------------------------
-// 4b. MLX Affine Q8 / Q4 Tensor Core GEMM (M >= 64): 128x64x32, 8 warps = 256 threads,
-//     2-stage double-buffered SMEM + vectorized dequant + ldmatrix.x4.
-//     Grid: (ceil(N / 64), ceil(M / 128), 1), Block: (256, 1, 1).
+// 4b. MLX Affine Q8 / Q4 Tensor Core GEMM (M >= 64, N >= 64): 128x128x32, 8 warps = 256 threads,
+//     3-stage cp.async pipeline (single __syncthreads()) + CTA L2 swizzling + vectorized dequant
+//     + ldmatrix.x4 (64x32/warp = 4x4 MMAs, 48 KiB SMEM).
+//     Grid: (ceil(N / 128), ceil(M / 128), 1), Block: (256, 1, 1).
 // ---------------------------------------------------------------------------
 
 template <int BITS>
@@ -1001,12 +1019,22 @@ __device__ __forceinline__ void qmm_nax_impl(
     uint3 tgid
 ) {
     constexpr uint BM = 128u;
-    constexpr uint BN = 64u;
+    constexpr uint BN = 128u;
     constexpr uint BK = 32u;
 
-    const uint row0 = tgid.y * BM;
-    const uint col0 = tgid.x * BN;
-    if (row0 >= m_dim || col0 >= n_dim) return;
+    const uint num_m = (m_dim + BM - 1u) / BM;
+    const uint num_n = (n_dim + BN - 1u) / BN;
+    if (tgid.y >= num_m || tgid.x >= num_n) return;
+
+    constexpr uint GROUP_M = 8u;
+    const uint linear = tgid.y * num_n + tgid.x;
+    const uint group_ctas = GROUP_M * num_n;
+    const uint group_id = linear / group_ctas;
+    const uint first_m = group_id * GROUP_M;
+    const uint group_m = min(num_m - first_m, GROUP_M);
+    const uint in_group = linear - group_id * group_ctas;
+    const uint row0 = (first_m + (in_group % group_m)) * BM;
+    const uint col0 = (in_group / group_m) * BN;
 
     const uint tid = thread_index_in_threadgroup();
     const uint sgitg = simdgroup_index_in_threadgroup();
@@ -1027,23 +1055,25 @@ __device__ __forceinline__ void qmm_nax_impl(
     __shared__ uint4 sA[3][BM * 4u];
     __shared__ uint4 sB[3][BN * 4u];
 
-    const uint warp_m_row = (sgitg >> 1) * 32u;
-    const uint warp_n_row = (sgitg & 1u) * 32u;
-    float c[2][4][4] = {{{0.f}}};
+    const uint warp_m_row = (sgitg >> 2) * 64u;
+    const uint warp_n_row = (sgitg & 3u) * 32u;
+    float c[4][4][4] = {{{0.f}}};
 
     const uint num_k = (k_dim + BK - 1u) / BK;
     if (num_k == 0u) return;
 
     const uint gr_a0 = row0 + r_load;
     const uint gr_a1 = row0 + r_load + 64u;
-    const uint safe_gr_a0 = min(gr_a0, m_dim - 1u);
-    const uint safe_gr_a1 = min(gr_a1, m_dim - 1u);
-    const uint gc_b = col0 + r_load;
-    const bf16_t* x_row0 = x + static_cast<ulong>(safe_gr_a0) * static_cast<ulong>(k_dim);
-    const bf16_t* x_row1 = x + static_cast<ulong>(safe_gr_a1) * static_cast<ulong>(k_dim);
-    const uchar* w_row = (gc_b < n_dim) ? (wq + static_cast<ulong>(gc_b) * static_cast<ulong>(packed_cols)) : nullptr;
-    const bf16_t* s_row = (gc_b < n_dim) ? (scales + static_cast<ulong>(gc_b) * static_cast<ulong>(num_groups)) : nullptr;
-    const bf16_t* z_row = (gc_b < n_dim) ? (zeros + static_cast<ulong>(gc_b) * static_cast<ulong>(num_groups)) : nullptr;
+    const uint gc_b0 = col0 + r_load;
+    const uint gc_b1 = col0 + r_load + 64u;
+    const bf16_t* x_row0 = x + static_cast<ulong>(min(gr_a0, m_dim - 1u)) * static_cast<ulong>(k_dim);
+    const bf16_t* x_row1 = x + static_cast<ulong>(min(gr_a1, m_dim - 1u)) * static_cast<ulong>(k_dim);
+    const uchar* w_row0 = (gc_b0 < n_dim) ? (wq + static_cast<ulong>(gc_b0) * static_cast<ulong>(packed_cols)) : nullptr;
+    const uchar* w_row1 = (gc_b1 < n_dim) ? (wq + static_cast<ulong>(gc_b1) * static_cast<ulong>(packed_cols)) : nullptr;
+    const bf16_t* s_row0 = (gc_b0 < n_dim) ? (scales + static_cast<ulong>(gc_b0) * static_cast<ulong>(num_groups)) : nullptr;
+    const bf16_t* s_row1 = (gc_b1 < n_dim) ? (scales + static_cast<ulong>(gc_b1) * static_cast<ulong>(num_groups)) : nullptr;
+    const bf16_t* z_row0 = (gc_b0 < n_dim) ? (zeros + static_cast<ulong>(gc_b0) * static_cast<ulong>(num_groups)) : nullptr;
+    const bf16_t* z_row1 = (gc_b1 < n_dim) ? (zeros + static_cast<ulong>(gc_b1) * static_cast<ulong>(num_groups)) : nullptr;
     const uint sw_0 = tensa_bf16_detail::swizzle_c4(r_load, c4);
     const uint sw_1 = tensa_bf16_detail::swizzle_c4(r_load + 64u, c4);
     const bool a0_ok = (gr_a0 < m_dim);
@@ -1061,13 +1091,14 @@ __device__ __forceinline__ void qmm_nax_impl(
             tensa_bf16_detail::load_bf16_row_scalar_to_u4(sA[st] + sw_1, x_row1, k0 + c_off, k_dim, a1_ok);
         }
 
-        if (gc_b < n_dim) {
-            sB[st][sw_0] = tensa_bf16_detail::dequant_8_to_bf16_u4<BITS>(
-                w_row, s_row, z_row, k0 + c_off, k_dim, group_size, gs_shift, fast_group
-            );
-        } else {
-            sB[st][sw_0] = make_uint4(0u, 0u, 0u, 0u);
-        }
+        sB[st][sw_0] = (gc_b0 < n_dim)
+            ? tensa_bf16_detail::dequant_8_to_bf16_u4<BITS>(
+                w_row0, s_row0, z_row0, k0 + c_off, k_dim, group_size, gs_shift, fast_group)
+            : make_uint4(0u, 0u, 0u, 0u);
+        sB[st][sw_1] = (gc_b1 < n_dim)
+            ? tensa_bf16_detail::dequant_8_to_bf16_u4<BITS>(
+                w_row1, s_row1, z_row1, k0 + c_off, k_dim, group_size, gs_shift, fast_group)
+            : make_uint4(0u, 0u, 0u, 0u);
     };
 
     load_stage(0u, 0u);
@@ -1084,14 +1115,14 @@ __device__ __forceinline__ void qmm_nax_impl(
         if (kt + 2u < num_k) load_stage(kt + 2u, st2);
         tensa_cp_async_commit();
 
-        tensa_bf16_detail::mma_warp_k32<2>(sA[st], sB[st], warp_m_row, warp_n_row, lane, c);
+        tensa_bf16_detail::mma_warp_k32<4>(sA[st], sB[st], warp_m_row, warp_n_row, lane, c);
 
         tensa_cp_async_wait<1>();
         __syncthreads();
         st = (st == 2u) ? 0u : (st + 1u);
     }
 
-    tensa_bf16_detail::store_warp_mma_bf16<2>(
+    tensa_bf16_detail::store_warp_mma_bf16<4>(
         y, bias, row0, col0, warp_m_row, warp_n_row, m_dim, n_dim, has_bias, lane, c
     );
 #else
