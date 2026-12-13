@@ -48,6 +48,8 @@ pub type DeviceContext = SharedMetalContext;
 pub struct MetalContext {
     rt: ModelBackendRuntime,
     shared_bf16: SharedBf16Ops,
+    #[cfg(feature = "cuda")]
+    force_portable: bool,
 }
 
 impl Deref for MetalContext {
@@ -69,18 +71,28 @@ impl MetalContext {
         #[cfg(not(feature = "cuda"))]
         let rt = ModelBackendRuntime::open(&LTX_METALLIB, "bf16_gemm_nax_32", None)?;
         let shared_bf16 = SharedBf16Ops::for_runtime(&rt)?;
-        Ok(Self { rt, shared_bf16 })
+        Ok(Self {
+            rt,
+            shared_bf16,
+            #[cfg(feature = "cuda")]
+            force_portable: false,
+        })
     }
 
-    /// Initializes a standalone GPU context forcing portable Metal 3.1 (on CUDA, delegates to
-    /// [`Self::new`]).
+    /// Initializes a standalone GPU context forcing portable Metal 3.1 / non-Tensor-Core path.
     ///
     /// # Errors
     /// Returns [`MetalError`] if GPU initialization or library loading fails.
     pub fn new_metal3() -> Result<Self, MetalError> {
         #[cfg(feature = "cuda")]
         {
-            Self::new()
+            let rt = ModelBackendRuntime::open(&LTX_CUDA_BUNDLE)?;
+            let shared_bf16 = SharedBf16Ops::for_runtime(&rt)?;
+            Ok(Self {
+                rt,
+                shared_bf16,
+                force_portable: true,
+            })
         }
         #[cfg(not(feature = "cuda"))]
         {
@@ -100,7 +112,12 @@ impl MetalContext {
         #[cfg(not(feature = "cuda"))]
         let rt = ModelBackendRuntime::from_shared(shared, &LTX_METALLIB, "bf16_gemm_nax_32")?;
         let shared_bf16 = SharedBf16Ops::for_runtime(&rt)?;
-        Ok(Self { rt, shared_bf16 })
+        Ok(Self {
+            rt,
+            shared_bf16,
+            #[cfg(feature = "cuda")]
+            force_portable: false,
+        })
     }
 
     /// Whether hardware matrix acceleration (Apple Metal 4 NAX or NVIDIA SM80+ Tensor Cores) is
@@ -109,7 +126,7 @@ impl MetalContext {
     pub fn supports_nax(&self) -> bool {
         #[cfg(feature = "cuda")]
         {
-            self.rt.compute_capability().0 >= 8
+            !self.force_portable && self.rt.compute_capability().0 >= 8
         }
         #[cfg(not(feature = "cuda"))]
         {
