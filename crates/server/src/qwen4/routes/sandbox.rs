@@ -30,7 +30,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{AppState, middleware::ApiError};
+use crate::qwen4::{AppState, middleware::ApiError};
 
 /// Maximum accepted script source length in bytes (128 KiB).
 const MAX_CODE_BYTES: usize = 128 * 1024;

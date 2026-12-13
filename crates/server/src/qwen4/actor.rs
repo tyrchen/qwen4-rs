@@ -6,6 +6,7 @@
 //! streaming channels carrying pure CPU values (`Vec<u32>`, token IDs, stats, `StateId`).
 
 use std::{
+    any::Any,
     collections::{HashMap, VecDeque},
     sync::{
         Arc,
@@ -22,9 +23,14 @@ use qwen4_rs_engine::{
 };
 use qwen4_rs_tokenizer::GuidanceMatcher;
 use serde::Serialize;
+use tensa_core::Backend;
+use tensa_runtime::{
+    LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, Result as RuntimeResult,
+    RuntimeError,
+};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::metrics::ServerMetrics;
+use super::metrics::ServerMetrics;
 
 /// Minimum shared prefix token count required to trigger an automatic prefix-cache hit.
 const MIN_AUTO_PREFIX_HIT: usize = 16;
@@ -319,20 +325,17 @@ impl ActorHandle {
     }
 }
 
-/// Running GPU inference actor thread guard; joins cleanly on drop / shutdown.
+/// Running GPU inference actor thread guard; joins cleanly and reclaims GPU weights on drop.
 #[derive(Debug)]
 pub struct EngineActor {
-    handle: ActorHandle,
+    handle: Option<ActorHandle>,
+    wired_bytes: u64,
     shutdown: Arc<AtomicBool>,
     join: Option<thread::JoinHandle<()>>,
 }
 
 impl EngineActor {
-    /// Spawns the dedicated OS GPU thread (`qwen4-gpu`), loads and warms up the
-    /// GPU [`Qwen4Model`], and waits until the engine is ready to serve requests.
-    ///
-    /// `message_end_tokens` holds the tokenized `<|im_end|>\n` delimiter used to finalize saved
-    /// `/v1/state/*` states cleanly to a message boundary.
+    /// Spawns the dedicated OS GPU thread (`qwen4-gpu`) using a fresh default GPU context.
     ///
     /// # Errors
     ///
@@ -342,9 +345,33 @@ impl EngineActor {
         metrics: Arc<ServerMetrics>,
         message_end_tokens: Vec<u32>,
     ) -> anyhow::Result<Self> {
+        Self::spawn_inner(None, cfg, metrics, message_end_tokens)
+    }
+
+    /// Spawns the dedicated OS GPU thread (`qwen4-gpu`) mounted onto a shared `tensa` GPU
+    /// backend context (allowing multiple models to share one `MetalContext`/`CudaContext`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if model loading or warmup fails.
+    pub fn spawn_on(
+        backend: Arc<DefaultBackend>,
+        cfg: ServerConfig,
+        metrics: Arc<ServerMetrics>,
+        message_end_tokens: Vec<u32>,
+    ) -> anyhow::Result<Self> {
+        Self::spawn_inner(Some(backend), cfg, metrics, message_end_tokens)
+    }
+
+    fn spawn_inner(
+        backend: Option<Arc<DefaultBackend>>,
+        cfg: ServerConfig,
+        metrics: Arc<ServerMetrics>,
+        message_end_tokens: Vec<u32>,
+    ) -> anyhow::Result<Self> {
         let (cmd_tx, cmd_rx) =
             flume::bounded::<ActorCommand>(cfg.max_concurrency.max(8).saturating_mul(2));
-        let (ready_tx, ready_rx) = oneshot::channel::<anyhow::Result<EngineInfo>>();
+        let (ready_tx, ready_rx) = oneshot::channel::<anyhow::Result<(EngineInfo, u64)>>();
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_thread = Arc::clone(&shutdown);
         let alive = Arc::new(AtomicBool::new(true));
@@ -354,6 +381,7 @@ impl EngineActor {
             .name("qwen4-gpu".to_owned())
             .spawn(move || {
                 run_gpu_thread(
+                    backend,
                     cfg,
                     metrics,
                     message_end_tokens,
@@ -364,34 +392,188 @@ impl EngineActor {
                 );
             })?;
 
-        let info = ready_rx
+        let (info, wired_bytes) = ready_rx
             .blocking_recv()
             .map_err(|_| anyhow::anyhow!("qwen4-gpu thread exited before signaling readiness"))??;
 
         Ok(Self {
-            handle: ActorHandle {
+            handle: Some(ActorHandle {
                 tx: cmd_tx,
                 info: Arc::new(info),
                 alive,
-            },
+            }),
+            wired_bytes,
             shutdown,
             join: Some(join),
         })
     }
 
     /// Returns a cloneable [`ActorHandle`] for Tokio HTTP routes.
+    ///
+    /// # Panics
+    ///
+    /// Never panics while `EngineActor` is live (handle is only removed inside `Drop`).
+    #[must_use]
+    pub fn handle(&self) -> ActorHandle {
+        self.handle.as_ref().cloned().unwrap_or_else(|| {
+            let (tx, _) = flume::bounded(1);
+            ActorHandle::from_parts(
+                tx,
+                EngineInfo {
+                    chip_brand: "unloaded".to_owned(),
+                    nax_verified: false,
+                    mtp_available: false,
+                    mtp_draft_depth: 0,
+                    num_layers: 0,
+                    vocab_size: 0,
+                },
+            )
+        })
+    }
+
+    /// Approximate GPU memory footprint in bytes reported when the model finished loading.
+    #[must_use]
+    pub const fn wired_bytes(&self) -> u64 {
+        self.wired_bytes
+    }
+
+    /// Signals graceful shutdown and joins the OS GPU thread immediately.
+    pub fn shutdown(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        let _ = self.handle.take();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for EngineActor {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+/// Resident Qwen4 inference actor registered inside [`tensa_runtime::ModelManager`].
+///
+/// Dropping this handle cleanly stops the `qwen4-gpu` thread and reclaims all GPU weight buffers,
+/// KV caches, prefix caches, and residency sets inside `with_autoreleasepool`.
+#[derive(Debug)]
+pub struct LoadedQwen4Engine {
+    actor: Option<EngineActor>,
+    handle: ActorHandle,
+    memory_bytes: u64,
+    capabilities: Vec<ModelCapability>,
+}
+
+impl LoadedQwen4Engine {
+    /// Wraps a real [`EngineActor`] loaded onto the GPU.
+    #[must_use]
+    pub fn from_actor(actor: EngineActor, estimated_floor_bytes: u64) -> Self {
+        let handle = actor.handle();
+        let memory_bytes = actor.wired_bytes().max(estimated_floor_bytes);
+        Self {
+            actor: Some(actor),
+            handle,
+            memory_bytes,
+            capabilities: vec![ModelCapability::Chat],
+        }
+    }
+
+    /// Wraps a synthetic [`ActorHandle`] (used by lightweight HTTP integration tests without a
+    /// 33 GB checkpoint).
+    #[must_use]
+    pub fn from_mock_handle(handle: ActorHandle, memory_bytes: u64) -> Self {
+        Self {
+            actor: None,
+            handle,
+            memory_bytes,
+            capabilities: vec![ModelCapability::Chat],
+        }
+    }
+
+    /// Clones the async [`ActorHandle`] for submitting inference commands.
     #[must_use]
     pub fn handle(&self) -> ActorHandle {
         self.handle.clone()
     }
+}
 
-    /// Signals graceful shutdown and joins the OS GPU thread.
-    pub fn shutdown(mut self) {
-        self.shutdown.store(true, Ordering::Relaxed);
-        drop(self.handle);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
+impl Drop for LoadedQwen4Engine {
+    fn drop(&mut self) {
+        // Drop the owned actor guard explicitly so its `qwen4-gpu` thread joins and releases GPU
+        // allocations before `ModelManager` reports the model as unloaded.
+        if let Some(actor) = self.actor.take() {
+            actor.shutdown();
         }
+    }
+}
+
+impl LoadedModel for LoadedQwen4Engine {
+    fn memory_bytes(&self) -> u64 {
+        self.memory_bytes
+    }
+
+    fn capabilities(&self) -> &[ModelCapability] {
+        &self.capabilities
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// [`tensa_runtime::ModelLoader`] that lazily spawns a Qwen4 GPU actor onto a shared backend
+/// context on first request and unloads it cleanly when evicted or idle.
+#[derive(Debug)]
+pub struct Qwen4EngineLoader {
+    backend: Arc<DefaultBackend>,
+    config: ServerConfig,
+    metrics: Arc<ServerMetrics>,
+    message_end_tokens: Vec<u32>,
+}
+
+impl Qwen4EngineLoader {
+    /// Creates a new on-demand Qwen4 loader sharing `backend`.
+    #[must_use]
+    pub fn new(
+        backend: Arc<DefaultBackend>,
+        config: ServerConfig,
+        metrics: Arc<ServerMetrics>,
+        message_end_tokens: Vec<u32>,
+    ) -> Self {
+        Self {
+            backend,
+            config,
+            metrics,
+            message_end_tokens,
+        }
+    }
+}
+
+impl ModelLoader for Qwen4EngineLoader {
+    fn load(&self, desc: &ModelDescriptor) -> RuntimeResult<Box<dyn LoadedModel>> {
+        let mut cfg = self.config.clone();
+        if let Some(ref dir) = desc.source_path {
+            cfg.model_dir.clone_from(dir);
+        }
+        let actor = EngineActor::spawn_on(
+            Arc::clone(&self.backend),
+            cfg,
+            Arc::clone(&self.metrics),
+            self.message_end_tokens.clone(),
+        )
+        .map_err(|err| RuntimeError::LoadFailed {
+            id: desc.id.clone(),
+            reason: err.to_string(),
+        })?;
+        Ok(Box::new(LoadedQwen4Engine::from_actor(
+            actor,
+            desc.estimated_bytes,
+        )))
     }
 }
 
@@ -734,15 +916,16 @@ fn update_gpu_metrics(model: &EngineModel, metrics: &ServerMetrics, peak_bytes: 
     metrics.set_gpu_memory(active, *peak_bytes);
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn run_gpu_thread(
+    shared_backend: Option<Arc<DefaultBackend>>,
     cfg: ServerConfig,
     metrics: Arc<ServerMetrics>,
     message_end_tokens: Vec<u32>,
     rx: flume::Receiver<ActorCommand>,
     shutdown: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
-    ready_tx: oneshot::Sender<anyhow::Result<EngineInfo>>,
+    ready_tx: oneshot::Sender<anyhow::Result<(EngineInfo, u64)>>,
 ) {
     let _liveness = LivenessGuard(alive);
 
@@ -756,13 +939,18 @@ fn run_gpu_thread(
         tokenizer_path: cfg.tokenizer_path.clone(),
         include_mtp: cfg.mtp_enabled,
     };
-    let model = match EngineModel::from_dir_with_load_options(&cfg.model_dir, &load_opts) {
+    let model = match shared_backend {
+        Some(ctx) => EngineModel::from_dir_on(ctx, &cfg.model_dir, &load_opts),
+        None => EngineModel::from_dir_with_load_options(&cfg.model_dir, &load_opts),
+    };
+    let model = match model {
         Ok(m) => m,
         Err(e) => {
             let _ = ready_tx.send(Err(anyhow::Error::from(e)));
             return;
         }
     };
+    let shared_ctx = model.shared_ctx();
     let load_secs = load_start.elapsed().as_secs_f64();
 
     let warmup_start = Instant::now();
@@ -817,7 +1005,10 @@ fn run_gpu_thread(
         num_layers: model.config().text_config.num_hidden_layers,
         vocab_size: i32::try_from(model.config().text_config.vocab_size).unwrap_or(248_320),
     };
-    if ready_tx.send(Ok(info)).is_err() {
+    let wired_bytes = model
+        .wired_bytes()
+        .max(model.current_allocated_bytes() as u64);
+    if ready_tx.send(Ok((info, wired_bytes))).is_err() {
         return;
     }
 
@@ -938,12 +1129,19 @@ fn run_gpu_thread(
         }
     }
 
-    drop(active_sessions);
-    drop(pending_gens);
-    drop(state_pool);
-    drop(prefix_cache);
-    drop(model);
-    tracing::info!("qwen4-gpu actor shut down cleanly");
+    shared_ctx.with_autoreleasepool(|| {
+        drop(active_sessions);
+        drop(pending_gens);
+        drop(state_pool);
+        drop(prefix_cache);
+        drop(model);
+    });
+    metrics.set_active_states(0);
+    metrics.set_gpu_memory(shared_ctx.current_allocated_bytes(), peak_gpu_bytes);
+    tracing::info!(
+        allocated_mib = shared_ctx.current_allocated_bytes() / (1024 * 1024),
+        "qwen4-gpu actor shut down cleanly and reclaimed GPU memory"
+    );
 }
 
 fn dispatch_or_enqueue(

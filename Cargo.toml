@@ -69,7 +69,6 @@ qwen4-rs-conformance = { version = "0.5.5", path = "models/qwen4/crates/conforma
 qwen4-rs-core = { version = "0.5.5", path = "models/qwen4/crates/core" }
 qwen4-rs-engine = { version = "0.5.5", path = "models/qwen4/crates/engine" }
 qwen4-rs-reference = { version = "0.5.5", path = "models/qwen4/crates/reference" }
-qwen4-rs-server = { version = "0.5.5", path = "apps/server" }
 qwen4-rs-tokenizer = { version = "0.5.5", path = "models/qwen4/crates/tokenizer" }
 
 [profile.release]

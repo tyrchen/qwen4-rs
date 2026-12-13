@@ -9,7 +9,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
 use qwen4_rs_core::{ChatMessage, MAX_CHAT_MESSAGES, ReasoningEffort, StateId, ToolDefinition};
@@ -17,10 +17,11 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::{sync::oneshot, task};
 
-use crate::{
+use crate::qwen4::{
     AppState,
     actor::ActorCommand,
     middleware::ApiError,
+    parse_keep_alive_header,
     routes::{RequestGuard, prepare_prompt_and_guidance},
 };
 
@@ -61,8 +62,10 @@ const fn default_fork_count() -> usize {
 /// `POST /v1/state/snapshot`: prefills a prompt or message prefix once into a resident handle.
 pub(crate) async fn snapshot_state(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<SnapshotRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let keep_alive = parse_keep_alive_header(&headers);
     if req.messages.len() > MAX_CHAT_MESSAGES {
         return Err(ApiError::bad_request(format!(
             "messages length must be <= {MAX_CHAT_MESSAGES}"
@@ -81,7 +84,7 @@ pub(crate) async fn snapshot_state(
         .try_acquire_owned()
         .map_err(|_| ApiError::overloaded("server concurrency limit reached"))?;
     let cancel = Arc::new(AtomicBool::new(false));
-    let _guard = RequestGuard::new(Arc::clone(&cancel), Arc::clone(&state.metrics), permit);
+    let mut _guard = RequestGuard::new(Arc::clone(&cancel), Arc::clone(&state.metrics), permit);
 
     let cfg = state.config.load();
     let token_ids = if let Some(raw_prompt) = req.prompt {
@@ -133,9 +136,11 @@ pub(crate) async fn snapshot_state(
         )));
     }
 
+    let (actor, lease) = state.acquire_actor(keep_alive).await?;
+    _guard.attach_lease(lease);
+
     let (reply_tx, reply_rx) = oneshot::channel();
-    state
-        .actor
+    actor
         .send(ActorCommand::Snapshot {
             requested_id: req.state_id,
             token_ids,
@@ -163,9 +168,9 @@ pub(crate) async fn fork_state(
         return Err(ApiError::bad_request("count must be within 1..=16"));
     }
 
+    let (actor, _lease) = state.acquire_actor(None).await?;
     let (reply_tx, reply_rx) = oneshot::channel();
-    state
-        .actor
+    actor
         .send(ActorCommand::Fork {
             source_id: req.state_id,
             count: req.count,
@@ -184,9 +189,11 @@ pub(crate) async fn fork_state(
 
 /// `GET /v1/state`: lists all resident state handles in the LRU pool.
 pub async fn list_states(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let Some((actor, _lease)) = state.try_actor_if_loaded() else {
+        return Ok(Json(json!({ "states": [] })));
+    };
     let (reply_tx, reply_rx) = oneshot::channel();
-    state
-        .actor
+    actor
         .send(ActorCommand::ListStates { reply: reply_tx })
         .await
         .map_err(ApiError::internal)?;
@@ -202,9 +209,11 @@ pub async fn delete_state(
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let state_id = StateId::parse(raw_id).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let Some((actor, _lease)) = state.try_actor_if_loaded() else {
+        return Err(ApiError::not_found(format!("state `{state_id}` not found")));
+    };
     let (reply_tx, reply_rx) = oneshot::channel();
-    state
-        .actor
+    actor
         .send(ActorCommand::DeleteState {
             state_id: state_id.clone(),
             reply: reply_tx,

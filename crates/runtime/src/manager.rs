@@ -688,6 +688,26 @@ impl ModelManager {
         }
     }
 
+    /// Borrows a [`ModelLease`] ONLY if `model_id` is already resident in GPU memory, returning
+    /// `None` without triggering a cold load otherwise (useful for read-only inspection endpoints
+    /// such as `GET /v1/state`).
+    #[must_use]
+    pub fn try_acquire_if_ready(&self, model_id: &str) -> Option<ModelLease> {
+        let mut guard = lock_or_recover(&self.inner.slots);
+        let slot = guard.get_mut(model_id)?;
+        if slot.state != ModelState::Ready {
+            return None;
+        }
+        let instance = Arc::clone(slot.instance.as_ref()?);
+        slot.active_leases = slot.active_leases.saturating_add(1);
+        slot.last_used_at = Instant::now();
+        Some(ModelLease {
+            model_id: model_id.to_owned(),
+            instance,
+            manager: self.clone(),
+        })
+    }
+
     /// Pre-warms `model_id` into GPU memory without holding a lease afterwards.
     ///
     /// # Errors

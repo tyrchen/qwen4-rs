@@ -16,6 +16,7 @@ use std::{
 use axum::{
     Json,
     extract::State,
+    http::HeaderMap,
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
@@ -35,10 +36,11 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::{
+use crate::qwen4::{
     AppState,
     actor::{ActorCommand, GenerateCommand, TokenEvent},
     middleware::ApiError,
+    parse_keep_alive_header,
     routes::{
         MAX_CONTENT_PARTS, MAX_TOOLS, RequestGuard, ResolvedToolChoice, apply_tool_choice,
         prepare_prompt_and_guidance, unix_timestamp, validate_and_normalize_openai_role,
@@ -231,8 +233,10 @@ pub(crate) struct CreateResponseRequest {
 /// `POST /v1/responses` handler (OpenAI Responses API SSE + JSON).
 pub(crate) async fn create_response(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<CreateResponseRequest>,
 ) -> Result<Response, ApiError> {
+    let keep_alive = parse_keep_alive_header(&headers);
     let cfg = state.config.load();
     let alias = cfg
         .resolve_alias(&req.model)
@@ -298,7 +302,7 @@ pub(crate) async fn create_response(
         .try_acquire_owned()
         .map_err(|_| ApiError::overloaded("server concurrency limit reached"))?;
     let cancel = Arc::new(AtomicBool::new(false));
-    let guard = RequestGuard::new(Arc::clone(&cancel), Arc::clone(&state.metrics), permit);
+    let mut guard = RequestGuard::new(Arc::clone(&cancel), Arc::clone(&state.metrics), permit);
 
     let tool_schemas = extract_tool_param_types(&tools);
     let starts_in_thinking =
@@ -332,9 +336,11 @@ pub(crate) async fn create_response(
         None
     };
 
+    let (actor, lease) = state.acquire_actor(keep_alive).await?;
+    guard.attach_lease(lease);
+
     let (tx, rx) = mpsc::unbounded_channel();
-    state
-        .actor
+    actor
         .send(ActorCommand::Generate(Box::new(GenerateCommand {
             prompt_ids: encoded.token_ids,
             checkpoint_offsets: encoded.checkpoint_offsets,

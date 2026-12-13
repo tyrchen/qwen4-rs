@@ -20,8 +20,11 @@ use axum::{
 };
 use qwen4_rs_core::{FinishReason, ServerConfig, StateId};
 use qwen4_rs_engine::StreamGenerationStats;
-use qwen4_rs_server::{
-    AppState,
+use qwen4_rs_tokenizer::Qwen4Tokenizer;
+use secrecy::SecretString;
+use serde_json::{Value, json};
+use tensa_server::qwen4::{
+    AppState, ChatBackend,
     actor::{
         ActorCommand, ActorError, ActorHandle, EngineInfo, ForkResult, SnapshotResult,
         StateSummary, TokenEvent,
@@ -30,9 +33,6 @@ use qwen4_rs_server::{
     metrics::ServerMetrics,
     middleware,
 };
-use qwen4_rs_tokenizer::Qwen4Tokenizer;
-use secrecy::SecretString;
-use serde_json::{Value, json};
 use tokenizers::Tokenizer;
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
@@ -206,13 +206,13 @@ fn test_app(cfg: ServerConfig, reply_tokens: Vec<u32>) -> Router {
     let rate_limiter = Arc::new(ArcSwap::from_pointee(middleware::build_rate_limiter(&cfg)));
     let state = AppState {
         config: Arc::new(ArcSwap::from_pointee(cfg)),
-        actor: spawn_mock_actor(reply_tokens),
+        backend: ChatBackend::Fixed(spawn_mock_actor(reply_tokens)),
         tokenizer,
         guidance: None,
         metrics: Arc::new(ServerMetrics::new()),
         concurrency: Arc::new(Semaphore::new(4)),
         rate_limiter,
-        store: qwen4_rs_server::store::ConversationStore::open_in_memory().ok(),
+        store: tensa_server::qwen4::store::ConversationStore::open_in_memory().ok(),
     };
     build_router(state)
 }
@@ -706,7 +706,7 @@ async fn test_should_report_anthropic_stop_sequence_and_block_dns_rebinding_and_
     let (tok, _) = build_test_tokenizer();
     let dead_app = build_router(AppState {
         config: Arc::new(ArcSwap::from_pointee(ServerConfig::default())),
-        actor: dead_actor,
+        backend: ChatBackend::Fixed(dead_actor),
         tokenizer: tok,
         guidance: None,
         metrics: Arc::new(ServerMetrics::new()),
@@ -1106,7 +1106,7 @@ async fn test_should_enforce_rate_limit_and_cancel_gpu_on_client_disconnect() {
     let (tok, _) = build_test_tokenizer();
     let cancel_app = build_router(AppState {
         config: Arc::new(ArcSwap::from_pointee(ServerConfig::default())),
-        actor: slow_actor,
+        backend: ChatBackend::Fixed(slow_actor),
         tokenizer: tok,
         guidance: None,
         metrics: Arc::new(ServerMetrics::new()),
@@ -1342,7 +1342,7 @@ async fn test_should_timeout_stalled_sse_streams_and_trip_actor_cancel() {
     let metrics = Arc::new(ServerMetrics::new());
     let state = AppState {
         config: Arc::new(ArcSwap::from_pointee(cfg.clone())),
-        actor,
+        backend: ChatBackend::Fixed(actor),
         tokenizer: tok,
         guidance: None,
         metrics,
@@ -1543,7 +1543,7 @@ async fn test_should_forward_share_to_prefix_cache_flag_on_snapshot() {
     let cfg = ServerConfig::default();
     let state = AppState {
         config: Arc::new(ArcSwap::from_pointee(cfg.clone())),
-        actor,
+        backend: ChatBackend::Fixed(actor),
         tokenizer: tok,
         guidance: None,
         metrics: Arc::new(ServerMetrics::new()),

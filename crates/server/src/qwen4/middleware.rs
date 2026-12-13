@@ -17,7 +17,7 @@ use governor::{
 use qwen4_rs_core::ServerConfig;
 use serde_json::json;
 
-use crate::{
+use super::{
     AppState,
     actor::{ActorError, ActorErrorKind},
 };
@@ -113,6 +113,17 @@ impl ApiError {
         Self {
             status: StatusCode::TOO_MANY_REQUESTS,
             kind: "rate_limit_error",
+            message: msg.into(),
+            retry_after_secs: Some(retry_after_secs.max(1)),
+        }
+    }
+
+    /// `503 Service Unavailable` (e.g. GPU memory budget temporarily full).
+    #[must_use]
+    pub fn service_unavailable(msg: impl Into<String>, retry_after_secs: u64) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            kind: "service_unavailable_error",
             message: msg.into(),
             retry_after_secs: Some(retry_after_secs.max(1)),
         }

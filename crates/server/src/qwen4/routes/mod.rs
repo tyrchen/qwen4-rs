@@ -24,9 +24,10 @@ use axum::{
 use qwen4_rs_core::{ChatMessage, ReasoningEffort, ResponseConstraint, ToolDefinition, VERSION};
 use qwen4_rs_tokenizer::{EncodedChatPrompt, GuidanceFactory, GuidanceMatcher, Qwen4Tokenizer};
 use serde_json::json;
+use tensa_runtime::ModelLease;
 use tokio::{sync::OwnedSemaphorePermit, task};
 
-use crate::{AppState, metrics::ServerMetrics, middleware::ApiError};
+use super::{AppState, metrics::ServerMetrics, middleware::ApiError};
 
 /// Stable fingerprint string reported in OpenAI responses for client cache / telemetry parity.
 pub(crate) fn system_fingerprint() -> String {
@@ -277,6 +278,7 @@ pub struct RequestGuard {
     cancel: Arc<AtomicBool>,
     metrics: Arc<ServerMetrics>,
     _permit: OwnedSemaphorePermit,
+    lease: Option<ModelLease>,
 }
 
 impl RequestGuard {
@@ -292,7 +294,14 @@ impl RequestGuard {
             cancel,
             metrics,
             _permit: permit,
+            lease: None,
         }
+    }
+
+    /// Attaches a [`ModelLease`] so the backing model stays resident in GPU memory for the full
+    /// lifetime of this request or SSE stream.
+    pub fn attach_lease(&mut self, lease: Option<ModelLease>) {
+        self.lease = lease;
     }
 
     /// Signals cancellation explicitly (e.g. on stop-sequence match).
@@ -311,7 +320,7 @@ impl Drop for RequestGuard {
 /// `GET /health` readiness endpoint reporting live GPU actor status, hardware, NAX, and loaded
 /// model info (`clade:REV-57` N4: returns `503 Service Unavailable` if the actor thread exited).
 pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
-    if !state.actor.is_alive() {
+    if !state.is_healthy() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
@@ -321,16 +330,19 @@ pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
             })),
         );
     }
-    let info = state.actor.info();
     let cfg = state.config.load();
     let mut aliases: Vec<&str> = cfg.aliases.keys().map(String::as_str).collect();
     aliases.sort_unstable();
+    let engine_info = state
+        .try_actor_if_loaded()
+        .map(|(handle, _lease)| handle.info().clone());
     (
         StatusCode::OK,
         Json(json!({
             "status": "ok",
             "version": VERSION,
-            "engine": info,
+            "loaded": engine_info.is_some(),
+            "engine": engine_info,
             "models": aliases,
         })),
     )

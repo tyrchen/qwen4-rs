@@ -39,7 +39,7 @@ tensa-serve: web-build
 	@cargo run --release -p tensa-cli -- serve
 
 build-cli: web-build
-	@cargo build --release -p qwen4-rs-cli --bin qwen4
+	@cargo build --release -p tensa-cli --bin tensa
 
 install: web-build
 	@cargo install --path apps/cli --locked
@@ -47,26 +47,26 @@ install: web-build
 package-release: build-cli
 	@VERSION=$$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1); \
 	TARGET_DIR=$$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])"); \
-	BIN="$$TARGET_DIR/release/qwen4"; \
-	if [ ! -f "$$BIN" ]; then echo "qwen4 binary not found at $$BIN" >&2; exit 1; fi; \
-	PKG="qwen4-v$$VERSION-aarch64-apple-darwin"; \
+	BIN="$$TARGET_DIR/release/tensa"; \
+	if [ ! -f "$$BIN" ]; then echo "tensa binary not found at $$BIN" >&2; exit 1; fi; \
+	PKG="tensa-v$$VERSION-aarch64-apple-darwin"; \
 	STAGE="$$TARGET_DIR/release-dist/$$PKG"; \
 	rm -rf "$$STAGE" "$$TARGET_DIR/release-dist/$$PKG.tar.gz" "$$TARGET_DIR/release-dist/$$PKG.tar.gz.sha256"; \
 	mkdir -p "$$STAGE"; \
-	cp "$$BIN" "$$STAGE/qwen4"; \
+	cp "$$BIN" "$$STAGE/tensa"; \
 	cp README.md README.zh-CN.md LICENSE.md "$$STAGE/"; \
-	chmod +x "$$STAGE/qwen4"; \
+	chmod +x "$$STAGE/tensa"; \
 	tar -C "$$TARGET_DIR/release-dist" -czf "$$TARGET_DIR/release-dist/$$PKG.tar.gz" "$$PKG"; \
 	(cd "$$TARGET_DIR/release-dist" && shasum -a 256 "$$PKG.tar.gz" > "$$PKG.tar.gz.sha256"); \
 	ls -lh "$$BIN" "$$TARGET_DIR/release-dist/$$PKG.tar.gz" "$$TARGET_DIR/release-dist/$$PKG.tar.gz.sha256"
 
-serve:
-	@cargo run --release -p qwen4-rs-server -- \
+serve: web-build
+	@cargo run --release -p tensa-cli -- serve \
 		$(if $(CONFIG),--config $(CONFIG),) \
-		$(if $(MODEL_DIR),--model-dir $(MODEL_DIR),) \
+		$(if $(MODEL_DIR),--qwen4-model-dir $(MODEL_DIR),) \
 		$(if $(TOKENIZER),--tokenizer $(TOKENIZER),) \
-		$(if $(LISTEN),--listen $(LISTEN),) \
-		$(if $(WEB_DIR),--web-dir $(WEB_DIR),)
+		$(if $(LISTEN),--bind $(LISTEN),) \
+		$(if $(WEB_DIR),--studio-dir $(WEB_DIR),)
 
 CUDA_SESSION ?= q4cuda
 CUDA_ARCH ?= sm_89
