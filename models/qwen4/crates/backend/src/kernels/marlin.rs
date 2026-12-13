@@ -581,8 +581,9 @@ impl<B: Backend> MarlinKernels<B> {
         batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))
     }
 
-    /// Step 2 of Dynamic Marlin MoE: persistent `4 * sm_count` CTA grid executing paired
-    /// `gate_up_swiglu` over compacted non-empty tasks (`BN_OUT=32`, zero empty blocks).
+    /// Step 2 of Dynamic Marlin MoE: persistent `8 * sm_count` 2-warp CTA grid executing paired
+    /// `gate_up_swiglu` over compacted non-empty tasks (`BN_OUT=16`, 3-stage `cp.async`, zero empty
+    /// blocks).
     ///
     /// # Errors
     ///
@@ -600,9 +601,9 @@ impl<B: Backend> MarlinKernels<B> {
         let max_tasks = (params.s as usize)
             .saturating_mul(params.top_k as usize)
             .min(MARLIN_MOE_MAX_TASKS);
-        let n_blocks = (params.i as usize).div_ceil(32);
+        let n_blocks = (params.i as usize).div_ceil(16);
         let max_work = max_tasks.saturating_mul(n_blocks);
-        let persistent = (self.sm_count as usize).saturating_mul(4);
+        let persistent = (self.sm_count as usize).saturating_mul(8);
         let grid_x = max_work.min(persistent).max(1);
         let mp = MarlinMoeParams {
             s: params.s,
@@ -621,11 +622,11 @@ impl<B: Backend> MarlinKernels<B> {
         batch.set_buffer(5, gu_marlin.sb_marlin)?;
         batch.set_buffer(6, inter_out)?;
         batch.set_bytes(7, &mp)?;
-        batch.dispatch_threadgroups((grid_x, 1, 1), (32, 4, 1))
+        batch.dispatch_threadgroups((grid_x, 1, 1), (32, 2, 1))
     }
 
-    /// Step 3 of Dynamic Marlin MoE: persistent `4 * sm_count` CTA grid executing weighted
-    /// `down_proj` over compacted non-empty tasks (`BN=64`, zero empty blocks).
+    /// Step 3 of Dynamic Marlin MoE: persistent `8 * sm_count` 2-warp CTA grid executing weighted
+    /// `down_proj` over compacted non-empty tasks (`BN=32`, 3-stage `cp.async`, zero empty blocks).
     ///
     /// # Errors
     ///
@@ -644,9 +645,9 @@ impl<B: Backend> MarlinKernels<B> {
         let max_tasks = (params.s as usize)
             .saturating_mul(params.top_k as usize)
             .min(MARLIN_MOE_MAX_TASKS);
-        let n_blocks = (params.d as usize).div_ceil(64);
+        let n_blocks = (params.d as usize).div_ceil(32);
         let max_work = max_tasks.saturating_mul(n_blocks);
-        let persistent = (self.sm_count as usize).saturating_mul(4);
+        let persistent = (self.sm_count as usize).saturating_mul(8);
         let grid_x = max_work.min(persistent).max(1);
         let mp = MarlinMoeParams {
             s: params.s,
@@ -666,6 +667,6 @@ impl<B: Backend> MarlinKernels<B> {
         batch.set_buffer(6, down_marlin.sb_marlin)?;
         batch.set_buffer(7, expert_out)?;
         batch.set_bytes(8, &mp)?;
-        batch.dispatch_threadgroups((grid_x, 1, 1), (32, 4, 1))
+        batch.dispatch_threadgroups((grid_x, 1, 1), (32, 2, 1))
     }
 }
