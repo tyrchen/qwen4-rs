@@ -52,6 +52,12 @@ impl AuTimePitch {
         })
     }
 
+    /// Returns `true` when neither time-stretching nor pitch shifting is active.
+    #[must_use]
+    pub const fn is_passthrough(&self) -> bool {
+        self.passthrough
+    }
+
     /// Pushes mono `f32` PCM samples and returns resampled output.
     ///
     /// # Errors
