@@ -23,6 +23,15 @@ struct QuantParams {
     uint G;  // group size (64 or 128)
 };
 
+// Extended parameter block for SM80+ continuous-batching Tensor Core QMM with optional Split-K.
+struct QuantSplitParams {
+    uint M;
+    uint N;
+    uint K;
+    uint G;
+    uint split_k;
+};
+
 // log2(G) for the power-of-two group size (Metal: ctz(p.G)).
 __device__ __forceinline__ uint group_shift(uint g) { return static_cast<uint>(__ffs(static_cast<int>(g)) - 1); }
 
@@ -490,6 +499,41 @@ __device__ __forceinline__ void dequant_16_bf16_u4x2(
             q4_f32x2_to_bf16x2(fmaf(float((p.y >> 16) & 0xfu), sc, bi), fmaf(float((p.y >> 20) & 0xfu), sc, bi)),
             q4_f32x2_to_bf16x2(fmaf(float((p.y >> 24) & 0xfu), sc, bi), fmaf(float(p.y >> 28), sc, bi))
         );
+    } else if constexpr (BITS == 6) {
+        // 16 x 6-bit = 96 bits = 3 contiguous 32-bit words (k_idx is a multiple of 16, so
+        // (k_idx >> 2) * 3 is a multiple of 12 bytes -> 4-byte aligned!).
+        const uint* p = reinterpret_cast<const uint*>(w_row + (k_idx >> 2) * 3u);
+        const uint w0 = __ldg(p);
+        const uint w1 = __ldg(p + 1);
+        const uint w2 = __ldg(p + 2);
+        const float q0 = float(w0 & 0x3fu);
+        const float q1 = float((w0 >> 6) & 0x3fu);
+        const float q2 = float((w0 >> 12) & 0x3fu);
+        const float q3 = float((w0 >> 18) & 0x3fu);
+        const float q4 = float((w0 >> 24) & 0x3fu);
+        const float q5 = float(((w0 >> 30) | (w1 << 2)) & 0x3fu);
+        const float q6 = float((w1 >> 4) & 0x3fu);
+        const float q7 = float((w1 >> 10) & 0x3fu);
+        const float q8 = float((w1 >> 16) & 0x3fu);
+        const float q9 = float((w1 >> 22) & 0x3fu);
+        const float q10 = float(((w1 >> 28) | (w2 << 4)) & 0x3fu);
+        const float q11 = float((w2 >> 2) & 0x3fu);
+        const float q12 = float((w2 >> 8) & 0x3fu);
+        const float q13 = float((w2 >> 14) & 0x3fu);
+        const float q14 = float((w2 >> 20) & 0x3fu);
+        const float q15 = float((w2 >> 26) & 0x3fu);
+        out0 = make_uint4(
+            q4_f32x2_to_bf16x2(fmaf(q0, sc, bi), fmaf(q1, sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(q2, sc, bi), fmaf(q3, sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(q4, sc, bi), fmaf(q5, sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(q6, sc, bi), fmaf(q7, sc, bi))
+        );
+        out1 = make_uint4(
+            q4_f32x2_to_bf16x2(fmaf(q8, sc, bi), fmaf(q9, sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(q10, sc, bi), fmaf(q11, sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(q12, sc, bi), fmaf(q13, sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(q14, sc, bi), fmaf(q15, sc, bi))
+        );
     } else {
         out0 = dequant_8_bf16_u4<BITS>(w_row, k_idx, sc, bi);
         out1 = dequant_8_bf16_u4<BITS>(w_row, k_idx + 8u, sc, bi);
@@ -800,6 +844,269 @@ __device__ __forceinline__ void qmm_tiled_sm80_impl(
 }
 #endif  // __CUDA_ARCH__ >= 800
 
+// 4. SM80+ Continuous-Batching Tensor Core QMM (`BM in {16, 32}, BN = 16, BK = 128`, 4 warps =
+//    128 threads, 2-stage double-buffered SMEM, 100% 128B/96B/64B coalesced weight loads, 4-warp
+//    intra-CTA K-reduction, plus optional deterministic cross-CTA Split-K on `tgid.z`).
+//    Covers every dense projection at `5 <= M <= 32, N > 32` — from narrow `hc.down` (N=260,
+//    split_k=8 -> 136 blocks) through `gdn.out_proj` (N=2048) to `gdn.in_proj` (N=12352) and
+//    6-bit `lm_head` (N=151936).
+template <int BITS, uint BM>
+__device__ __forceinline__ void qmm_tc_cb_impl(
+    const bfloat* __restrict__ x,
+    const uchar* __restrict__ w_q,
+    const bfloat* __restrict__ scales,
+    const bfloat* __restrict__ biases,
+    bfloat* __restrict__ y,
+    float* __restrict__ partial,
+    uint* __restrict__ done,
+    const QuantSplitParams& p,
+    uint3 tgid
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr uint BN = 16u;
+    constexpr uint BK = 128u;
+    constexpr uint M_TILES = BM / 16u;
+    __shared__ uint4 sA[2][4][BM * 4];  // BM=16: 8 KiB, BM=32: 16 KiB
+    __shared__ uint4 sB[2][4][BN * 4];  // 8 KiB
+    __shared__ uint s_is_last;
+
+    const uint m_block = tgid.y * BM;
+    const uint n_block = tgid.x * BN;
+    if (m_block >= p.M || n_block >= p.N) {
+        return;
+    }
+
+    const uint K = p.K;
+    const uint split_k = p.split_k;
+    const uint g_shift = group_shift(p.G);
+    const uint n_groups = K >> g_shift;
+    const size_t row_stride_bytes = (static_cast<size_t>(K) * static_cast<size_t>(BITS)) >> 3;
+    const bool x_aligned16 = ((K & 7u) == 0u) && ((reinterpret_cast<size_t>(x) & 15u) == 0u);
+    const bool y_aligned4 = ((p.N & 1u) == 0u) && ((reinterpret_cast<size_t>(y) & 3u) == 0u);
+
+    const uint lane = thread_index_in_simdgroup();
+    const uint sg_id = simdgroup_index_in_threadgroup();
+    const uint tid = sg_id * 32u + lane;
+
+    // 128 threads -> 16 rows x 8 threads/row (16 weights = 2 uint4 per thread).
+    // 8 consecutive lanes read 128B (8b) / 96B (6b) / 64B (4b) contiguously per row.
+    const uint b_row = tid >> 3;         // 0..15
+    const uint b_k8 = tid & 7u;          // 0..7
+    const uint k_chunk = b_k8 >> 1;      // 0..3 (which warp's 32-K slice)
+    const uint b_half = b_k8 & 1u;       // 0..1
+    const uint c4_0 = b_half << 1;       // 0 or 2
+    const uint c4_1 = c4_0 + 1u;         // 1 or 3
+
+    const uint gn_b = n_block + b_row;
+    const bool b_valid = gn_b < p.N;
+    const uchar* b_wr = b_valid ? w_q + static_cast<size_t>(gn_b) * row_stride_bytes : w_q;
+    const bfloat* b_sr = b_valid ? scales + static_cast<size_t>(gn_b) * static_cast<size_t>(n_groups) : scales;
+    const bfloat* b_br = b_valid ? biases + static_cast<size_t>(gn_b) * static_cast<size_t>(n_groups) : biases;
+
+    const uint total_k_tiles = (K + BK - 1u) / BK;
+    const uint tiles_per_split = (total_k_tiles + split_k - 1u) / split_k;
+    const uint kt_start = tgid.z * tiles_per_split;
+    const uint kt_end = min(total_k_tiles, kt_start + tiles_per_split);
+
+    const uint mat = lane >> 3;
+    const uint lane8 = lane & 7u;
+    const uint a_row_off = lane8 + ((mat & 1u) << 3);
+    const uint a_c4_off = mat >> 1;
+    const uint b_row_off = lane8 + ((mat >> 1) << 3);
+    const uint b_c4_off = mat & 1u;
+
+    float c[M_TILES][2][4];
+#pragma unroll
+    for (uint mi = 0u; mi < M_TILES; ++mi) {
+#pragma unroll
+        for (uint ni = 0u; ni < 2u; ++ni) {
+            c[mi][ni][0] = 0.0f;
+            c[mi][ni][1] = 0.0f;
+            c[mi][ni][2] = 0.0f;
+            c[mi][ni][3] = 0.0f;
+        }
+    }
+
+    auto load_stage = [&](uint stage, uint kt) {
+        const uint k_base = kt * BK;
+        const uint gk = k_base + (b_k8 << 4);
+#pragma unroll
+        for (uint mi = 0u; mi < M_TILES; ++mi) {
+            const uint ar = mi * 16u + b_row;
+            load_a_u4_checked(
+                sA[stage][k_chunk] + qmm_swizzle_c4(ar, c4_0),
+                x, m_block + ar, gk, p.M, K, x_aligned16
+            );
+            load_a_u4_checked(
+                sA[stage][k_chunk] + qmm_swizzle_c4(ar, c4_1),
+                x, m_block + ar, gk + 8u, p.M, K, x_aligned16
+            );
+        }
+        if (b_valid && gk < K) {
+            const uint g_idx = gk >> g_shift;
+            const float sc = q4q::ldg_bf16(b_sr + g_idx);
+            const float bi = q4q::ldg_bf16(b_br + g_idx);
+            uint4 q0, q1;
+            dequant_16_bf16_u4x2<BITS>(b_wr, gk, sc, bi, q0, q1);
+            sB[stage][k_chunk][qmm_swizzle_c4(b_row, c4_0)] = q0;
+            sB[stage][k_chunk][qmm_swizzle_c4(b_row, c4_1)] = q1;
+        } else {
+            sB[stage][k_chunk][qmm_swizzle_c4(b_row, c4_0)] = make_uint4(0u, 0u, 0u, 0u);
+            sB[stage][k_chunk][qmm_swizzle_c4(b_row, c4_1)] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+
+    if (kt_start < kt_end) {
+        load_stage(0u, kt_start);
+        threadgroup_barrier_all();
+
+        for (uint kt = kt_start; kt < kt_end; ++kt) {
+            const uint cur = (kt - kt_start) & 1u;
+            const uint nxt = cur ^ 1u;
+
+            uint b0[4], b1[4];
+            q4_ldmatrix_x4(b0, sB[cur][sg_id] + qmm_swizzle_c4(b_row_off, b_c4_off));
+            q4_ldmatrix_x4(b1, sB[cur][sg_id] + qmm_swizzle_c4(b_row_off, 2u + b_c4_off));
+            const uint b0_lo[2] = {b0[0], b0[1]};
+            const uint b0_hi[2] = {b0[2], b0[3]};
+            const uint b1_lo[2] = {b1[0], b1[1]};
+            const uint b1_hi[2] = {b1[2], b1[3]};
+
+            uint a0[M_TILES][4], a1[M_TILES][4];
+#pragma unroll
+            for (uint mi = 0u; mi < M_TILES; ++mi) {
+                q4_ldmatrix_x4(a0[mi], sA[cur][sg_id] + qmm_swizzle_c4(mi * 16u + a_row_off, a_c4_off));
+                q4_ldmatrix_x4(a1[mi], sA[cur][sg_id] + qmm_swizzle_c4(mi * 16u + a_row_off, 2u + a_c4_off));
+            }
+
+#pragma unroll
+            for (uint mi = 0u; mi < M_TILES; ++mi) {
+                q4_mma_m16n8k16_bf16(c[mi][0], a0[mi], b0_lo, c[mi][0]);
+                q4_mma_m16n8k16_bf16(c[mi][1], a0[mi], b0_hi, c[mi][1]);
+                q4_mma_m16n8k16_bf16(c[mi][0], a1[mi], b1_lo, c[mi][0]);
+                q4_mma_m16n8k16_bf16(c[mi][1], a1[mi], b1_hi, c[mi][1]);
+            }
+
+            if (kt + 1u < kt_end) {
+                load_stage(nxt, kt + 1u);
+            }
+            threadgroup_barrier_all();
+        }
+    }
+
+    // Intra-CTA 4-warp K-reduction reusing sA (8 KiB for BM=16, 16 KiB for BM=32).
+    float* smem_red = reinterpret_cast<float*>(sA);
+    const uint gid = lane >> 2;
+    const uint tid4 = lane & 3u;
+    constexpr uint ELEMS = BM * BN;
+    const uint warp_base = sg_id * ELEMS;
+#pragma unroll
+    for (uint mi = 0u; mi < M_TILES; ++mi) {
+        const uint r0 = mi * 16u + gid;
+        const uint r1 = r0 + 8u;
+#pragma unroll
+        for (uint ni = 0u; ni < 2u; ++ni) {
+            const uint col = ni * 8u + tid4 * 2u;
+            smem_red[warp_base + r0 * BN + col] = c[mi][ni][0];
+            smem_red[warp_base + r0 * BN + col + 1u] = c[mi][ni][1];
+            smem_red[warp_base + r1 * BN + col] = c[mi][ni][2];
+            smem_red[warp_base + r1 * BN + col + 1u] = c[mi][ni][3];
+        }
+    }
+    threadgroup_barrier_all();
+
+    auto store_pair = [&](uint r, uint col, float v0, float v1) {
+        const uint gm = m_block + r;
+        const uint gn = n_block + col;
+        if (gm < p.M) {
+            if (gn + 1u < p.N) {
+                const uint packed = q4_f32x2_to_bf16x2(v0, v1);
+                bfloat* dst = y + static_cast<size_t>(gm) * static_cast<size_t>(p.N) + gn;
+                if (y_aligned4) {
+                    *reinterpret_cast<uint*>(dst) = packed;
+                } else {
+                    dst[0].bits = static_cast<ushort>(packed & 0xffffu);
+                    dst[1].bits = static_cast<ushort>(packed >> 16);
+                }
+            } else if (gn < p.N) {
+                y[static_cast<size_t>(gm) * static_cast<size_t>(p.N) + gn] = bfloat(v0);
+            }
+        }
+    };
+
+    if (split_k == 1u) {
+#pragma unroll
+        for (uint mi = 0u; mi < M_TILES; ++mi) {
+            const uint idx = mi * 256u + tid * 2u;
+            const uint r = idx >> 4;
+            const uint col = idx & 15u;
+            const float v0 = (smem_red[idx] + smem_red[ELEMS + idx]) +
+                             (smem_red[2u * ELEMS + idx] + smem_red[3u * ELEMS + idx]);
+            const float v1 = (smem_red[idx + 1u] + smem_red[ELEMS + idx + 1u]) +
+                             (smem_red[2u * ELEMS + idx + 1u] + smem_red[3u * ELEMS + idx + 1u]);
+            store_pair(r, col, v0, v1);
+        }
+        return;
+    }
+
+    const uint grid_x = (p.N + BN - 1u) / BN;
+    const uint tile_id = tgid.y * grid_x + tgid.x;
+    const size_t split_base = (static_cast<size_t>(tile_id) * static_cast<size_t>(split_k) + static_cast<size_t>(tgid.z)) *
+                              static_cast<size_t>(ELEMS);
+#pragma unroll
+    for (uint mi = 0u; mi < M_TILES; ++mi) {
+        const uint idx = mi * 256u + tid * 2u;
+        const float v0 = (smem_red[idx] + smem_red[ELEMS + idx]) +
+                         (smem_red[2u * ELEMS + idx] + smem_red[3u * ELEMS + idx]);
+        const float v1 = (smem_red[idx + 1u] + smem_red[ELEMS + idx + 1u]) +
+                         (smem_red[2u * ELEMS + idx + 1u] + smem_red[3u * ELEMS + idx + 1u]);
+        partial[split_base + idx] = v0;
+        partial[split_base + idx + 1u] = v1;
+    }
+    threadgroup_barrier_all();
+    __threadfence();
+
+    if (tid == 0u) {
+        const uint prev = atomicAdd(done + tile_id, 1u);
+        const uint last = (prev == split_k - 1u) ? 1u : 0u;
+        s_is_last = last;
+        if (last != 0u) {
+            done[tile_id] = 0u;
+        }
+    }
+    threadgroup_barrier_all();
+
+    if (s_is_last != 0u) {
+        const size_t tile_base = static_cast<size_t>(tile_id) * static_cast<size_t>(split_k) * static_cast<size_t>(ELEMS);
+#pragma unroll
+        for (uint mi = 0u; mi < M_TILES; ++mi) {
+            const uint idx = mi * 256u + tid * 2u;
+            const uint r = idx >> 4;
+            const uint col = idx & 15u;
+            float sum0 = 0.0f;
+            float sum1 = 0.0f;
+            for (uint sp = 0u; sp < split_k; ++sp) {
+                const size_t off = tile_base + static_cast<size_t>(sp) * static_cast<size_t>(ELEMS) + idx;
+                sum0 += q4q::q4_ldcg_f32(partial + off);
+                sum1 += q4q::q4_ldcg_f32(partial + off + 1u);
+            }
+            store_pair(r, col, sum0, sum1);
+        }
+    }
+#else
+    (void)partial;
+    (void)done;
+    const QuantParams qp{p.M, p.N, p.K, p.G};
+    if (tgid.z == 0u && tgid.y == 0u) {
+        const uint lane = thread_index_in_simdgroup();
+        const uint sg_id = simdgroup_index_in_threadgroup();
+        for (uint r = sg_id; r < 16u; r += 4u) {
+            qmm_small_m_impl<BITS>(x, w_q, scales, biases, y, qp, lane, tgid.x * 16u + r);
+        }
+    }
+#endif
+}
+
 template <int BITS>
 __device__ __forceinline__ void qmm_tiled_impl(const bfloat* __restrict__ x, const uchar* __restrict__ w_q,
                                                const bfloat* __restrict__ scales, const bfloat* __restrict__ biases,
@@ -982,6 +1289,22 @@ __device__ __forceinline__ void qmm_tiled_impl(const bfloat* __restrict__ x, con
     Q4_KERNEL_BOUNDS(128, 6) qmm_tiled_##BITS##b(QMV_AFFINE_ARGS) {                                \
         qmv_detail::qmm_tiled_impl<BITS>(x, w_q, scales, biases, y, p,                             \
                                          threadgroup_position_in_grid());                          \
+    }                                                                                              \
+    Q4_KERNEL_BOUNDS(128, 8) qmm_tc16_##BITS##b(                                                   \
+        Q4_GRID_PARAM, const bfloat *__restrict__ x, const uchar *__restrict__ w_q,                \
+        const bfloat *__restrict__ scales, const bfloat *__restrict__ biases,                      \
+        bfloat *__restrict__ y, float *__restrict__ partial, uint *__restrict__ done,              \
+        const qmv_detail::QuantSplitParams p) {                                                    \
+        qmv_detail::qmm_tc_cb_impl<BITS, 16u>(x, w_q, scales, biases, y, partial, done, p,         \
+                                              threadgroup_position_in_grid());                     \
+    }                                                                                              \
+    Q4_KERNEL_BOUNDS(128, 6) qmm_tc32_##BITS##b(                                                   \
+        Q4_GRID_PARAM, const bfloat *__restrict__ x, const uchar *__restrict__ w_q,                \
+        const bfloat *__restrict__ scales, const bfloat *__restrict__ biases,                      \
+        bfloat *__restrict__ y, float *__restrict__ partial, uint *__restrict__ done,              \
+        const qmv_detail::QuantSplitParams p) {                                                    \
+        qmv_detail::qmm_tc_cb_impl<BITS, 32u>(x, w_q, scales, biases, y, partial, done, p,         \
+                                              threadgroup_position_in_grid());                     \
     }
 
 QMV_AFFINE_DEFINE_KERNELS(8)

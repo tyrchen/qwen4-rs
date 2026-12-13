@@ -217,7 +217,7 @@ impl<B: Backend> Scratch<B> {
         } else {
             256
         };
-        let moe_offsets_bytes = ((cfg.num_experts as usize) + 1) * 4;
+        let moe_offsets_bytes = ((cfg.num_experts as usize) * 2 + 2) * 4;
         let moe_slots_bytes = (s * (cfg.num_experts_per_tok as usize) * 4).max(256);
 
         // Compute exact worst-case size across Persistent + max(Overlay A..G).

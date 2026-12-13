@@ -43,12 +43,19 @@ pub struct LaunchTuning {
     /// Maximum output width `N` for `qmm_splitk_small_m` (`0` disables; `512` on wide CUDA GPUs
     /// covers `hc.down` N=260 and `shared_gate` N=1 across all `M >= 5`).
     pub splitk_small_m_max_n: u32,
-    /// Output rows per threadgroup for `moe_grouped_gate_up_swiglu_4b` (`64` on Metal NAX, `4` on
+    /// Output rows per threadgroup for `moe_grouped_gate_up_swiglu_4b` (`64` on Metal NAX, `8` on
     /// CUDA register-resident warp-per-row grouped MoE).
     pub grouped_moe_gate_up_bn: u32,
-    /// Output rows per threadgroup for `moe_grouped_down_4b` (`64` on Metal NAX, `8` on CUDA
+    /// Output rows per threadgroup for `moe_grouped_down_4b` (`64` on Metal NAX, `32` on CUDA
     /// register-resident half-warp-per-row grouped MoE).
     pub grouped_moe_down_bn: u32,
+    /// Use compact active-expert list (`expert_offsets[E+1..]`) and `grid.z = min(E, S*top_k)` in
+    /// `moe_grouped_prefill_4b` (`true` on CUDA, `false` on Metal).
+    pub grouped_moe_compact_experts: bool,
+    /// Use SM80+ BF16 Tensor Core `qmm_tc16`/`qmm_tc32` (`BN=16, BK=128`, 2-stage SMEM, optional
+    /// Split-K) for continuous batching `5 <= M <= 32, N > 32` (`true` on SM80+ CUDA, `false` on
+    /// Metal).
+    pub tc_cb_qmm: bool,
 }
 
 /// Output rows each SIMD group computes in Qwen4's warp-per-rows decode kernels.
@@ -129,6 +136,8 @@ mod metal_impl {
             splitk_small_m_max_n: 0,
             grouped_moe_gate_up_bn: 64,
             grouped_moe_down_bn: 64,
+            grouped_moe_compact_experts: false,
+            tc_cb_qmm: false,
         }
     }
 
@@ -231,9 +240,11 @@ mod cuda_impl {
                 tiled_qmm_min_m: 5,
                 tiled_qmm_min_n: 4096,
                 small_m_nr: 1,
-                splitk_small_m_max_n: 512,
-                grouped_moe_gate_up_bn: 4,
-                grouped_moe_down_bn: 8,
+                splitk_small_m_max_n: 32,
+                grouped_moe_gate_up_bn: 8,
+                grouped_moe_down_bn: 32,
+                grouped_moe_compact_experts: true,
+                tc_cb_qmm: self.compute_capability().0 >= 8,
             }
         }
     }

@@ -8,7 +8,8 @@
 //!   them)
 
 use tensa_core::{
-    Backend, BackendError, DeviceView, KernelEncoder, KernelLibrary, QuantView, Result,
+    Backend, BackendError, DeviceBuffer, DeviceView, KernelEncoder, KernelLibrary, Placement,
+    QuantView, Result,
 };
 
 use crate::qwen4_backend::LaunchTuning;
@@ -21,6 +22,32 @@ struct QuantParams {
     n: u32,
     k: u32,
     g: u32,
+}
+
+/// Extended uniform parameter block for SM80+ continuous-batching Tensor Core QMM.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct QuantSplitParams {
+    m: u32,
+    n: u32,
+    k: u32,
+    g: u32,
+    split_k: u32,
+}
+
+/// Maximum number of `(tile_id, split)` FP32 accumulators backed by `tc_partial`
+/// (`1024 * 32 * 16 * 4 = 2 MiB`).
+const TC_SPLIT_K_MAX_TILE_SPLITS: usize = 1024;
+/// Maximum number of output tiles tracked by `tc_done` (`N <= 2048` -> `<= 128` tiles of 16 cols).
+const TC_SPLIT_K_MAX_TILES: usize = 128;
+
+/// SM80+ continuous-batching Tensor Core QMM kernels and Split-K reduction workspace.
+#[derive(Debug)]
+struct TcCbKernels<B: Backend> {
+    k16: [B::Kernel; 4],
+    k32: [B::Kernel; 4],
+    partial: B::Buffer,
+    done: B::Buffer,
 }
 
 /// Kernels for every affine quantized matmul regime (`3/4/6/8-bit`).
@@ -37,8 +64,11 @@ pub(crate) struct QuantKernels<B: Backend> {
     /// [`LaunchTuning::qmv_split_k_warps`] is above 1.
     split_k: Option<[[B::Kernel; 4]; 4]>,
     /// General Split-K kernel for `M >= 5` on ultra-narrow `N <= splitk_small_m_max_n` shapes
-    /// (e.g. `hc.down` N=260, `shared_gate` N=1 on wide CUDA GPUs).
+    /// (e.g. `hc.up` N=20, `shared_gate` N=1 on wide CUDA GPUs).
     split_k_small_m: Option<[B::Kernel; 4]>,
+    /// SM80+ continuous-batching Tensor Core QMM (`BM=16` for `5 <= M <= 16`, `BM=32` for
+    /// `17 <= M <= 32`, `BN=16`, `BK=128`, 2-stage SMEM, optional Split-K).
+    tc_cb: Option<TcCbKernels<B>>,
     tuning: LaunchTuning,
 }
 
@@ -48,7 +78,7 @@ impl<B: Backend> QuantKernels<B> {
     /// # Errors
     ///
     /// Propagates [`BackendError::Pipeline`] if any kernel is absent.
-    pub(crate) fn load(lib: &B::Library, tuning: LaunchTuning) -> Result<Self> {
+    pub(crate) fn load(dev: &B, lib: &B::Library, tuning: LaunchTuning) -> Result<Self> {
         let load4 = |prefix: &str| -> Result<[B::Kernel; 4]> {
             Ok([
                 lib.kernel(&format!("{prefix}_8b"))?,
@@ -56,6 +86,23 @@ impl<B: Backend> QuantKernels<B> {
                 lib.kernel(&format!("{prefix}_4b"))?,
                 lib.kernel(&format!("{prefix}_3b"))?,
             ])
+        };
+        let tc_cb = if tuning.tc_cb_qmm {
+            let k16 = load4("qmm_tc16")?;
+            let k32 = load4("qmm_tc32")?;
+            let partial = dev.alloc_zeroed_buffer(
+                TC_SPLIT_K_MAX_TILE_SPLITS * 32 * 16 * 4,
+                Placement::Device,
+            )?;
+            let done = dev.alloc_zeroed_buffer(TC_SPLIT_K_MAX_TILES * 4, Placement::Device)?;
+            Some(TcCbKernels {
+                k16,
+                k32,
+                partial,
+                done,
+            })
+        } else {
+            None
         };
         Ok(Self {
             qmv: load4("qmv_affine")?,
@@ -80,6 +127,7 @@ impl<B: Backend> QuantKernels<B> {
             } else {
                 None
             },
+            tc_cb,
             tuning,
         })
     }
@@ -235,6 +283,62 @@ impl<B: Backend> QuantKernels<B> {
             batch.set_kernel(&kernels[slot])?;
             Self::bind(batch, x, w, y, &params)?;
             batch.dispatch_threadgroups((w.out_dim as usize, 1, 1), (32, split as usize, 1))?;
+            return Ok(());
+        }
+        if (5..=32).contains(&m)
+            && w.out_dim > self.tuning.splitk_small_m_max_n
+            && let Some(tc) = &self.tc_cb
+        {
+            let (bm, pipe) = if m <= 16 {
+                (16_usize, &tc.k16[slot])
+            } else {
+                (32_usize, &tc.k32[slot])
+            };
+            let tg_x = (w.out_dim as usize).div_ceil(16);
+            let tg_y = (m as usize).div_ceil(bm);
+            let total_tiles = tg_x.saturating_mul(tg_y);
+            let k_tiles = (w.in_dim as usize).div_ceil(128);
+            // Enable deterministic Split-K only when the grid is narrower than 2 waves on wide
+            // GPUs and never for concurrent `N == 2048, K == 2048` PLE pairs.
+            let allow_split_k = total_tiles <= TC_SPLIT_K_MAX_TILES
+                && (w.out_dim < 2048 || (w.out_dim == 2048 && w.in_dim >= 4096));
+            let split_k = if allow_split_k && k_tiles >= 8 {
+                let target_blocks = 256_usize;
+                let desired = target_blocks.div_ceil(total_tiles.max(1));
+                let max_by_k = k_tiles / 4;
+                let max_by_buf = TC_SPLIT_K_MAX_TILE_SPLITS / total_tiles.max(1);
+                let raw = desired.min(max_by_k).min(max_by_buf).min(16);
+                if raw >= 16 {
+                    16_u32
+                } else if raw >= 8 {
+                    8_u32
+                } else if raw >= 4 {
+                    4_u32
+                } else if raw >= 2 {
+                    2_u32
+                } else {
+                    1_u32
+                }
+            } else {
+                1_u32
+            };
+            let sp = QuantSplitParams {
+                m,
+                n: w.out_dim,
+                k: w.in_dim,
+                g: w.group_size,
+                split_k,
+            };
+            batch.set_kernel(pipe)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, w.w_q)?;
+            batch.set_buffer(2, w.scales)?;
+            batch.set_buffer(3, w.biases)?;
+            batch.set_buffer(4, y)?;
+            batch.set_buffer(5, tc.partial.view())?;
+            batch.set_buffer(6, tc.done.view())?;
+            batch.set_bytes(7, &sp)?;
+            batch.dispatch_threadgroups((tg_x, tg_y, split_k as usize), (32, 4, 1))?;
             return Ok(());
         }
         let prefer_small_m_narrow = (5..=32).contains(&m)
