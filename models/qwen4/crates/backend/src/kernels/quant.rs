@@ -232,7 +232,7 @@ impl<B: Backend> QuantKernels<B> {
                 .checked_mul(4)
                 .ok_or_else(overflow_err)?;
             batch.dispatch_threads((32, grid_y, 1), (32, 4, 1))?;
-        } else if m <= 8 {
+        } else if m < self.tuning.tiled_qmm_min_m && m <= 8 {
             let (pipe, nr) = match m {
                 2 => (&self.qmm_m2[slot], 4_usize),
                 3 => (&self.qmm_m3[slot], 4_usize),

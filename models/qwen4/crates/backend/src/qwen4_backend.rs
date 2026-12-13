@@ -27,6 +27,13 @@ pub struct LaunchTuning {
     pub fuse_moe_shared_down: bool,
     /// Use multi-block argmax over large vocabularies (`S <= 16`).
     pub multiblock_argmax: bool,
+    /// Minimum batch/sequence length `S` where `encode_moe_block` switches from direct per-slot
+    /// MoE kernels to expert-grouped sorted prefill MoE (`8` on Metal NAX, `64` on CUDA where
+    /// direct MoE is much faster for `batch = 1..=32` continuous batching).
+    pub grouped_moe_min_s: u32,
+    /// Minimum row count `M` where `qmv_or_qmm` switches from warp-per-row `qmm_small_m` to
+    /// hardware matrix-unit `qmm_tiled` (`9` on Metal, `5` on CUDA SM80+ Tensor Cores).
+    pub tiled_qmm_min_m: u32,
 }
 
 /// Output rows each SIMD group computes in Qwen4's warp-per-rows decode kernels.
@@ -100,6 +107,8 @@ mod metal_impl {
             fuse_moe_router_topk: false,
             fuse_moe_shared_down: false,
             multiblock_argmax: false,
+            grouped_moe_min_s: 8,
+            tiled_qmm_min_m: 9,
         }
     }
 
@@ -198,6 +207,8 @@ mod cuda_impl {
                 fuse_moe_router_topk: true,
                 fuse_moe_shared_down: true,
                 multiblock_argmax: true,
+                grouped_moe_min_s: 64,
+                tiled_qmm_min_m: 5,
             }
         }
     }

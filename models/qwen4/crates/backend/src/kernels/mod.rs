@@ -1208,6 +1208,13 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.dispatch_threads((32, params.s as usize, 1), (32, tg_y, 1))
     }
 
+    /// Whether `encode_moe_block` should dispatch expert-grouped sorted prefill MoE for sequence
+    /// length `s` on this backend.
+    #[must_use]
+    pub const fn prefer_grouped_moe(&self, s: u32) -> bool {
+        s >= self.quant.tuning().grouped_moe_min_s
+    }
+
     /// Whether the fused MoE `router + top-k softmax` kernel supports this shape.
     #[must_use]
     pub const fn can_fuse_moe_router_topk(&self, params: MoeParams) -> bool {

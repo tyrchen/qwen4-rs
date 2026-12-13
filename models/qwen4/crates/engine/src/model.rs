@@ -4477,7 +4477,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
     if !use_fused_shared {
         pipes.qmv_or_qmm(batch, sh_act_v, mlp.shared_down.as_view(), sh_out_v, s)?;
     }
-    if s >= 8 && scratch.max_s >= 8 {
+    if pipes.prefer_grouped_moe(s) && scratch.max_s >= 4 {
         let expert_offsets_v = a.view(scratch.moe_expert_offsets)?;
         let sorted_slots_v = a.view(scratch.moe_sorted_slots)?;
         let expert_out_v = a.view(scratch.moe_expert_out)?;
