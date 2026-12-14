@@ -322,7 +322,14 @@ fn test_should_match_sequential_fused_gdn_across_1write_verify_and_sparse_replay
                 if target_depth.iter().any(|&td| td == s_i + 1) {
                     let mut cpy = ctx.begin_batch()?;
                     for i in 0..b_u {
-                        cpy.copy_buffer(ref_rec[i].view(), probe_rec_copies[i].view(), st_bytes)?;
+                        pipes.copy_bf16_slice(
+                            &mut cpy,
+                            ref_rec[i].view(),
+                            probe_rec_copies[i].view(),
+                            0,
+                            0,
+                            (st_bytes / 2) as u32,
+                        )?;
                     }
                     cpy.commit_and_wait()?;
                     let pdescs: Vec<GdnSlotDesc> = (0..b_u)

@@ -458,7 +458,7 @@ fn test_should_match_cpu_reference_on_p0_unified_tc_combine_and_router()
         moe_p,
     )?;
     batch.barrier()?;
-    pipes.moe_marlin_gate_up_swiglu_4b(
+    pipes.moe_marlin_gate_up_f32_4b(
         &mut batch,
         x_buf.view(),
         sorted_slots.view(),
