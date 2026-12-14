@@ -952,7 +952,8 @@ impl<B: Backend> MarlinKernels<B> {
         batch.set_bytes(8, &small_dn_p)?;
         batch.dispatch_threadgroups((small_dn_grid, 1, 1), (32, 4, 1))?;
 
-        // Stage B2: 4-warp 3-stage cp.async TC MMA Down + L2-hot FP32 atomicAdd (`m_cnt >= 3`, BN=64).
+        // Stage B2: 4-warp 3-stage cp.async TC MMA Down + L2-hot FP32 atomicAdd (`m_cnt >= 3`,
+        // BN=64).
         let tc_dn_blocks = (params.d as usize).div_ceil(64);
         let tc_dn_grid = max_tasks
             .saturating_mul(tc_dn_blocks)

@@ -348,7 +348,8 @@ impl<B: Backend> Copy for PendingInject<'_, B> {}
 pub struct BatchedMtpSlotOutcome {
     /// Emitted tokens in order (`emitted[..count as usize]`).
     pub emitted: [u32; 3],
-    /// Number of emitted tokens (`1` on reject / stop boundary, `2` on 1 accept, `3` on 2 accepts).
+    /// Number of emitted tokens (`1` on reject / stop boundary, `2` on 1 accept, `3` on 2
+    /// accepts).
     pub count: u8,
     /// Number of draft tokens proposed in this cycle (`1` for K=1, `2` for K=2).
     pub drafted: u8,
@@ -1017,8 +1018,7 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
                 });
 
         let requested_gdn_dtype = if opts.gdn_state_dtype.is_fp16()
-            || std::env::var("TENSA_GDN_STATE_DTYPE")
-                .is_ok_and(|v| v.eq_ignore_ascii_case("fp16"))
+            || std::env::var("TENSA_GDN_STATE_DTYPE").is_ok_and(|v| v.eq_ignore_ascii_case("fp16"))
         {
             GdnStateDtype::Fp16
         } else {
@@ -2108,9 +2108,7 @@ impl<B: Backend> Qwen4Model<B> {
 
             let mut batch = self.ctx.begin_concurrent_batch(false)?;
             Self::register_indirect_caches(&mut batch, caches, Some(mtp_ws))?;
-            let gather_slots_v = mtp_ws
-                .slot_table
-                .slice(mtp_ws.last_h_gather_off, b * 16)?;
+            let gather_slots_v = mtp_ws.slot_table.slice(mtp_ws.last_h_gather_off, b * 16)?;
             self.pipes.mtp_gather_bf16_rows_batched(
                 &mut batch,
                 gather_slots_v,
@@ -2754,9 +2752,7 @@ impl<B: Backend> Qwen4Model<B> {
         {
             let mut batch = self.ctx.begin_concurrent_batch(false)?;
             Self::register_indirect_mtp_qsa(&mut batch, caches, mtp_ws)?;
-            let scatter_slots_v = mtp_ws
-                .slot_table
-                .slice(mtp_ws.last_h_scatter_off, b * 16)?;
+            let scatter_slots_v = mtp_ws.slot_table.slice(mtp_ws.last_h_scatter_off, b * 16)?;
             self.pipes.mtp_scatter_bf16_rows_batched(
                 &mut batch,
                 mtp_ws.verify_h_out.view(),
@@ -3046,9 +3042,9 @@ impl<B: Backend> Qwen4Model<B> {
 
     /// Runs ONE lossless Single-Graph `K = 2` Batched MTP speculative decode cycle across `B`
     /// concurrent greedy sequences (`B >= 2`, up to `3` tokens emitted per slot):
-    /// 1. **Unified Graph (`Draft1(B) -> Draft2(B) -> Verify(3B)`)**: zero intermediate sync;
-    ///    reads each GDN `rec_state` ONCE via `gdn_step_norm_gated_verify3_batched` and writes
-    ///    post-tok0 in-place, post-draft1 to `spec1`, post-draft2 to `spec2`.
+    /// 1. **Unified Graph (`Draft1(B) -> Draft2(B) -> Verify(3B)`)**: zero intermediate sync; reads
+    ///    each GDN `rec_state` ONCE via `gdn_step_norm_gated_verify3_batched` and writes post-tok0
+    ///    in-place, post-draft1 to `spec1`, post-draft2 to `spec2`.
     /// 2. **3-Way O(1) Pointer-Swap Commit**: swaps `spec2` (2 accepts), `spec1` (1 accept), or
     ///    keeps in-place (0 accepts), then runs fixed-shape MTP `Prime1`/`Prime2` + `last_h` copy.
     ///
@@ -3378,9 +3374,7 @@ impl<B: Backend> Qwen4Model<B> {
 
             let mut batch = self.ctx.begin_concurrent_batch(false)?;
             Self::register_indirect_caches_k2(&mut batch, caches, mtp_ws)?;
-            let gather_slots_v = mtp_ws
-                .slot_table
-                .slice(mtp_ws.last_h_gather_off, b * 16)?;
+            let gather_slots_v = mtp_ws.slot_table.slice(mtp_ws.last_h_gather_off, b * 16)?;
             self.pipes.mtp_gather_bf16_rows_batched(
                 &mut batch,
                 gather_slots_v,
@@ -3640,7 +3634,8 @@ impl<B: Backend> Qwen4Model<B> {
                             let pv = st_v.subslice(goff, b * GDN_SLOT_DESC_BYTES)?;
                             self.pipes.gdn_pre_gbeta_batched(
                                 &mut batch,
-                                in_proj_v.subslice(seg * b * in_stride_bytes, b * in_stride_bytes)?,
+                                in_proj_v
+                                    .subslice(seg * b * in_stride_bytes, b * in_stride_bytes)?,
                                 pv,
                                 gdn.conv_w.view(),
                                 gdn.a_log.view(),
@@ -3649,7 +3644,8 @@ impl<B: Backend> Qwen4Model<B> {
                                 k_v.subslice(seg * b * gdn_qk_row_bytes, b * gdn_qk_row_bytes)?,
                                 v_v.subslice(seg * b * gdn_v_row_bytes, b * gdn_v_row_bytes)?,
                                 g_v.subslice(seg * b * gdn_hv_f32_bytes, b * gdn_hv_f32_bytes)?,
-                                beta_v.subslice(seg * b * gdn_hv_f32_bytes, b * gdn_hv_f32_bytes)?,
+                                beta_v
+                                    .subslice(seg * b * gdn_hv_f32_bytes, b * gdn_hv_f32_bytes)?,
                                 gdn_p,
                             )?;
                             batch.barrier()?;
@@ -4090,9 +4086,7 @@ impl<B: Backend> Qwen4Model<B> {
         {
             let mut batch = self.ctx.begin_concurrent_batch(false)?;
             Self::register_indirect_mtp_qsa_k2(&mut batch, caches, mtp_ws)?;
-            let scatter_slots_v = mtp_ws
-                .slot_table
-                .slice(mtp_ws.last_h_scatter_off, b * 16)?;
+            let scatter_slots_v = mtp_ws.slot_table.slice(mtp_ws.last_h_scatter_off, b * 16)?;
             self.pipes.mtp_scatter_bf16_rows_batched(
                 &mut batch,
                 mtp_ws.verify_h_out.view(),
@@ -4205,7 +4199,10 @@ impl<B: Backend> Qwen4Model<B> {
             let p_len = u32::try_from(p.len()).map_err(|_| {
                 EngineError::InvalidInput("prompt length exceeds u32::MAX".to_owned())
             })?;
-            let need = cache.processed_tokens.saturating_add(p_len).saturating_add(8);
+            let need = cache
+                .processed_tokens
+                .saturating_add(p_len)
+                .saturating_add(8);
             cache.ensure_capacity(&self.ctx, &self.pipes, tc, need)?;
             max_ctx_needed = max_ctx_needed.max(cache.max_ctx);
             if self.mtp.is_some() && cache.mtp_layer.is_none() {
@@ -4488,8 +4485,13 @@ impl<B: Backend> Qwen4Model<B> {
             match &layer.mixer {
                 Mixer::Gdn(gdn) => {
                     let in_stride_bytes = (gdn.in_proj.out_dim() as usize) * 2;
-                    gdn.in_proj
-                        .encode_matmul(&self.pipes, &mut batch, mixed_v, in_proj_v, total_s)?;
+                    gdn.in_proj.encode_matmul(
+                        &self.pipes,
+                        &mut batch,
+                        mixed_v,
+                        in_proj_v,
+                        total_s,
+                    )?;
                     batch.barrier()?;
                     // Stage 1: concurrent per-prompt `gdn_pre_gbeta`
                     for (pi, cache) in caches.iter().enumerate() {
@@ -4573,7 +4575,8 @@ impl<B: Backend> Qwen4Model<B> {
                                 k_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
                                 v_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
                                 g_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
-                                beta_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                                beta_v
+                                    .subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
                                 recurrent_state.view(),
                                 gdn_y_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
                                 recurrent_state.view(),
@@ -4586,7 +4589,8 @@ impl<B: Backend> Qwen4Model<B> {
                                 k_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
                                 v_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
                                 g_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
-                                beta_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                                beta_v
+                                    .subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
                                 recurrent_state.view(),
                                 gdn_y_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
                                 recurrent_state.view(),
@@ -4617,14 +4621,24 @@ impl<B: Backend> Qwen4Model<B> {
                         },
                     )?;
                     batch.barrier()?;
-                    gdn.out_proj
-                        .encode_matmul(&self.pipes, &mut batch, attn_gated_v, block_out_v, total_s)?;
+                    gdn.out_proj.encode_matmul(
+                        &self.pipes,
+                        &mut batch,
+                        attn_gated_v,
+                        block_out_v,
+                        total_s,
+                    )?;
                     batch.barrier()?;
                 }
                 Mixer::Qsa(qsa) => {
                     let in_stride_bytes = (qsa.in_proj.out_dim() as usize) * 2;
-                    qsa.in_proj
-                        .encode_matmul(&self.pipes, &mut batch, mixed_v, in_proj_v, total_s)?;
+                    qsa.in_proj.encode_matmul(
+                        &self.pipes,
+                        &mut batch,
+                        mixed_v,
+                        in_proj_v,
+                        total_s,
+                    )?;
                     batch.barrier()?;
                     // Concurrent per-prompt QSA indexer update + QK RoPE KV write + dense SDPA
                     for (pi, cache) in caches.iter_mut().enumerate() {
@@ -4676,7 +4690,8 @@ impl<B: Backend> Qwen4Model<B> {
                             q_v.subslice(off * qsa_q_row_bytes, len_u * qsa_q_row_bytes)?,
                             k_cache.view(),
                             v_cache.view(),
-                            attn_gated_v.subslice(off * qsa_q_row_bytes, len_u * qsa_q_row_bytes)?,
+                            attn_gated_v
+                                .subslice(off * qsa_q_row_bytes, len_u * qsa_q_row_bytes)?,
                             QsaParams {
                                 s: len,
                                 hq: tc.num_attention_heads,
@@ -4696,8 +4711,13 @@ impl<B: Backend> Qwen4Model<B> {
                         *offset = new_off;
                     }
                     batch.barrier()?;
-                    qsa.o_proj
-                        .encode_matmul(&self.pipes, &mut batch, attn_gated_v, block_out_v, total_s)?;
+                    qsa.o_proj.encode_matmul(
+                        &self.pipes,
+                        &mut batch,
+                        attn_gated_v,
+                        block_out_v,
+                        total_s,
+                    )?;
                     batch.barrier()?;
                 }
             }
@@ -4748,8 +4768,13 @@ impl<B: Backend> Qwen4Model<B> {
             emit_inject: 0,
         };
         if pending_is_f32 {
-            self.pipes
-                .hc_inject_add_f32(&mut batch, h_view, moe_accum_v, pending_inj, final_mix_p)?;
+            self.pipes.hc_inject_add_f32(
+                &mut batch,
+                h_view,
+                moe_accum_v,
+                pending_inj,
+                final_mix_p,
+            )?;
         } else {
             self.pipes
                 .hc_inject_add(&mut batch, h_view, block_out_v, pending_inj, final_mix_p)?;
@@ -4786,8 +4811,14 @@ impl<B: Backend> Qwen4Model<B> {
             )?;
             if self.mtp.is_some() {
                 let lh = self.ctx.alloc_buffer(hc_d_bytes, Placement::Device)?;
-                self.pipes
-                    .copy_bf16_slice(&mut batch, h_view, lh.view(), last_row * hc_d, 0, hc_d)?;
+                self.pipes.copy_bf16_slice(
+                    &mut batch,
+                    h_view,
+                    lh.view(),
+                    last_row * hc_d,
+                    0,
+                    hc_d,
+                )?;
                 cache.last_h = Some(lh);
             }
             cache.processed_tokens = cache.processed_tokens.saturating_add(lens[pi]);
@@ -4837,7 +4868,8 @@ impl<B: Backend> Qwen4Model<B> {
                 {
                     let off = offsets[pi];
                     let prefix_len = len - 1;
-                    let h_prefix = hs.slice(off * hc_d_bytes, (prefix_len as usize) * hc_d_bytes)?;
+                    let h_prefix =
+                        hs.slice(off * hc_d_bytes, (prefix_len as usize) * hc_d_bytes)?;
                     let ids_shift = ids_buf.slice((off + 1) * 4, (prefix_len as usize) * 4)?;
                     mtp.encode_step(
                         &mut batch,
@@ -9071,7 +9103,15 @@ pub(crate) fn encode_hc_block<'a, B: Backend>(
     }
     match pending {
         Some(PendingInject::Bf16(px, pinj)) => {
-            pipes.hc_inject_and_norm(batch, h_view, px, pinj, hc.hc_norm.view(), normed_v, norm_p)?;
+            pipes.hc_inject_and_norm(
+                batch,
+                h_view,
+                px,
+                pinj,
+                hc.hc_norm.view(),
+                normed_v,
+                norm_p,
+            )?;
         }
         Some(PendingInject::F32(px_f32, pinj)) => {
             pipes.hc_inject_and_norm_f32(

@@ -133,7 +133,11 @@ fn main() -> Result<()> {
     let use_mtp = args.iter().any(|a| a == "--mtp");
     let mtp_k: usize = args
         .windows(2)
-        .find_map(|w| (w[0] == "--mtp-k").then(|| w[1].parse::<usize>().ok()).flatten())
+        .find_map(|w| {
+            (w[0] == "--mtp-k")
+                .then(|| w[1].parse::<usize>().ok())
+                .flatten()
+        })
         .unwrap_or(1)
         .clamp(1, 2);
     let gdn_fp16 = args.iter().any(|a| a == "--gdn-fp16");
@@ -202,7 +206,8 @@ fn main() -> Result<()> {
 
     println!("\n========================================================================");
     println!(
-        " {} Continuous Batching Benchmark | device={} | dense_bits={} | gdn={:?} | load={:.2}s | steps={}",
+        " {} Continuous Batching Benchmark | device={} | dense_bits={} | gdn={:?} | load={:.2}s | \
+         steps={}",
         DefaultBackend::NAME,
         model.device_name(),
         dense_bits,
@@ -236,7 +241,8 @@ fn main() -> Result<()> {
             .filter(|&(i, &tok)| refs[i].first().copied() != Some(tok))
             .count();
         println!(
-            " packed_prefill (B={}, total_toks={}) | {pf_ms:.2} ms ({:.2} ms/prompt) | first_tok={}",
+            " packed_prefill (B={}, total_toks={}) | {pf_ms:.2} ms ({:.2} ms/prompt) | \
+             first_tok={}",
             slices.len(),
             slices.iter().map(|s| s.len()).sum::<usize>(),
             pf_ms / (slices.len() as f64),
@@ -445,7 +451,11 @@ fn main() -> Result<()> {
             let decoded = tokenizer.decode(h0, true).unwrap_or_default();
             println!(
                 "   [sample slot 0]: {}",
-                decoded.chars().take(240).collect::<String>().replace('\n', "\\n")
+                decoded
+                    .chars()
+                    .take(240)
+                    .collect::<String>()
+                    .replace('\n', "\\n")
             );
         }
         if do_profile && b == max_b && b >= 2 {

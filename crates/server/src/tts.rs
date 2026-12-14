@@ -765,17 +765,16 @@ async fn handle_audio_speech(
                 }
                 _ => Some(preset.instruct.to_owned()),
             };
-        } else if let Ok(vname) = VoiceName::parse(voice_id) {
-            if let Ok(Ok(Ok((vp, default_inst)))) = tokio::task::spawn_blocking(move || {
+        } else if let Ok(vname) = VoiceName::parse(voice_id)
+            && let Ok(Ok(Ok((vp, default_inst)))) = tokio::task::spawn_blocking(move || {
                 VoiceStore::open(VoiceStore::default_dir())
                     .map(|store| store.load_for_synthesis(&vname))
             })
             .await
-            {
-                voice_prompt = vp;
-                if resolved_instruct.is_none() {
-                    resolved_instruct = default_inst;
-                }
+        {
+            voice_prompt = vp;
+            if resolved_instruct.is_none() {
+                resolved_instruct = default_inst;
             }
         }
     }
@@ -973,7 +972,13 @@ async fn handle_get_voice(AxumPath(raw_name): AxumPath<String>) -> Response {
     };
     match tokio::task::spawn_blocking(move || {
         VoiceStore::open(VoiceStore::default_dir())
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "voice_store_error", e.to_string()))
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "voice_store_error",
+                    e.to_string(),
+                )
+            })
             .and_then(|store| {
                 store
                     .get(&name)
@@ -1019,11 +1024,21 @@ async fn handle_get_voice_audio(
     };
     match tokio::task::spawn_blocking(move || {
         VoiceStore::open(VoiceStore::default_dir())
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "voice_store_error", e.to_string()))
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "voice_store_error",
+                    e.to_string(),
+                )
+            })
             .and_then(|store| {
-                store
-                    .read_audio_bytes(&name, kind)
-                    .map_err(|e| (StatusCode::NOT_FOUND, "voice_audio_not_found", e.to_string()))
+                store.read_audio_bytes(&name, kind).map_err(|e| {
+                    (
+                        StatusCode::NOT_FOUND,
+                        "voice_audio_not_found",
+                        e.to_string(),
+                    )
+                })
             })
     })
     .await
@@ -1157,7 +1172,13 @@ async fn handle_create_dataset(Json(req): Json<CreateDatasetRequest>) -> Respons
     match run_dataset_blocking(move |store| {
         store
             .create(name, description, seed_default_prompts)
-            .map_err(|err| (StatusCode::BAD_REQUEST, "dataset_create_failed", err.to_string()))
+            .map_err(|err| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "dataset_create_failed",
+                    err.to_string(),
+                )
+            })
     })
     .await
     {
@@ -1277,7 +1298,13 @@ async fn handle_update_dataset_clip(
     match run_dataset_blocking(move |store| {
         store
             .update_clip(&name, &clip_id, text, style)
-            .map_err(|err| (StatusCode::BAD_REQUEST, "update_clip_failed", err.to_string()))
+            .map_err(|err| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "update_clip_failed",
+                    err.to_string(),
+                )
+            })
     })
     .await
     {
@@ -1333,9 +1360,13 @@ async fn handle_get_dataset_clip_audio(
         Err(err) => return api_error(StatusCode::BAD_REQUEST, "invalid_clip_id", err.to_string()),
     };
     match run_dataset_blocking(move |store| {
-        store
-            .read_clip_audio(&name, &clip_id)
-            .map_err(|err| (StatusCode::NOT_FOUND, "clip_audio_not_found", err.to_string()))
+        store.read_clip_audio(&name, &clip_id).map_err(|err| {
+            (
+                StatusCode::NOT_FOUND,
+                "clip_audio_not_found",
+                err.to_string(),
+            )
+        })
     })
     .await
     {
@@ -1372,7 +1403,9 @@ async fn handle_save_dataset_clip_audio(
                 "audioWavBase64 must not be empty".to_owned(),
             ));
         }
-        let payload = trimmed.split_once(',').map_or(trimmed, |(_, rhs)| rhs.trim());
+        let payload = trimmed
+            .split_once(',')
+            .map_or(trimmed, |(_, rhs)| rhs.trim());
         let wav_bytes = BASE64.decode(payload).map_err(|_| {
             (
                 StatusCode::BAD_REQUEST,
@@ -1383,7 +1416,13 @@ async fn handle_save_dataset_clip_audio(
         let store = open_dataset_store_sync()?;
         store
             .save_clip_audio(&name, &clip_id, &wav_bytes)
-            .map_err(|err| (StatusCode::BAD_REQUEST, "save_clip_audio_failed", err.to_string()))
+            .map_err(|err| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "save_clip_audio_failed",
+                    err.to_string(),
+                )
+            })
     })
     .await
     {
@@ -1438,9 +1477,13 @@ async fn handle_export_dataset(AxumPath(raw_name): AxumPath<String>) -> Response
         }
     };
     match run_dataset_blocking(move |store| {
-        store
-            .export_voxcpm2(&name)
-            .map_err(|err| (StatusCode::BAD_REQUEST, "dataset_export_failed", err.to_string()))
+        store.export_voxcpm2(&name).map_err(|err| {
+            (
+                StatusCode::BAD_REQUEST,
+                "dataset_export_failed",
+                err.to_string(),
+            )
+        })
     })
     .await
     {
@@ -1706,19 +1749,20 @@ async fn handle_save_voice(Json(req): Json<SaveVoiceRequest>) -> Response {
         }
     };
     match tokio::task::spawn_blocking(move || {
-        let decode_opt = |raw: Option<&str>| -> Result<Option<Vec<u8>>, (StatusCode, &'static str, String)> {
-            let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-                return Ok(None);
+        let decode_opt =
+            |raw: Option<&str>| -> Result<Option<Vec<u8>>, (StatusCode, &'static str, String)> {
+                let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Ok(None);
+                };
+                let payload = s.split_once(',').map_or(s, |(_, rhs)| rhs.trim());
+                BASE64.decode(payload).map(Some).map_err(|_| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "invalid_base64",
+                        "failed to decode base64 audio payload".to_owned(),
+                    )
+                })
             };
-            let payload = s.split_once(',').map_or(s, |(_, rhs)| rhs.trim());
-            BASE64.decode(payload).map(Some).map_err(|_| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    "invalid_base64",
-                    "failed to decode base64 audio payload".to_owned(),
-                )
-            })
-        };
         let ref_wav_bytes = decode_opt(req.ref_audio_base64.as_deref())?;
         let prompt_wav_bytes = decode_opt(req.prompt_audio_base64.as_deref())?;
         let store = VoiceStore::open(VoiceStore::default_dir()).map_err(|err| {
@@ -1738,7 +1782,13 @@ async fn handle_save_voice(Json(req): Json<SaveVoiceRequest>) -> Response {
                 prompt_text: req.prompt_text,
                 trim_silence_vad: req.trim_silence_vad,
             })
-            .map_err(|err| (StatusCode::BAD_REQUEST, "voice_save_failed", err.to_string()))
+            .map_err(|err| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "voice_save_failed",
+                    err.to_string(),
+                )
+            })
     })
     .await
     {

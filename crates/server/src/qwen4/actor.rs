@@ -1141,16 +1141,17 @@ fn run_gpu_thread(
                         sc.is_greedy() && !sc.has_penalties()
                     }
             };
-            let shares_prefix_with_other = |idx: usize, queue: &VecDeque<GenerateCommand>| -> bool {
-                let p = &queue[idx].prompt_ids;
-                if p.len() < MIN_AUTO_PREFIX_HIT {
-                    return false;
-                }
-                let head = &p[..MIN_AUTO_PREFIX_HIT];
-                queue.iter().enumerate().any(|(j, other)| {
-                    j != idx && other.prompt_ids.get(..MIN_AUTO_PREFIX_HIT) == Some(head)
-                })
-            };
+            let shares_prefix_with_other =
+                |idx: usize, queue: &VecDeque<GenerateCommand>| -> bool {
+                    let p = &queue[idx].prompt_ids;
+                    if p.len() < MIN_AUTO_PREFIX_HIT {
+                        return false;
+                    }
+                    let head = &p[..MIN_AUTO_PREFIX_HIT];
+                    queue.iter().enumerate().any(|(j, other)| {
+                        j != idx && other.prompt_ids.get(..MIN_AUTO_PREFIX_HIT) == Some(head)
+                    })
+                };
 
             let mut pack_count = 0_usize;
             let mut pack_tokens = 0_usize;
@@ -1207,8 +1208,8 @@ fn run_gpu_thread(
                 }
                 if alloc_ok && batch_reqs.len() >= 2 {
                     let max_ctx = batch_caches.iter().map(|c| c.max_ctx).max().unwrap_or(4096);
-                    let init_b = u32::try_from(max_active_sessions.max(batch_reqs.len()))
-                        .unwrap_or(16);
+                    let init_b =
+                        u32::try_from(max_active_sessions.max(batch_reqs.len())).unwrap_or(16);
                     let ws_opt = match batched_ws.as_mut() {
                         Some(ws) => Ok(ws),
                         None => model
@@ -1225,10 +1226,8 @@ fn run_gpu_thread(
                             {
                                 Ok(first_toks) => {
                                     let ttft_secs = prefill_t0.elapsed().as_secs_f64();
-                                    for ((req, cache), first_tok) in batch_reqs
-                                        .into_iter()
-                                        .zip(batch_caches)
-                                        .zip(first_toks)
+                                    for ((req, cache), first_tok) in
+                                        batch_reqs.into_iter().zip(batch_caches).zip(first_toks)
                                     {
                                         let (header_cp, pregen_cp) = classify_checkpoints(
                                             req.prompt_ids.len(),
@@ -1294,9 +1293,9 @@ fn run_gpu_thread(
                                     let msg = e.to_string();
                                     for req in batch_reqs {
                                         metrics.record_failure();
-                                        let _ = req
-                                            .tx
-                                            .send(TokenEvent::Error(ActorError::internal(msg.clone())));
+                                        let _ = req.tx.send(TokenEvent::Error(
+                                            ActorError::internal(msg.clone()),
+                                        ));
                                     }
                                 }
                             }

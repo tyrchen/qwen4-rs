@@ -458,10 +458,7 @@ pub async fn get_artifact(
         Ok(f) => f,
         Err(err) => return error_response(RuntimeError::Io(err)),
     };
-    let content_len = file
-        .metadata()
-        .await
-        .map_or(meta.size_bytes, |m| m.len());
+    let content_len = file.metadata().await.map_or(meta.size_bytes, |m| m.len());
     let byte_stream = stream::try_unfold(file, |mut f| async move {
         let mut buf = vec![0_u8; 64 * 1024];
         let n = f.read(&mut buf).await?;
