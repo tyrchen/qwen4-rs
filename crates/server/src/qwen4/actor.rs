@@ -992,7 +992,12 @@ fn run_gpu_thread(
         .unwrap_or_else(|| default_prefix_cache_tokens(working_set_bytes));
     let state_token_budget = prefix_token_budget.max(262_144);
     let base_active_sessions = if caps.is_wide_gpu {
-        let wide_floor = if working_set_bytes >= 36 * 1024 * 1024 * 1024 {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let wide_floor = if (model.gdn_state_dtype().is_fp16()
+            || cfg.dense_bits != qwen4_rs_core::DenseBits::Native
+            || working_set_bytes >= 60 * GIB)
+            && working_set_bytes >= 36 * GIB
+        {
             32
         } else {
             16
@@ -1119,7 +1124,7 @@ fn run_gpu_thread(
             && active_sessions.len() + 2 <= max_active_sessions
             && pending_gens.len() >= 2
         {
-            const PACKED_PREFILL_MAX_TOKENS: usize = 512;
+            const PACKED_PREFILL_MAX_TOKENS: usize = 1024;
             const PACKED_PREFILL_MAX_PROMPTS: usize = 32;
             let remaining_slots = max_active_sessions
                 .saturating_sub(active_sessions.len())

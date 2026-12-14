@@ -428,6 +428,7 @@ pub struct BatchedDecodeWorkspace<B: Backend> {
 /// Lazily allocated GPU workspace for Single-Graph `K = 2` Batched MTP (`Draft1(B) -> Draft2(B) ->
 /// Verify(3B)` with 3-way O(1) pointer swap on CUDA SM80+).
 struct BatchedMtpK2Workspace<B: Backend> {
+    cap: u32,
     verify_scratch: Scratch<B>,
     draft_h_in: B::Buffer,
     draft_h1_out: B::Buffer,
@@ -2819,13 +2820,19 @@ impl<B: Backend> Qwen4Model<B> {
         })
     }
 
-    /// Lazily allocates `ws.mtp_k2` sized for `ws.max_batch` concurrent K=2 MTP slots.
-    fn ensure_batched_mtp_k2_workspace(&self, ws: &mut BatchedDecodeWorkspace<B>) -> Result<()> {
-        if ws.mtp_k2.is_some() {
+    /// Lazily allocates `ws.mtp_k2` sized for `min_b.max(8).min(ws.max_batch)` concurrent K=2 MTP
+    /// slots (avoiding multi-GiB over-allocation when `ws.max_batch` is 32/64 while `K=2` only
+    /// runs for small batches `B <= 8`).
+    fn ensure_batched_mtp_k2_workspace(
+        &self,
+        ws: &mut BatchedDecodeWorkspace<B>,
+        min_b: u32,
+    ) -> Result<()> {
+        if ws.mtp_k2.as_ref().is_some_and(|m| m.cap >= min_b) {
             return Ok(());
         }
         let tc = &self.config.text_config;
-        let cap = ws.max_batch;
+        let cap = min_b.max(8).min(ws.max_batch);
         let cap_usize = cap as usize;
         let two_cap_usize = cap_usize.saturating_mul(2);
         let three_cap = cap.saturating_mul(3);
@@ -3001,6 +3008,7 @@ impl<B: Backend> Qwen4Model<B> {
         let dummy_mtp_qsa = ModelCache::new_qsa_layer(&*self.ctx, tc, 4)?;
         let slot_table = self.ctx.alloc_buffer(cursor.max(64), Placement::Host)?;
         ws.mtp_k2 = Some(BatchedMtpK2Workspace {
+            cap,
             verify_scratch,
             draft_h_in,
             draft_h1_out,
@@ -3089,7 +3097,7 @@ impl<B: Backend> Qwen4Model<B> {
             max_ctx_needed = max_ctx_needed.max(cache.max_ctx);
         }
         self.ensure_batched_workspace(ws, b_u32, max_ctx_needed)?;
-        self.ensure_batched_mtp_k2_workspace(ws)?;
+        self.ensure_batched_mtp_k2_workspace(ws, b_u32)?;
 
         let Some(mtp_ws) = ws.mtp_k2.as_mut() else {
             return Err(EngineError::InvalidInput(
