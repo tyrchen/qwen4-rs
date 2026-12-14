@@ -509,12 +509,18 @@ impl CapabilityPlugin for AceMusicPlugin {
 
     fn register(&self, ctx: &mut PluginContext<'_>) -> Result<Option<PluginRegistration>, String> {
         let Some(dir) = self.model_dir.clone().or_else(|| {
-            let home = PathBuf::from(std::env::var_os("HOME")?);
-            let candidates = [
-                home.join("Library/Caches/ace-music/models/ace-music-v1-flash"),
-                home.join(".cache/ace-music/models/ace-music-v1-flash"),
-                home.join("models/ACE-Music-V1-Flash"),
-            ];
+            let mut candidates = Vec::new();
+            if let Some(env_dir) = std::env::var_os("ACEMUSIC_MODELS_DIR").filter(|v| !v.is_empty())
+            {
+                candidates.push(PathBuf::from(env_dir));
+            }
+            candidates.push(ace_music_rs_core::default_models_dir());
+            if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                candidates.push(home.join(".acemusic/models/ACE-Music-V1-Flash"));
+                candidates.push(home.join("Library/Caches/ace-music/models/ace-music-v1-flash"));
+                candidates.push(home.join(".cache/ace-music/models/ace-music-v1-flash"));
+                candidates.push(home.join("models/ACE-Music-V1-Flash"));
+            }
             candidates
                 .into_iter()
                 .find(|p| p.join("config.json").is_file())

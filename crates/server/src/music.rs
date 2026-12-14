@@ -189,8 +189,8 @@ pub fn build_music_v1_router(state: TensaServerState) -> Router {
         .with_state(state)
 }
 
-fn open_music_library(state: &TensaServerState) -> Result<SongLibrary, Response> {
-    let dir = state.artifacts.root_dir().join("music-library");
+fn open_music_library(_state: &TensaServerState) -> Result<SongLibrary, Response> {
+    let dir = SongLibrary::default_dir();
     SongLibrary::open(&dir).map_err(|err| {
         api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
