@@ -992,7 +992,12 @@ fn run_gpu_thread(
         .unwrap_or_else(|| default_prefix_cache_tokens(working_set_bytes));
     let state_token_budget = prefix_token_budget.max(262_144);
     let base_active_sessions = if caps.is_wide_gpu {
-        default_max_active_sessions(working_set_bytes).max(16)
+        let wide_floor = if working_set_bytes >= 36 * 1024 * 1024 * 1024 {
+            32
+        } else {
+            16
+        };
+        default_max_active_sessions(working_set_bytes).max(wide_floor)
     } else {
         default_max_active_sessions(working_set_bytes)
     };
@@ -1578,7 +1583,7 @@ fn run_gpu_thread(
                                     let prefer_k2 = match batched_mtp_k_override {
                                         Some(2) => true,
                                         Some(1) => false,
-                                        _ => cur_b <= 16,
+                                        _ => cur_b <= 8,
                                     };
                                     if prefer_k2 && model.can_batched_mtp_k2(&cache_refs) {
                                         model.step_batched_mtp_k2_decode(
