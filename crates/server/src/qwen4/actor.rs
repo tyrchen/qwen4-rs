@@ -1075,7 +1075,7 @@ fn run_gpu_thread(
     let batched_mtp_k_override: Option<usize> = std::env::var("TENSA_BATCHED_MTP_K")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&k| k <= 2);
+        .filter(|&k| k <= 3);
     let mut adaptive_mtp = qwen4_rs_engine::AdaptiveMtpController::new(batched_mtp_k_override);
 
     while !shutdown.load(Ordering::Acquire) {
@@ -1685,7 +1685,7 @@ fn run_gpu_thread(
                                     } => penalty_bufs.is_none() && grammar_mask.is_none(),
                                     BatchedSlotPrep::Finished(_) => false,
                                 });
-                            let (can_k1, can_k2) = if all_mtp_eligible {
+                            let (can_k1, can_k2, can_k3) = if all_mtp_eligible {
                                 let mut cache_refs: Vec<&mut EngineCache> =
                                     Vec::with_capacity(real_b + pad_count);
                                 for s in &mut cur_sessions {
@@ -1696,6 +1696,7 @@ fn run_gpu_thread(
                                 }
                                 let k1 = model.can_batched_mtp(&cache_refs);
                                 let k2 = k1 && model.can_batched_mtp_k2(&cache_refs);
+                                let k3 = k2 && model.can_batched_mtp_k3(&cache_refs);
                                 if !k1 {
                                     tracing::debug!(
                                         batch = cache_refs.len(),
@@ -1703,12 +1704,21 @@ fn run_gpu_thread(
                                          lacks aligned MTP cache"
                                     );
                                 }
-                                (k1, k2)
+                                (k1, k2, k3)
                             } else {
-                                (false, false)
+                                (false, false, false)
                             };
-                            let chosen_k = if can_k1 {
-                                adaptive_mtp.choose_k(real_b + pad_count, can_k2)
+                            let max_k = if can_k3 {
+                                3
+                            } else if can_k2 {
+                                2
+                            } else if can_k1 {
+                                1
+                            } else {
+                                0
+                            };
+                            let chosen_k = if max_k >= 1 {
+                                adaptive_mtp.choose_k_max(real_b + pad_count, max_k)
                             } else {
                                 0
                             };
@@ -1755,7 +1765,16 @@ fn run_gpu_thread(
                                     } else {
                                         &cur_inputs
                                     };
-                                    let res = if chosen_k == 2 && can_k2 {
+                                    let res = if chosen_k == 3 && can_k3 {
+                                        model.step_batched_mtp_k3_decode_sampled(
+                                            inputs_slice,
+                                            &eos_ids,
+                                            &scratch_max_accept,
+                                            Some(&slot_views),
+                                            &mut cache_refs,
+                                            ws,
+                                        )
+                                    } else if chosen_k == 2 && can_k2 {
                                         model.step_batched_mtp_k2_decode_sampled(
                                             inputs_slice,
                                             &eos_ids,

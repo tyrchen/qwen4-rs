@@ -1481,11 +1481,25 @@ mod tests {
         tp.observe_with_cycle_ms(32, 64, 32, 2, 32.0);
         assert_eq!(tp.choose_k(32, true), 1);
 
-        // Explicit override always wins.
+        // Explicit override always wins (capped by capability).
         let mut ov = AdaptiveMtpController::new(Some(0));
         assert_eq!(ov.choose_k(4, true), 0);
         ov.observe(8, 8);
         assert_eq!(ov.choose_k(4, true), 0);
+        let mut ov3 = AdaptiveMtpController::new(Some(3));
+        assert_eq!(ov3.choose_k_max(32, 3), 3);
+        assert_eq!(ov3.choose_k_max(32, 2), 2);
+
+        // High acceptance at B=32 promotes K=2 -> K=3 and demotes back if K=3 is slower.
+        let mut c3 = AdaptiveMtpController::new(None);
+        for _ in 0..10 {
+            c3.observe_with_cycle_ms(45, 64, 32, 2, 24.0);
+        }
+        assert_eq!(c3.choose_k_max(32, 3), 3);
+        for _ in 0..10 {
+            c3.observe_with_cycle_ms(45, 96, 32, 3, 32.0);
+        }
+        assert_eq!(c3.choose_k_max(32, 3), 2);
     }
 }
 
@@ -1506,6 +1520,7 @@ pub struct AdaptiveMtpController {
     ewma_accept: f32,
     ewma_tps_k1: Option<f32>,
     ewma_tps_k2: Option<f32>,
+    ewma_tps_k3: Option<f32>,
     current_k: usize,
     steps_in_state: usize,
     steps_at_k0: usize,
@@ -1516,10 +1531,10 @@ impl AdaptiveMtpController {
     const MIN_HOLD_STEPS: usize = 8;
     const K0_PROBE_INTERVAL: usize = 32;
     const EWMA_ALPHA: f32 = 0.15;
-    /// Maximum batch size eligible for automatic `K = 2` (`S = 3 * 32 = 96`).
+    /// Maximum batch size eligible for automatic `K = 2` / `K = 3` (`S <= 128`).
     const MAX_AUTO_K2_BATCH: usize = 32;
 
-    /// Creates a controller with optional fixed `K` override (`0`, `1`, or `2`).
+    /// Creates a controller with optional fixed `K` override (`0`, `1`, `2`, or `3`).
     #[must_use]
     pub const fn new(override_k: Option<usize>) -> Self {
         Self {
@@ -1527,6 +1542,7 @@ impl AdaptiveMtpController {
             ewma_accept: 0.70,
             ewma_tps_k1: None,
             ewma_tps_k2: None,
+            ewma_tps_k3: None,
             current_k: 2,
             steps_in_state: 0,
             steps_at_k0: 0,
@@ -1542,22 +1558,29 @@ impl AdaptiveMtpController {
 
     /// Chooses speculative depth `K in {0, 1, 2}` for the upcoming step of batch size `batch_size`.
     pub fn choose_k(&mut self, batch_size: usize, can_k2: bool) -> usize {
+        self.choose_k_max(batch_size, if can_k2 { 2 } else { 1 })
+    }
+
+    /// Chooses speculative depth `K in {0..=max_k}` (`max_k <= 3`, `clade:RFC-132` P3) for the
+    /// upcoming step of batch size `batch_size`.
+    pub fn choose_k_max(&mut self, batch_size: usize, max_k: usize) -> usize {
+        let cap_k = max_k.min(3);
         if let Some(k) = self.override_k {
-            return if k == 2 && !can_k2 { 1 } else { k.min(2) };
+            return k.min(cap_k);
         }
         if self.current_k == 0 {
             self.steps_at_k0 = self.steps_at_k0.saturating_add(1);
             if self.steps_at_k0 >= Self::K0_PROBE_INTERVAL {
                 self.steps_at_k0 = 0;
                 self.probing_from_k0 = true;
-                return 1;
+                return 1.min(cap_k);
             }
             return 0;
         }
-        if self.current_k == 2 && (!can_k2 || batch_size > Self::MAX_AUTO_K2_BATCH) {
-            return 1;
+        if self.current_k >= 2 && batch_size > Self::MAX_AUTO_K2_BATCH {
+            return 1.min(cap_k);
         }
-        self.current_k
+        self.current_k.min(cap_k)
     }
 
     /// Updates the controller with `(accepted_drafts, total_drafted)` observed in the last step.
@@ -1600,6 +1623,7 @@ impl AdaptiveMtpController {
             let slot = match k_used {
                 1 => Some(&mut self.ewma_tps_k1),
                 2 => Some(&mut self.ewma_tps_k2),
+                3 => Some(&mut self.ewma_tps_k3),
                 _ => None,
             };
             if let Some(target) = slot {
@@ -1636,10 +1660,25 @@ impl AdaptiveMtpController {
             (Some(t2), Some(t1)) => t2 < t1 * 0.95,
             _ => false,
         };
+        let k3_slower_than_k2 = match (self.ewma_tps_k3, self.ewma_tps_k2) {
+            (Some(t3), Some(t2)) => t3 < t2 * 0.97,
+            _ => false,
+        };
 
         match self.current_k {
+            3 if self.ewma_accept < 0.52 || k3_slower_than_k2 => {
+                self.current_k = 2;
+                self.steps_in_state = 0;
+            }
             2 if self.ewma_accept < k2_drop_floor || k2_slower_than_k1 => {
                 self.current_k = 1;
+                self.steps_in_state = 0;
+            }
+            2 if self.ewma_accept > 0.62
+                && (8..=Self::MAX_AUTO_K2_BATCH).contains(&batch_size)
+                && !k3_slower_than_k2 =>
+            {
+                self.current_k = 3;
                 self.steps_in_state = 0;
             }
             1 if self.ewma_accept < 0.25 => {

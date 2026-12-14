@@ -1793,7 +1793,7 @@ impl<B: Backend> StreamSession<B> {
         // Exact cache alignment: `st.last_tok` was fed into `cache`, and every accepted draft
         // token (`emitted[..accepted_drafts]`) was ALSO fed into `cache`!
         self.cached_generated_ids.push(st.last_tok);
-        for &tok in &outcome.emitted[..usize::from(outcome.accepted_drafts).min(2)] {
+        for &tok in &outcome.emitted[..usize::from(outcome.accepted_drafts).min(3)] {
             self.cached_generated_ids.push(tok);
         }
 
