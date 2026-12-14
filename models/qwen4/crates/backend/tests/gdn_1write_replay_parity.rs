@@ -280,10 +280,10 @@ fn test_should_match_sequential_fused_gdn_across_1write_verify_and_sparse_replay
             let mut ref_conv_alt: Vec<_> = (0..b_u)
                 .map(|_| ctx.alloc_zeroed_buffer(conv_bytes, Placement::Device))
                 .collect::<Result<_, _>>()?;
-            let mut probe_rec_copies: Vec<_> = (0..b_u)
+            let probe_rec_copies: Vec<_> = (0..b_u)
                 .map(|_| ctx.alloc_zeroed_buffer(st_bytes, Placement::Device))
                 .collect::<Result<_, _>>()?;
-            let mut probe_conv_dst: Vec<_> = (0..b_u)
+            let probe_conv_dst: Vec<_> = (0..b_u)
                 .map(|_| ctx.alloc_zeroed_buffer(conv_bytes, Placement::Device))
                 .collect::<Result<_, _>>()?;
 

@@ -178,11 +178,11 @@ struct __align__(16) GdnReplayHead {
 
 // 64-byte slot descriptor for Mega-Fused 1-Write Optimistic GDN Verify (`STEPS in {2, 3, 4}`).
 struct GdnVerify1WriteSlotDesc {
-    ulong prev_conv;
-    ulong new_conv[4u];
-    ulong rec_state;   // read-only S_t (untouched during verify!)
-    ulong spec_state;  // write-only S_{t+STEPS} (single full state write!)
-    ulong _pad;
+    unsigned long long prev_conv;
+    unsigned long long new_conv[4u];
+    unsigned long long rec_state;   // read-only S_t (untouched during verify!)
+    unsigned long long spec_state;  // write-only S_{t+STEPS} (single full state write!)
+    unsigned long long _pad;
 };
 
 // Vectorized coalesced INT8 per-row scale preload/flush (`clade:RFC-131` M1):
