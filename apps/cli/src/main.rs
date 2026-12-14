@@ -853,6 +853,9 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
         } else {
             web::embedded_web_router()
         }
+    } else if let Some(embedded) = web::embedded_web_router() {
+        tracing::info!("serving embedded Tensa Studio UI");
+        Some(embedded)
     } else if tokio::fs::try_exists(PathBuf::from("apps/studio/dist/index.html"))
         .await
         .unwrap_or(false)
@@ -865,7 +868,7 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
             ),
         )
     } else {
-        web::embedded_web_router()
+        None
     };
 
     let shutdown = server_state.shutdown_signal();
