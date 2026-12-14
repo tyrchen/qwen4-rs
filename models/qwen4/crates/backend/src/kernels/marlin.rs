@@ -874,11 +874,11 @@ impl<B: Backend> MarlinKernels<B> {
         let d4 = (params.d as usize) / 4;
         batch.dispatch_threads((d4, params.s as usize, 1), (32, 4, 1))?;
 
-        // Stage A2: zero-SMEM 4-warp persistent GEMV for `m_cnt in {1, 2}` small tasks.
-        let small_gu_blocks = (params.i as usize).div_ceil(8);
-        let small_gu_grid = max_tasks
-            .saturating_mul(small_gu_blocks)
-            .min((self.sm_count as usize).saturating_mul(4))
+        // Stage A2: zero-SMEM, zero-barrier warp-per-tile streaming GEMV for `m_cnt in {1..4}`.
+        let small_gu_warps = max_tasks.saturating_mul((params.i as usize).div_ceil(8));
+        let small_gu_grid = small_gu_warps
+            .div_ceil(4)
+            .min((self.sm_count as usize).saturating_mul(12))
             .max(1);
         let small_gu_p = MarlinMoeParams {
             s: params.s,
@@ -899,11 +899,11 @@ impl<B: Backend> MarlinKernels<B> {
         batch.set_bytes(7, &small_gu_p)?;
         batch.dispatch_threadgroups((small_gu_grid, 1, 1), (32, 4, 1))?;
 
-        // Stage A3: 3-stage cp.async TC MMA for `m_cnt >= 3` tasks.
+        // Stage A3: 3-stage cp.async TC MMA for `m_cnt >= 5` tasks.
         let tc_gu_blocks = (params.i as usize).div_ceil(16);
         let tc_gu_grid = max_tasks
             .saturating_mul(tc_gu_blocks)
-            .min((self.sm_count as usize).saturating_mul(6))
+            .min((self.sm_count as usize).saturating_mul(8))
             .max(1);
         let tc_gu_p = MarlinMoeParams {
             s: params.s,
@@ -926,11 +926,11 @@ impl<B: Backend> MarlinKernels<B> {
 
         batch.barrier()?;
 
-        // Stage B1: zero-SMEM 4-warp persistent GEMV Down + L2-hot FP32 atomicAdd (`m_cnt <= 2`).
-        let small_dn_blocks = (params.d as usize).div_ceil(16);
-        let small_dn_grid = max_tasks
-            .saturating_mul(small_dn_blocks)
-            .min((self.sm_count as usize).saturating_mul(4))
+        // Stage B1: zero-SMEM, zero-barrier warp-per-tile streaming GEMV Down (`m_cnt in {1..4}`).
+        let small_dn_warps = max_tasks.saturating_mul((params.d as usize).div_ceil(16));
+        let small_dn_grid = small_dn_warps
+            .div_ceil(4)
+            .min((self.sm_count as usize).saturating_mul(12))
             .max(1);
         let small_dn_p = MarlinMoeParams {
             s: params.s,
@@ -952,11 +952,11 @@ impl<B: Backend> MarlinKernels<B> {
         batch.set_bytes(8, &small_dn_p)?;
         batch.dispatch_threadgroups((small_dn_grid, 1, 1), (32, 4, 1))?;
 
-        // Stage B2: 3-stage cp.async TC MMA Down + L2-hot FP32 atomicAdd (`m_cnt >= 3`).
+        // Stage B2: 3-stage cp.async TC MMA Down + L2-hot FP32 atomicAdd (`m_cnt >= 5`).
         let tc_dn_blocks = (params.d as usize).div_ceil(32);
         let tc_dn_grid = max_tasks
             .saturating_mul(tc_dn_blocks)
-            .min((self.sm_count as usize).saturating_mul(6))
+            .min((self.sm_count as usize).saturating_mul(8))
             .max(1);
         let tc_dn_p = MarlinMoeParams {
             s: params.s,
