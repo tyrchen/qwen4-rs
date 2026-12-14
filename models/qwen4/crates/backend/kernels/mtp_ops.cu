@@ -212,7 +212,7 @@ Q4_KERNEL mtp_gather_bf16_rows_batched_native(
     const uint i = gid.x;
     const uint s = gid.y;
     if (i >= p.row_b4 || s >= p.num_slots) return;
-    const ushort4* src = reinterpret_cast<const ushort4*>(static_cast<uintptr_t>(slots[s].ptr));
+    const ushort4* src = reinterpret_cast<const ushort4*>(slots[s].ptr);
     dst[size_t(s) * size_t(p.row_b4) + i] = src[i];
 }
 
@@ -232,6 +232,6 @@ Q4_KERNEL mtp_scatter_bf16_rows_batched_native(
     const uint s = gid.y;
     if (i >= p.row_b4 || s >= p.num_slots) return;
     const mtp_detail::LastHSlotDesc desc = slots[s];
-    ushort4* dst = reinterpret_cast<ushort4*>(static_cast<uintptr_t>(desc.ptr));
+    ushort4* dst = reinterpret_cast<ushort4*>(desc.ptr);
     dst[i] = src[size_t(desc.row_idx) * size_t(p.row_b4) + i];
 }
