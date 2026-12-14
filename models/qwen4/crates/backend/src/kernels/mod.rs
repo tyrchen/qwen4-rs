@@ -52,6 +52,8 @@ struct BatchedSlotKernels<B: Backend> {
     qsa_dense_sdpa_gated: B::Kernel,
     ple_hash_lookup: B::Kernel,
     ple_short_conv_add: B::Kernel,
+    mtp_gather_rows: B::Kernel,
+    mtp_scatter_rows: B::Kernel,
 }
 
 /// Every kernel of the Qwen4 forward pass, MTP speculative decoding, sampling, and load-time
@@ -366,6 +368,8 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
                 qsa_dense_sdpa_gated: lib.kernel("qsa_dense_sdpa_gated_batched_native")?,
                 ple_hash_lookup: lib.kernel("ple_ngram_hash_lookup_batched_native")?,
                 ple_short_conv_add: lib.kernel("ple_short_conv_add_batched_native")?,
+                mtp_gather_rows: lib.kernel("mtp_gather_bf16_rows_batched_native")?,
+                mtp_scatter_rows: lib.kernel("mtp_scatter_bf16_rows_batched_native")?,
             })
         } else {
             None
@@ -2535,6 +2539,76 @@ impl<B: Backend> Qwen4Kernels<B> {
         )?;
         let n = count_b4 as usize;
         batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1))
+    }
+
+    /// Gathers `num_slots` per-slot BF16 rows of `row_elems` (multiple of 4) from indirect
+    /// `slots[s].ptr` pointers into contiguous `dst[num_slots, row_elems]` in ONE launch.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors or missing batched-slot kernels.
+    pub fn mtp_gather_bf16_rows_batched(
+        &self,
+        batch: &mut B::Batch,
+        slots: B::View<'_>,
+        dst: B::View<'_>,
+        num_slots: u32,
+        row_elems: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct BatchedRowCopyParams {
+            num_slots: u32,
+            row_b4: u32,
+        }
+        let Some(ref bs) = self.batched_slots else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "mtp_gather_bf16_rows_batched_native",
+                reason: "batched slot kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let row_b4 = row_elems / 4;
+        batch.set_kernel(&bs.mtp_gather_rows)?;
+        batch.set_buffer(0, slots)?;
+        batch.set_buffer(1, dst)?;
+        batch.set_bytes(2, &BatchedRowCopyParams { num_slots, row_b4 })?;
+        let rx = row_b4 as usize;
+        batch.dispatch_threads((rx, num_slots as usize, 1), (rx.min(256), 1, 1))
+    }
+
+    /// Scatters `num_slots` selected rows `src[slots[s].row_idx, row_elems]` into each slot's
+    /// `slots[s].ptr` buffer in ONE launch with zero variable scalar arguments (100% graph-stable).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors or missing batched-slot kernels.
+    pub fn mtp_scatter_bf16_rows_batched(
+        &self,
+        batch: &mut B::Batch,
+        src: B::View<'_>,
+        slots: B::View<'_>,
+        num_slots: u32,
+        row_elems: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct BatchedRowCopyParams {
+            num_slots: u32,
+            row_b4: u32,
+        }
+        let Some(ref bs) = self.batched_slots else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "mtp_scatter_bf16_rows_batched_native",
+                reason: "batched slot kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let row_b4 = row_elems / 4;
+        batch.set_kernel(&bs.mtp_scatter_rows)?;
+        batch.set_buffer(0, src)?;
+        batch.set_buffer(1, slots)?;
+        batch.set_bytes(2, &BatchedRowCopyParams { num_slots, row_b4 })?;
+        let rx = row_b4 as usize;
+        batch.dispatch_threads((rx, num_slots as usize, 1), (rx.min(256), 1, 1))
     }
 
     /// Encodes standalone Gated DeltaNet recurrence replay (`state_in -> state_out`) over

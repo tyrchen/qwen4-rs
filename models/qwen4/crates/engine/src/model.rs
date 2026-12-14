@@ -385,6 +385,8 @@ struct BatchedMtpWorkspace<B: Backend> {
     spec_ple_tail: Vec<Vec<B::Buffer>>,
     dummy_mtp_qsa: LayerCache<B>,
     slot_table: B::Buffer,
+    last_h_gather_off: usize,
+    last_h_scatter_off: usize,
     mtp_prime_qsa_off: usize,
     mtp_draft_qsa_off: usize,
     gdn_pre0_offs: Vec<usize>,
@@ -443,6 +445,8 @@ struct BatchedMtpK2Workspace<B: Backend> {
     spec2_ple_tail: Vec<Vec<B::Buffer>>,
     dummy_mtp_qsa: LayerCache<B>,
     slot_table: B::Buffer,
+    last_h_gather_off: usize,
+    last_h_scatter_off: usize,
     mtp_draft1_qsa_off: usize,
     mtp_draft2_qsa_off: usize,
     mtp_prime1_qsa_off: usize,
@@ -1674,6 +1678,10 @@ impl<B: Backend> Qwen4Model<B> {
 
         let align64 = |n: usize| (n + 63) & !63;
         let mut cursor = 0_usize;
+        let last_h_gather_off = cursor;
+        cursor += align64(cap_usize * 16);
+        let last_h_scatter_off = cursor;
+        cursor += align64(cap_usize * 16);
         let mtp_prime_qsa_off = cursor;
         cursor += align64(cap_usize * QSA_SLOT_DESC_BYTES);
         let mtp_draft_qsa_off = cursor;
@@ -1767,6 +1775,8 @@ impl<B: Backend> Qwen4Model<B> {
             spec_ple_tail,
             dummy_mtp_qsa,
             slot_table,
+            last_h_gather_off,
+            last_h_scatter_off,
             mtp_prime_qsa_off,
             mtp_draft_qsa_off,
             gdn_pre0_offs,
@@ -1889,6 +1899,20 @@ impl<B: Backend> Qwen4Model<B> {
                         "missing GPU addresses for batched MTP QSA cache".to_owned(),
                     ));
                 };
+                let Some(last_h) = cache.last_h.as_ref() else {
+                    return Err(EngineError::InvalidInput(
+                        "missing last_h on batched MTP slot".to_owned(),
+                    ));
+                };
+                let Some(lh_addr) = last_h.view().gpu_address() else {
+                    return Err(EngineError::InvalidInput(
+                        "missing GPU address for batched MTP last_h".to_owned(),
+                    ));
+                };
+                let lh_off = mtp_ws.last_h_gather_off + slot_i * 16;
+                write_u64(bytes, lh_off, lh_addr);
+                write_u32(bytes, lh_off + 8, u32::try_from(slot_i).unwrap_or(0));
+                write_u32(bytes, lh_off + 12, 0);
                 let off = mtp_ws.mtp_draft_qsa_off + slot_i * QSA_SLOT_DESC_BYTES;
                 write_u64(bytes, off, kc);
                 write_u64(bytes, off + 8, vc);
@@ -2083,21 +2107,16 @@ impl<B: Backend> Qwen4Model<B> {
 
             let mut batch = self.ctx.begin_concurrent_batch(false)?;
             Self::register_indirect_caches(&mut batch, caches, Some(mtp_ws))?;
-            for (slot_i, cache) in caches.iter().enumerate() {
-                let Some(last_h) = cache.last_h.as_ref() else {
-                    return Err(EngineError::InvalidInput(
-                        "missing last_h on batched MTP slot".to_owned(),
-                    ));
-                };
-                self.pipes.copy_bf16_slice(
-                    &mut batch,
-                    last_h.view(),
-                    mtp_ws.draft_h_in.view(),
-                    0,
-                    u32::try_from(slot_i).unwrap_or(0) * hc_d,
-                    hc_d,
-                )?;
-            }
+            let gather_slots_v = mtp_ws
+                .slot_table
+                .slice(mtp_ws.last_h_gather_off, b * 16)?;
+            self.pipes.mtp_gather_bf16_rows_batched(
+                &mut batch,
+                gather_slots_v,
+                mtp_ws.draft_h_in.view(),
+                b_u32,
+                hc_d,
+            )?;
             batch.barrier()?;
             let mtp_slots_v = mtp_ws
                 .slot_table
@@ -2717,22 +2736,33 @@ impl<B: Backend> Qwen4Model<B> {
             }
         }
         {
-            let mut batch = self.ctx.begin_concurrent_batch(false)?;
-            if n_acc > 0 {
-                Self::register_indirect_mtp_qsa(&mut batch, caches, mtp_ws)?;
-            }
+            let bytes = mtp_ws.slot_table.as_mut_bytes()?;
             for (slot_i, cache) in caches.iter().enumerate() {
-                if let Some(last_h) = cache.last_h.as_ref() {
-                    self.pipes.copy_bf16_slice(
-                        &mut batch,
-                        mtp_ws.verify_h_out.view(),
-                        last_h.view(),
-                        last_h_src_rows[slot_i] * hc_d,
-                        0,
-                        hc_d,
-                    )?;
-                }
+                let Some(lh_addr) = cache.last_h.as_ref().and_then(|b| b.view().gpu_address())
+                else {
+                    return Err(EngineError::InvalidInput(
+                        "missing GPU address for batched MTP last_h scatter".to_owned(),
+                    ));
+                };
+                let sc_off = mtp_ws.last_h_scatter_off + slot_i * 16;
+                write_u64(bytes, sc_off, lh_addr);
+                write_u32(bytes, sc_off + 8, last_h_src_rows[slot_i]);
+                write_u32(bytes, sc_off + 12, 0);
             }
+        }
+        {
+            let mut batch = self.ctx.begin_concurrent_batch(false)?;
+            Self::register_indirect_mtp_qsa(&mut batch, caches, mtp_ws)?;
+            let scatter_slots_v = mtp_ws
+                .slot_table
+                .slice(mtp_ws.last_h_scatter_off, b * 16)?;
+            self.pipes.mtp_scatter_bf16_rows_batched(
+                &mut batch,
+                mtp_ws.verify_h_out.view(),
+                scatter_slots_v,
+                b_u32,
+                hc_d,
+            )?;
             if n_acc > 0 {
                 // `verify_h_out[0..B]` already holds `[h_0[0], h_0[1], ..., h_0[B-1]]`
                 // contiguously! Zero extra copies needed for `prime_h_in` — pass
@@ -2842,6 +2872,10 @@ impl<B: Backend> Qwen4Model<B> {
 
         let align64 = |n: usize| (n + 63) & !63;
         let mut cursor = 0_usize;
+        let last_h_gather_off = cursor;
+        cursor += align64(cap_usize * 16);
+        let last_h_scatter_off = cursor;
+        cursor += align64(cap_usize * 16);
         let mtp_draft1_qsa_off = cursor;
         cursor += align64(cap_usize * QSA_SLOT_DESC_BYTES);
         let mtp_draft2_qsa_off = cursor;
@@ -2984,6 +3018,8 @@ impl<B: Backend> Qwen4Model<B> {
             spec2_ple_tail,
             dummy_mtp_qsa,
             slot_table,
+            last_h_gather_off,
+            last_h_scatter_off,
             mtp_draft1_qsa_off,
             mtp_draft2_qsa_off,
             mtp_prime1_qsa_off,
@@ -3096,6 +3132,20 @@ impl<B: Backend> Qwen4Model<B> {
                         "missing GPU addresses for batched MTP K=2 QSA cache".to_owned(),
                     ));
                 };
+                let Some(last_h) = cache.last_h.as_ref() else {
+                    return Err(EngineError::InvalidInput(
+                        "missing last_h on batched MTP K=2 slot".to_owned(),
+                    ));
+                };
+                let Some(lh_addr) = last_h.view().gpu_address() else {
+                    return Err(EngineError::InvalidInput(
+                        "missing GPU address for batched MTP K=2 last_h".to_owned(),
+                    ));
+                };
+                let lh_off = mtp_ws.last_h_gather_off + slot_i * 16;
+                write_u64(bytes, lh_off, lh_addr);
+                write_u32(bytes, lh_off + 8, u32::try_from(slot_i).unwrap_or(0));
+                write_u32(bytes, lh_off + 12, 0);
                 for (base_off, pos_off) in [
                     (mtp_ws.mtp_draft1_qsa_off, *offset),
                     (mtp_ws.mtp_draft2_qsa_off, *offset + 1),
@@ -3320,21 +3370,16 @@ impl<B: Backend> Qwen4Model<B> {
 
             let mut batch = self.ctx.begin_concurrent_batch(false)?;
             Self::register_indirect_caches_k2(&mut batch, caches, mtp_ws)?;
-            for (slot_i, cache) in caches.iter().enumerate() {
-                let Some(last_h) = cache.last_h.as_ref() else {
-                    return Err(EngineError::InvalidInput(
-                        "missing last_h on batched MTP K=2 slot".to_owned(),
-                    ));
-                };
-                self.pipes.copy_bf16_slice(
-                    &mut batch,
-                    last_h.view(),
-                    mtp_ws.draft_h_in.view(),
-                    0,
-                    u32::try_from(slot_i).unwrap_or(0) * hc_d,
-                    hc_d,
-                )?;
-            }
+            let gather_slots_v = mtp_ws
+                .slot_table
+                .slice(mtp_ws.last_h_gather_off, b * 16)?;
+            self.pipes.mtp_gather_bf16_rows_batched(
+                &mut batch,
+                gather_slots_v,
+                mtp_ws.draft_h_in.view(),
+                b_u32,
+                hc_d,
+            )?;
             batch.barrier()?;
             // Draft 1: `(last_h, tok0) -> (draft_h1_out, draft1 into verify_ids[B..2B])`
             let mtp_d1_slots = mtp_ws
@@ -4020,22 +4065,33 @@ impl<B: Backend> Qwen4Model<B> {
             }
         }
         {
-            let mut batch = self.ctx.begin_concurrent_batch(false)?;
-            if has_p1 {
-                Self::register_indirect_mtp_qsa_k2(&mut batch, caches, mtp_ws)?;
-            }
+            let bytes = mtp_ws.slot_table.as_mut_bytes()?;
             for (slot_i, cache) in caches.iter().enumerate() {
-                if let Some(last_h) = cache.last_h.as_ref() {
-                    self.pipes.copy_bf16_slice(
-                        &mut batch,
-                        mtp_ws.verify_h_out.view(),
-                        last_h.view(),
-                        last_h_src_rows[slot_i] * hc_d,
-                        0,
-                        hc_d,
-                    )?;
-                }
+                let Some(lh_addr) = cache.last_h.as_ref().and_then(|b| b.view().gpu_address())
+                else {
+                    return Err(EngineError::InvalidInput(
+                        "missing GPU address for batched MTP K=2 last_h scatter".to_owned(),
+                    ));
+                };
+                let sc_off = mtp_ws.last_h_scatter_off + slot_i * 16;
+                write_u64(bytes, sc_off, lh_addr);
+                write_u32(bytes, sc_off + 8, last_h_src_rows[slot_i]);
+                write_u32(bytes, sc_off + 12, 0);
             }
+        }
+        {
+            let mut batch = self.ctx.begin_concurrent_batch(false)?;
+            Self::register_indirect_mtp_qsa_k2(&mut batch, caches, mtp_ws)?;
+            let scatter_slots_v = mtp_ws
+                .slot_table
+                .slice(mtp_ws.last_h_scatter_off, b * 16)?;
+            self.pipes.mtp_scatter_bf16_rows_batched(
+                &mut batch,
+                mtp_ws.verify_h_out.view(),
+                scatter_slots_v,
+                b_u32,
+                hc_d,
+            )?;
             if has_p1 {
                 let p1_slots = mtp_ws
                     .slot_table
@@ -4834,6 +4890,9 @@ impl<B: Backend> Qwen4Model<B> {
         mtp_ws: &BatchedMtpK2Workspace<B>,
     ) -> Result<()> {
         for cache in caches {
+            if let Some(last_h) = cache.last_h.as_ref() {
+                batch.use_buffer_rw(last_h.view())?;
+            }
             if let Some(LayerCache::Qsa {
                 k_cache,
                 v_cache,
@@ -4873,6 +4932,9 @@ impl<B: Backend> Qwen4Model<B> {
         mtp_ws: Option<&BatchedMtpWorkspace<B>>,
     ) -> Result<()> {
         for cache in caches {
+            if let Some(last_h) = cache.last_h.as_ref() {
+                batch.use_buffer_rw(last_h.view())?;
+            }
             for layer in &cache.layers {
                 match layer {
                     LayerCache::DeltaNet {
@@ -4954,6 +5016,9 @@ impl<B: Backend> Qwen4Model<B> {
         mtp_ws: &BatchedMtpWorkspace<B>,
     ) -> Result<()> {
         for cache in caches {
+            if let Some(last_h) = cache.last_h.as_ref() {
+                batch.use_buffer_rw(last_h.view())?;
+            }
             if let Some(LayerCache::Qsa {
                 k_cache,
                 v_cache,
