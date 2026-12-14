@@ -868,6 +868,7 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
         web::embedded_web_router()
     };
 
+    let shutdown = server_state.shutdown_signal();
     let router =
         build_unified_router_with_extensions(server_state, applied.extensions, studio_fallback);
 
@@ -884,19 +885,20 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
         None
     };
 
-    let result = tensa_server::serve(
+    let result = tensa_server::serve_with_shutdown(
         router,
         args.bind,
         args.uds,
         applied.advertised_capabilities,
         model_summary,
+        shutdown,
     )
     .await;
     if let Some(task) = open_browser_task {
         task.abort();
     }
-    watchdog.stop().await;
-    let _ = models.unload_all_idle().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), watchdog.stop()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), models.unload_all_idle()).await;
     result.context("tensa server exited with error")
 }
 

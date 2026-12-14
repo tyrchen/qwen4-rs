@@ -3,16 +3,25 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Qwen4 — Local Studio</title>
+    <title>Tensa Studio — Local Multimodal AI</title>
     <script>
       try {
-        if (localStorage.getItem("qwen4_ui_theme_v1") === "dark") {
+        const stored =
+          localStorage.getItem("tensa_studio_theme_v1") ||
+          localStorage.getItem("qwen4_rs_theme_v1") ||
+          localStorage.getItem("qwen4_ui_theme_v1");
+        const preferDark =
+          stored === "dark" ||
+          (!stored &&
+            window.matchMedia &&
+            window.matchMedia("(prefers-color-scheme: dark)").matches);
+        if (preferDark) {
           document.documentElement.classList.add("dark");
         }
       } catch {}
     </script>
   </head>
-  <body class="bg-[#FAF9F5] text-[#141413] antialiased selection:bg-[#D97757]/25 dark:bg-[#262624] dark:text-[#F4F3EE] dark:selection:bg-[#D97757]/35">
+  <body class="bg-[#FAF9F5] text-[#141413] antialiased selection:bg-[#D97757]/25 dark:bg-[#141413] dark:text-[#F4F3EE] dark:selection:bg-[#D97757]/35">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
