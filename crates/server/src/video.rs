@@ -229,8 +229,8 @@ fn resolve_video_model_id(
         requested,
         ModelCapability::Video,
         "video_model_unavailable",
-        "no LTX video model is registered on this tensa daemon; pass `--video-model-dir` or set \
-         `LTX_MODELS_DIR`",
+        "no LTX video model is registered on this tensa daemon; run `tensa pull ltx`, pass \
+         `--video-model-dir`, or set `LTX_MODELS_DIR`",
     )
 }
 

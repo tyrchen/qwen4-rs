@@ -753,7 +753,9 @@ async fn cmd_pull(
         resolved.source_label
     )?;
     writeln!(out, "  model_dir : {}", resolved.model_dir.display())?;
-    writeln!(out, "  tokenizer : {}", resolved.tokenizer_path.display())?;
+    if let Some(ref tok) = resolved.tokenizer_path {
+        writeln!(out, "  tokenizer : {}", tok.display())?;
+    }
     if let Some(ref tmpl) = resolved.chat_template_path {
         writeln!(out, "  template  : {}", tmpl.display())?;
     }

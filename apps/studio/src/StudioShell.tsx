@@ -1,9 +1,12 @@
 import {
+  AlertCircle,
   AudioLines,
   Check,
+  CheckCircle2,
   ChevronDown,
   Cpu,
   Film,
+  Loader2,
   MessageSquare,
   Mic,
   Moon,
@@ -19,6 +22,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { App as ChatPage } from "./App";
+import { TensaLogo } from "./components/TensaLogo";
 import { MusicPage } from "./pages/MusicPage";
 import { RuntimePage } from "./pages/RuntimePage";
 import { SpeechPage } from "./pages/SpeechPage";
@@ -35,11 +39,31 @@ import {
   formatBytes,
   type JobRecord,
   type ModelSnapshot,
+  type RuntimeEventPayload,
   type RuntimeStatus,
   type StudioUser,
   unloadRuntimeModel,
   updateStudioUser,
 } from "./runtimeApi";
+
+interface ModelLoadNotice {
+  modelId: string;
+  phase: "loading" | "ready" | "error";
+  firstLoad: boolean;
+  startedAtMs: number;
+  elapsedMs?: number;
+  error?: string;
+}
+
+function formatDurationCompact(ms: number): string {
+  const safeMs = Math.max(0, ms);
+  if (safeMs < 1000) return `${Math.round(safeMs)}ms`;
+  const secs = safeMs / 1000;
+  if (secs < 60) return `${secs.toFixed(1)}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = Math.round(secs % 60);
+  return `${mins}m ${rem}s`;
+}
 
 type StudioTab = "chat" | "tts" | "asr" | "music" | "video" | "svg" | "runtime";
 
@@ -117,6 +141,14 @@ export function StudioShell() {
   const [models, setModels] = useState<ModelSnapshot[]>([]);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
 
+  // Live model-loading notifications & green-ready transition state for top bar pills.
+  const [loadNotices, setLoadNotices] = useState<ModelLoadNotice[]>([]);
+  const [justReadyIds, setJustReadyIds] = useState<Record<string, number>>({});
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const dismissTimersRef = useRef<Record<string, number>>({});
+  const readyAnimTimersRef = useRef<Record<string, number>>({});
+  const loadStartRef = useRef<Record<string, { startedAtMs: number; firstLoad: boolean }>>({});
+
   // Multi-user profile state (isolated per browser tab via sessionStorage so two users can chat
   // concurrently from separate tabs against Qwen4's continuous-batching engine).
   const [users, setUsers] = useState<StudioUser[]>([
@@ -184,16 +216,224 @@ export function StudioShell() {
     setJobs(js);
   }, []);
 
+  const dismissNotice = useCallback((modelId: string) => {
+    const existing = dismissTimersRef.current[modelId];
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+      delete dismissTimersRef.current[modelId];
+    }
+    setLoadNotices((prev) => prev.filter((n) => n.modelId !== modelId));
+  }, []);
+
+  const scheduleNoticeDismiss = useCallback(
+    (modelId: string, delayMs: number) => {
+      const existing = dismissTimersRef.current[modelId];
+      if (existing !== undefined) {
+        window.clearTimeout(existing);
+      }
+      dismissTimersRef.current[modelId] = window.setTimeout(() => {
+        delete dismissTimersRef.current[modelId];
+        setLoadNotices((prev) => prev.filter((n) => n.modelId !== modelId));
+      }, delayMs);
+    },
+    [],
+  );
+
+  const triggerReadyPillAnimation = useCallback((modelId: string) => {
+    const existing = readyAnimTimersRef.current[modelId];
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+    }
+    setJustReadyIds((prev) => ({ ...prev, [modelId]: Date.now() }));
+    readyAnimTimersRef.current[modelId] = window.setTimeout(() => {
+      delete readyAnimTimersRef.current[modelId];
+      setJustReadyIds((prev) => {
+        if (!(modelId in prev)) return prev;
+        const next = { ...prev };
+        delete next[modelId];
+        return next;
+      });
+    }, 2600);
+  }, []);
+
+  useEffect(() => {
+    const hasLoading =
+      models.some((m) => m.state === "loading") ||
+      loadNotices.some((n) => n.phase === "loading");
+    if (!hasLoading) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 500);
+    return () => window.clearInterval(id);
+  }, [models, loadNotices]);
+
+  useEffect(() => {
+    return () => {
+      for (const timer of Object.values(dismissTimersRef.current)) {
+        window.clearTimeout(timer);
+      }
+      for (const timer of Object.values(readyAnimTimersRef.current)) {
+        window.clearTimeout(timer);
+      }
+    };
+  }, []);
+
   useEffect(() => {
     void refresh();
     void refreshUsers();
     let es: EventSource | null = null;
     try {
       es = new EventSource("/v1/runtime/events");
-      es.addEventListener("snapshot", () => {
-        void refresh();
+      es.addEventListener("snapshot", (event: MessageEvent) => {
+        try {
+          const payload = JSON.parse(String(event.data)) as {
+            status?: RuntimeStatus;
+            models?: ModelSnapshot[];
+          };
+          if (payload.status) setStatus(payload.status);
+          if (Array.isArray(payload.models)) {
+            setModels(payload.models);
+            const loadingSnapshots = payload.models.filter((m) => m.state === "loading");
+            if (loadingSnapshots.length > 0) {
+              setLoadNotices((prev) => {
+                const next = [...prev];
+                for (const m of loadingSnapshots) {
+                  const startedAtMs = m.loadingStartedAtUnixMs ?? Date.now();
+                  const firstLoad = (m.loadCount ?? 0) === 0;
+                  loadStartRef.current[m.descriptor.id] = { startedAtMs, firstLoad };
+                  const idx = next.findIndex((n) => n.modelId === m.descriptor.id);
+                  const entry: ModelLoadNotice = {
+                    modelId: m.descriptor.id,
+                    phase: "loading",
+                    firstLoad,
+                    startedAtMs,
+                  };
+                  if (idx >= 0) next[idx] = entry;
+                  else next.push(entry);
+                }
+                return next;
+              });
+            }
+          }
+        } catch {
+          void refresh();
+        }
       });
-      es.addEventListener("runtime", () => {
+      es.addEventListener("runtime", (event: MessageEvent) => {
+        try {
+          const ev = JSON.parse(String(event.data)) as RuntimeEventPayload;
+          if (ev.type === "modelLoading") {
+            const startedAtMs = ev.startedAtUnixMs ?? Date.now();
+            const firstLoad = ev.firstLoad ?? true;
+            loadStartRef.current[ev.modelId] = { startedAtMs, firstLoad };
+            const existingDismiss = dismissTimersRef.current[ev.modelId];
+            if (existingDismiss !== undefined) {
+              window.clearTimeout(existingDismiss);
+              delete dismissTimersRef.current[ev.modelId];
+            }
+            setModels((prev) =>
+              prev.map((m) =>
+                m.descriptor.id === ev.modelId
+                  ? { ...m, state: "loading", loadingStartedAtUnixMs: startedAtMs }
+                  : m,
+              ),
+            );
+            setLoadNotices((prev) => {
+              const entry: ModelLoadNotice = {
+                modelId: ev.modelId,
+                phase: "loading",
+                firstLoad,
+                startedAtMs,
+              };
+              const idx = prev.findIndex((n) => n.modelId === ev.modelId);
+              if (idx >= 0) {
+                const next = [...prev];
+                next[idx] = entry;
+                return next;
+              }
+              return [...prev, entry];
+            });
+          } else if (ev.type === "modelLoaded") {
+            const tracked = loadStartRef.current[ev.modelId];
+            const firstLoad = ev.firstLoad ?? tracked?.firstLoad ?? false;
+            const elapsedMs =
+              ev.elapsedMs ?? (tracked ? Math.max(0, Date.now() - tracked.startedAtMs) : undefined);
+            delete loadStartRef.current[ev.modelId];
+            setModels((prev) =>
+              prev.map((m) =>
+                m.descriptor.id === ev.modelId
+                  ? {
+                      ...m,
+                      state: "ready",
+                      allocatedBytes: ev.allocatedBytes,
+                      loadCount: (m.loadCount ?? 0) + 1,
+                      loadingStartedAtUnixMs: undefined,
+                    }
+                  : m,
+              ),
+            );
+            triggerReadyPillAnimation(ev.modelId);
+            setLoadNotices((prev) => {
+              const entry: ModelLoadNotice = {
+                modelId: ev.modelId,
+                phase: "ready",
+                firstLoad,
+                startedAtMs: tracked?.startedAtMs ?? Date.now(),
+                elapsedMs,
+              };
+              const idx = prev.findIndex((n) => n.modelId === ev.modelId);
+              if (idx >= 0) {
+                const next = [...prev];
+                next[idx] = entry;
+                return next;
+              }
+              return [...prev, entry];
+            });
+            scheduleNoticeDismiss(ev.modelId, 4500);
+          } else if (ev.type === "modelLoadFailed") {
+            const tracked = loadStartRef.current[ev.modelId];
+            const firstLoad = ev.firstLoad ?? tracked?.firstLoad ?? false;
+            delete loadStartRef.current[ev.modelId];
+            setModels((prev) =>
+              prev.map((m) =>
+                m.descriptor.id === ev.modelId
+                  ? { ...m, state: "unloaded", loadingStartedAtUnixMs: undefined }
+                  : m,
+              ),
+            );
+            setLoadNotices((prev) => {
+              const entry: ModelLoadNotice = {
+                modelId: ev.modelId,
+                phase: "error",
+                firstLoad,
+                startedAtMs: tracked?.startedAtMs ?? Date.now(),
+                elapsedMs: ev.elapsedMs,
+                error: ev.reason,
+              };
+              const idx = prev.findIndex((n) => n.modelId === ev.modelId);
+              if (idx >= 0) {
+                const next = [...prev];
+                next[idx] = entry;
+                return next;
+              }
+              return [...prev, entry];
+            });
+            scheduleNoticeDismiss(ev.modelId, 10000);
+          } else if (ev.type === "modelUnloaded") {
+            delete loadStartRef.current[ev.modelId];
+            setModels((prev) =>
+              prev.map((m) =>
+                m.descriptor.id === ev.modelId
+                  ? { ...m, state: "unloaded", allocatedBytes: 0, loadingStartedAtUnixMs: undefined }
+                  : m,
+              ),
+            );
+            setLoadNotices((prev) =>
+              prev.filter((n) => !(n.modelId === ev.modelId && n.phase === "loading")),
+            );
+          }
+        } catch {
+          // fall through to refresh
+        }
         void refresh();
       });
     } catch {
@@ -202,7 +442,7 @@ export function StudioShell() {
     return () => {
       es?.close();
     };
-  }, [refresh, refreshUsers]);
+  }, [refresh, refreshUsers, scheduleNoticeDismiss, triggerReadyPillAnimation]);
 
   const switchUser = useCallback((id: string) => {
     setActiveUserId(id);
@@ -264,7 +504,13 @@ export function StudioShell() {
     [users, activeUserId],
   );
 
-  const loadedModels = models.filter((m) => m.state === "ready");
+  const headerModels = useMemo(
+    () =>
+      models.filter(
+        (m) => m.state === "loading" || m.state === "ready" || m.state === "unloading",
+      ),
+    [models],
+  );
   const activeJobCount = jobs.filter(
     (j) => j.state === "queued" || j.state === "loading_model" || j.state === "running",
   ).length;
@@ -280,10 +526,10 @@ export function StudioShell() {
         <button
           type="button"
           onClick={() => selectTab("chat")}
-          className="mb-3 flex h-10 w-10 items-center justify-center rounded-xl bg-[#D97757] text-sm font-bold text-white shadow-xs transition hover:bg-[#C66545]"
+          className="group mb-3 flex h-10 w-10 items-center justify-center rounded-xl transition-transform duration-200 hover:scale-[1.05] active:scale-[0.97]"
           title="Tensa Studio"
         >
-          T
+          <TensaLogo className="h-10 w-10 drop-shadow-sm transition-all duration-200 group-hover:drop-shadow-md" />
         </button>
 
         <nav className="flex flex-1 flex-col items-center gap-1">
@@ -326,8 +572,17 @@ export function StudioShell() {
       {/* Main viewport + unified top telemetry & multi-user bar */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-[#E5E2D9] bg-[#FAF9F5]/95 px-4 text-xs backdrop-blur-sm dark:border-[#2A2A27] dark:bg-[#161614]/95">
-          {/* Left: Hardware + VRAM telemetry */}
+          {/* Left: Brand wordmark + Hardware + VRAM telemetry */}
           <div className="flex min-w-0 items-center gap-3">
+            <span className="hidden items-baseline gap-1 select-none sm:inline-flex">
+              <span className="text-[13px] font-semibold tracking-tight text-[#141413] dark:text-[#F4F3EE]">
+                Tensa
+              </span>
+              <span className="text-[11px] font-medium tracking-wide text-[#8C897F] uppercase dark:text-[#8E8C84]">
+                Studio
+              </span>
+            </span>
+            <span className="hidden h-3.5 w-px bg-[#E5E2D9] sm:inline-block dark:bg-[#2E2E2B]" />
             {status ? (
               <>
                 <span className="inline-flex items-center gap-1.5 font-semibold text-[#141413] dark:text-[#F4F3EE]">
@@ -361,35 +616,88 @@ export function StudioShell() {
             )}
           </div>
 
-          {/* Center/Right: Resident model pills + User switcher */}
+          {/* Center/Right: Resident & loading model pills + User switcher */}
           <div className="flex items-center gap-2.5">
-            <div className="hidden max-w-[44vw] items-center gap-1.5 overflow-x-auto lg:flex">
-              {loadedModels.length === 0 ? (
+            <div className="hidden max-w-[46vw] items-center gap-1.5 overflow-x-auto md:flex">
+              {headerModels.length === 0 ? (
                 <span className="text-[11px] text-[#8C8A82] dark:text-[#787670]">
                   On-demand · 0 resident
                 </span>
               ) : (
-                loadedModels.map((m) => (
-                  <span
-                    key={m.descriptor.id}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-emerald-600/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300"
-                  >
-                    <span>{m.descriptor.id}</span>
-                    {m.pinned && (
-                      <span className="text-[9px] uppercase opacity-75">pin</span>
-                    )}
-                    <button
-                      type="button"
-                      title={`Unload ${m.descriptor.id}`}
-                      onClick={() => {
-                        void unloadRuntimeModel(m.descriptor.id, false).then(refresh);
-                      }}
-                      className="rounded-full p-0.5 transition hover:bg-emerald-600/20"
+                headerModels.map((m) => {
+                  const id = m.descriptor.id;
+                  const isLoading = m.state === "loading";
+                  const isUnloading = m.state === "unloading";
+                  const isJustReady = Boolean(justReadyIds[id]) && m.state === "ready";
+                  const isFirstLoad = (m.loadCount ?? 0) === 0;
+                  const startedAt =
+                    m.loadingStartedAtUnixMs ?? loadStartRef.current[id]?.startedAtMs ?? nowMs;
+                  const elapsedSecs = Math.max(0, Math.floor((nowMs - startedAt) / 1000));
+
+                  if (isLoading) {
+                    return (
+                      <span
+                        key={id}
+                        title={
+                          isFirstLoad
+                            ? `首次启动 ${id}：正在加载权重与初始化 GPU 管线…`
+                            : `正在加载 ${id}…`
+                        }
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-amber-500/45 bg-amber-500/12 px-2.5 py-0.5 text-[11px] font-medium text-amber-800 transition-all duration-500 dark:border-amber-400/40 dark:bg-amber-500/15 dark:text-amber-200"
+                      >
+                        <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[#D97757] dark:text-amber-300" />
+                        <span>{id}</span>
+                        <span className="rounded-full bg-amber-500/15 px-1.5 py-0.2 font-mono text-[10px] text-amber-900 dark:bg-amber-400/15 dark:text-amber-100">
+                          {isFirstLoad ? "首次启动" : "加载中"} {elapsedSecs}s
+                        </span>
+                      </span>
+                    );
+                  }
+
+                  if (isUnloading) {
+                    return (
+                      <span
+                        key={id}
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[#D4D0C4] bg-[#F2EFE7] px-2.5 py-0.5 text-[11px] font-medium text-[#6B6A64] transition-all duration-300 dark:border-[#343430] dark:bg-[#222220] dark:text-[#9E9C94]"
+                      >
+                        <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                        <span>{id}</span>
+                        <span className="text-[10px] opacity-80">卸载中</span>
+                      </span>
+                    );
+                  }
+
+                  return (
+                    <span
+                      key={id}
+                      className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-all duration-500 ${
+                        isJustReady
+                          ? "animate-model-ready border-emerald-500/70 bg-emerald-500/20 text-emerald-800 dark:border-emerald-400/70 dark:bg-emerald-500/25 dark:text-emerald-200"
+                          : "border-emerald-600/30 bg-emerald-500/10 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300"
+                      }`}
                     >
-                      <Power className="h-3 w-3" />
-                    </button>
-                  </span>
-                ))
+                      {isJustReady ? (
+                        <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-300" />
+                      ) : (
+                        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
+                      )}
+                      <span>{id}</span>
+                      {m.pinned && (
+                        <span className="text-[9px] uppercase opacity-75">pin</span>
+                      )}
+                      <button
+                        type="button"
+                        title={`Unload ${id}`}
+                        onClick={() => {
+                          void unloadRuntimeModel(id, false).then(refresh);
+                        }}
+                        className="rounded-full p-0.5 transition hover:bg-emerald-600/20"
+                      >
+                        <Power className="h-3 w-3" />
+                      </button>
+                    </span>
+                  );
+                })
               )}
             </div>
 
@@ -570,6 +878,104 @@ export function StudioShell() {
 
         {/* Keep-Alive Viewport: Switching tabs preserves active Chat streams & all workbench state */}
         <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
+          {/* Top floating model-startup notifications */}
+          {loadNotices.length > 0 && (
+            <div
+              aria-live="polite"
+              className="pointer-events-none absolute inset-x-0 top-3 z-40 flex flex-col items-center gap-2 px-4"
+            >
+              {loadNotices.map((notice) => {
+                const elapsedMs =
+                  notice.phase === "loading"
+                    ? Math.max(0, nowMs - notice.startedAtMs)
+                    : (notice.elapsedMs ?? Math.max(0, nowMs - notice.startedAtMs));
+                const elapsedLabel = formatDurationCompact(elapsedMs);
+
+                const cardClasses =
+                  notice.phase === "loading"
+                    ? "border-amber-500/40 bg-[#FFFDF8]/95 text-[#141413] dark:border-amber-400/35 dark:bg-[#1E1C17]/95 dark:text-[#F4F3EE]"
+                    : notice.phase === "ready"
+                      ? "animate-model-ready border-emerald-500/50 bg-[#F3FCF7]/95 text-emerald-950 dark:border-emerald-400/45 dark:bg-[#10241B]/95 dark:text-emerald-100"
+                      : "border-red-500/45 bg-[#FFF6F6]/95 text-red-950 dark:border-red-400/40 dark:bg-[#261414]/95 dark:text-red-100";
+
+                return (
+                  <div
+                    key={notice.modelId}
+                    className={`animate-toast-in pointer-events-auto relative w-full max-w-xl overflow-hidden rounded-2xl border shadow-lg backdrop-blur-md transition-all duration-500 ${cardClasses}`}
+                  >
+                    <div className="flex items-start gap-3 px-4 py-2.5">
+                      <div className="mt-0.5 shrink-0">
+                        {notice.phase === "loading" ? (
+                          <span className="flex h-6 w-6 items-center justify-center rounded-full bg-amber-500/15 text-[#D97757] dark:bg-amber-400/15 dark:text-amber-300">
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          </span>
+                        ) : notice.phase === "ready" ? (
+                          <span className="flex h-6 w-6 items-center justify-center rounded-full bg-emerald-500/20 text-emerald-600 dark:text-emerald-300">
+                            <CheckCircle2 className="h-4 w-4" />
+                          </span>
+                        ) : (
+                          <span className="flex h-6 w-6 items-center justify-center rounded-full bg-red-500/15 text-red-600 dark:text-red-300">
+                            <AlertCircle className="h-4 w-4" />
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
+                          {notice.phase === "loading" ? (
+                            <>
+                              <span>
+                                {notice.firstLoad
+                                  ? `正在首次启动模型 ${notice.modelId}`
+                                  : `正在加载模型 ${notice.modelId}`}
+                              </span>
+                              <span className="rounded-full bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-800 dark:bg-amber-400/15 dark:text-amber-200">
+                                已耗时 {Math.floor(elapsedMs / 1000)}s
+                              </span>
+                            </>
+                          ) : notice.phase === "ready" ? (
+                            <>
+                              <span>模型 {notice.modelId} 已启动就绪</span>
+                              <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700 dark:text-emerald-200">
+                                耗时 {elapsedLabel}
+                              </span>
+                            </>
+                          ) : (
+                            <span>模型 {notice.modelId} 启动失败</span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-[11px] leading-relaxed opacity-80">
+                          {notice.phase === "loading"
+                            ? notice.firstLoad
+                              ? "这是首次启动该模型，需要加载权重并初始化 GPU 管线，会额外花一些时间，请稍候…"
+                              : "正在将模型权重载入显存，完成后会自动开始推理…"
+                            : notice.phase === "ready"
+                              ? "模型已完成加载并常驻显存，后续请求将直接响应。"
+                              : (notice.error ?? "模型加载过程发生错误，请检查模型权重或日志。")}
+                        </p>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => dismissNotice(notice.modelId)}
+                        title="关闭提示"
+                        className="rounded-lg p-1 opacity-60 transition hover:bg-black/8 hover:opacity-100 dark:hover:bg-white/10"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    {notice.phase === "loading" && (
+                      <div className="shimmer-bar h-0.5 w-full" />
+                    )}
+                    {notice.phase === "ready" && (
+                      <div className="h-0.5 w-full bg-emerald-500/70 transition-all duration-500" />
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
           {mountedTabs.chat && (
             <div className={tab === "chat" ? "h-full w-full min-h-0 min-w-0" : "hidden"}>
               <ChatPage

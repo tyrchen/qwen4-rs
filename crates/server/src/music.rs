@@ -396,8 +396,8 @@ fn resolve_music_model_id(
         requested,
         ModelCapability::Music,
         "music_model_unavailable",
-        "no music model is registered on this tensa daemon; pass `--music-model-dir` or set \
-         `ACEMUSIC_MODELS_DIR`",
+        "no music model is registered on this tensa daemon; run `tensa pull ace-music`, pass \
+         `--music-model-dir`, or set `ACEMUSIC_MODELS_DIR`",
     )
 }
 

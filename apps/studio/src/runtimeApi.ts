@@ -31,7 +31,39 @@ export interface ModelSnapshot {
   keepAliveS?: number;
   idleSeconds?: number;
   loadedAtUnixS?: number;
+  loadCount?: number;
+  loadingStartedAtUnixMs?: number;
 }
+
+export type RuntimeEventPayload =
+  | {
+      type: "modelLoading";
+      modelId: string;
+      estimatedBytes: number;
+      firstLoad?: boolean;
+      startedAtUnixMs?: number;
+    }
+  | {
+      type: "modelLoaded";
+      modelId: string;
+      allocatedBytes: number;
+      deviceAllocatedBytes: number;
+      firstLoad?: boolean;
+      elapsedMs?: number;
+    }
+  | {
+      type: "modelUnloaded";
+      modelId: string;
+      reason: string;
+      deviceAllocatedBytes: number;
+    }
+  | {
+      type: "modelLoadFailed";
+      modelId: string;
+      reason: string;
+      firstLoad?: boolean;
+      elapsedMs?: number;
+    };
 
 export interface JobRecord {
   id: string;

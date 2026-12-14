@@ -31,6 +31,7 @@ import {
 import { copyTextToClipboard } from "./clipboard";
 import { MarkdownView } from "./components/MarkdownView";
 import { SettingsDrawer } from "./components/SettingsDrawer";
+import { TensaLogo } from "./components/TensaLogo";
 import type { RuntimeStatus } from "./runtimeApi";
 import {
   DEFAULT_SETTINGS,
@@ -1210,7 +1211,7 @@ export function App({
           {!activeConv || activeConv.messages.length === 0 ? (
             <div className="mx-auto flex min-h-full max-w-2xl flex-col items-center justify-center px-6 py-8 text-center">
               <div className="mb-4 flex items-center justify-center">
-                <WarmSparkMark className="h-10 w-10" />
+                <TensaLogo className="h-12 w-12 drop-shadow-md" />
               </div>
               <h1 className="font-serif-editorial text-3xl font-normal tracking-tight text-[#141413] sm:text-4xl dark:text-[#F4F3EE]">
                 {timeGreeting()}, {userName}

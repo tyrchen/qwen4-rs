@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <!-- Outer CNC-milled warm obsidian chassis -->
+    <linearGradient id="t-chassis" x1="10" y1="2" x2="54" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2F2C28" />
+      <stop offset="45%" stop-color="#1B1917" />
+      <stop offset="100%" stop-color="#0E0D0C" />
+    </linearGradient>
+
+    <!-- Recessed inner silicon dish -->
+    <linearGradient id="t-dish" x1="32" y1="6" x2="32" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A1816" />
+      <stop offset="100%" stop-color="#121110" />
+    </linearGradient>
+
+    <!-- Ambient warm copper aura radiating from behind the tensor prism -->
+    <radialGradient id="t-aura" cx="32" cy="24" r="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E68665" stop-opacity="0.30" />
+      <stop offset="55%" stop-color="#D97757" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#D97757" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Outer metallic bevel rim -->
+    <linearGradient id="t-rim" x1="12" y1="2" x2="52" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F6D5C7" stop-opacity="0.55" />
+      <stop offset="22%" stop-color="#7B736A" stop-opacity="0.28" />
+      <stop offset="78%" stop-color="#2D2A26" stop-opacity="0.50" />
+      <stop offset="100%" stop-color="#D97757" stop-opacity="0.40" />
+    </linearGradient>
+
+    <!-- Left-lit anodized terracotta-copper facet (top wing left) -->
+    <linearGradient id="t-wing-l" x1="13" y1="16" x2="32" y2="26" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F6AD91" />
+      <stop offset="100%" stop-color="#DF7D5B" />
+    </linearGradient>
+
+    <!-- Right-shaded anodized copper facet (top wing right) -->
+    <linearGradient id="t-wing-r" x1="32" y1="16" x2="51" y2="26" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D97352" />
+      <stop offset="100%" stop-color="#B65132" />
+    </linearGradient>
+
+    <!-- Crisp ivory ceramic left facet (vertical tensor spine) -->
+    <linearGradient id="t-stem-l" x1="27" y1="26" x2="32" y2="51" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFDF9" />
+      <stop offset="100%" stop-color="#EDE7DC" />
+    </linearGradient>
+
+    <!-- Warm brushed stone right facet (vertical tensor spine) -->
+    <linearGradient id="t-stem-r" x1="32" y1="26" x2="37" y2="51" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E5DFD3" />
+      <stop offset="100%" stop-color="#C6BEB0" />
+    </linearGradient>
+
+    <!-- Razor-thin specular top catchlight -->
+    <linearGradient id="t-edge-hi" x1="13" y1="16" x2="51" y2="16" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFE6DC" stop-opacity="0.35" />
+      <stop offset="50%" stop-color="#FFF7F3" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#FFE6DC" stop-opacity="0.25" />
+    </linearGradient>
+  </defs>
+
+  <!-- Outer machined obsidian squircle -->
+  <rect x="2" y="2" width="60" height="60" rx="14.5" fill="url(#t-chassis)" />
+
+  <!-- Subtle stepped inner CNC dish -->
+  <rect x="6" y="6" width="52" height="52" rx="11" fill="url(#t-dish)" stroke="#FFFFFF" stroke-opacity="0.05" stroke-width="0.75" />
+
+  <!-- Subtle etched silicon die framing ticks (4 ultra-fine corner reticles) -->
+  <g stroke="#FAF8F3" stroke-opacity="0.11" stroke-width="0.85" stroke-linecap="square">
+    <path d="M11 15 V11 H15" />
+    <path d="M49 11 H53 V15" />
+    <path d="M11 49 V53 H15" />
+    <path d="M49 53 H53 V49" />
+  </g>
+
+  <!-- Warm copper ambient glow -->
+  <rect x="6" y="6" width="52" height="52" rx="11" fill="url(#t-aura)" />
+
+  <!-- Outer metallic rim bevel -->
+  <rect x="2.5" y="2.5" width="59" height="59" rx="14" stroke="url(#t-rim)" stroke-width="1" />
+
+  <!-- Precision cast shadow beneath the sculpted Tensor-T -->
+  <path
+    d="M13.5 18.2 H50.5 L46.2 26.8 H37.4 V48.8 L32 52.8 L26.6 48.8 V26.8 H17.8 Z"
+    fill="#000000"
+    opacity="0.46"
+  />
+
+  <!-- Sculpted vertical tensor monolith (dual-plane architectural facet) -->
+  <!-- Left light-catching facet -->
+  <path
+    d="M26.8 25.4 L32 28.6 V51.2 L26.8 47.4 Z"
+    fill="url(#t-stem-l)"
+  />
+  <!-- Right warm-shaded facet -->
+  <path
+    d="M32 28.6 L37.2 25.4 V47.4 L32 51.2 Z"
+    fill="url(#t-stem-r)"
+  />
+
+  <!-- Sculpted anodized copper horizontal tensor wing (dual-plane architectural facet) -->
+  <!-- Left bright copper facet -->
+  <path
+    d="M13 16.2 H32 V26.2 L26.8 23.2 H17.6 Z"
+    fill="url(#t-wing-l)"
+  />
+  <!-- Right deep copper facet -->
+  <path
+    d="M32 16.2 H51 L46.4 23.2 H37.2 L32 26.2 Z"
+    fill="url(#t-wing-r)"
+  />
+
+  <!-- Micro specular edge along top chamfer of the copper wing -->
+  <path
+    d="M13.5 16.55 H50.5"
+    stroke="url(#t-edge-hi)"
+    stroke-width="0.9"
+    stroke-linecap="butt"
+  />
+  <!-- Crisp central vertical crest highlight where left & right facets meet -->
+  <path
+    d="M32 16.5 V26.1"
+    stroke="#FFF6F1"
+    stroke-opacity="0.38"
+    stroke-width="0.65"
+  />
+  <path
+    d="M32 28.7 V50.9"
+    stroke="#FFFFFF"
+    stroke-opacity="0.45"
+    stroke-width="0.65"
+  />
+</svg>
