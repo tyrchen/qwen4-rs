@@ -3845,7 +3845,7 @@ Q4_KERNEL_BOUNDS(128, 4) qmm_marlin_bn16_k4_8b(MARLIN_GEMM_ARGS) {
     (void)done;
     marlin_detail::qmm_marlin_bn16_k4_impl<8>(x, w_marlin, sb_marlin, y, p, threadgroup_position_in_grid());
 }
-Q4_KERNEL_BOUNDS(128, 6) qmm_marlin_bn128_32_4b(MARLIN_GEMM_ARGS) {
+Q4_KERNEL_BOUNDS(128, 4) qmm_marlin_bn128_32_4b(MARLIN_GEMM_ARGS) {
     (void)q4_threads_per_grid;
     (void)partial;
     (void)done;
