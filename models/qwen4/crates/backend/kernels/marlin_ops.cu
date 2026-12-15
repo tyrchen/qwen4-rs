@@ -2434,10 +2434,8 @@ __device__ __forceinline__ void qmm_marlin_bn32_impl(
     __shared__ __align__(16) uint sSB[STAGES][2u][16u];
     __shared__ uint s_is_last;
 
-    const uint m_tile = tgid.x;
-    const uint n_tile = tgid.y;
-    const uint m_block = m_tile * BM;
-    const uint n_block = n_tile * BN;
+    const uint m_block = tgid.y * BM;
+    const uint n_block = tgid.x * BN;
     if (m_block >= p.M || n_block >= p.N) {
         return;
     }
