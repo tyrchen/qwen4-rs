@@ -609,7 +609,7 @@ fn test_should_match_sequential_gdn_prefill_across_varlen_batched_modes()
             let y_buf =
                 ctx.alloc_zeroed_buffer(total_s * (hv_d as usize) * 2, Placement::Device)?;
             let ref_out =
-                ctx.alloc_zeroed_buffer(total_s * (hv_d as usize) * 2, Placement::Device)?;
+                ctx.alloc_zeroed_buffer(total_s * (hv_d as usize) * 2, Placement::Host)?;
             {
                 let mut batch = ctx.begin_concurrent_batch(true)?;
                 for pi in 0..b_u {
@@ -706,7 +706,7 @@ fn test_should_match_sequential_gdn_prefill_across_varlen_batched_modes()
 
             // Mega-fused varlen batched prefill path (ONE launch!).
             let var_out =
-                ctx.alloc_zeroed_buffer(total_s * (hv_d as usize) * 2, Placement::Device)?;
+                ctx.alloc_zeroed_buffer(total_s * (hv_d as usize) * 2, Placement::Host)?;
             let var_descs: Vec<GdnVarlenPrefillSlotDesc> = (0..b_u)
                 .map(|pi| {
                     Ok::<_, Box<dyn std::error::Error>>(GdnVarlenPrefillSlotDesc {
@@ -767,9 +767,9 @@ fn test_should_match_sequential_gdn_prefill_across_varlen_batched_modes()
             // 2. Verify persisted `conv_out` + `rec_state` parity by running 1 follow-up decode
             //    step.
             let ref_next_out =
-                ctx.alloc_zeroed_buffer(b_u * (hv_d as usize) * 2, Placement::Device)?;
+                ctx.alloc_zeroed_buffer(b_u * (hv_d as usize) * 2, Placement::Host)?;
             let var_next_out =
-                ctx.alloc_zeroed_buffer(b_u * (hv_d as usize) * 2, Placement::Device)?;
+                ctx.alloc_zeroed_buffer(b_u * (hv_d as usize) * 2, Placement::Host)?;
             let mut tmp_conv_dst = Vec::with_capacity(b_u);
             for _ in 0..b_u {
                 tmp_conv_dst.push(ctx.alloc_zeroed_buffer(conv_bytes, Placement::Device)?);
