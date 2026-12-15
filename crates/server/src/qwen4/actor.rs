@@ -1197,13 +1197,13 @@ fn run_gpu_thread(
                 .saturating_sub(active_sessions.len())
                 .min(PACKED_PREFILL_MAX_PROMPTS);
             let is_packable = |req: &GenerateCommand, pc: &PrefixCache| -> bool {
-                // Only defer to prefix-cache cloning when a substantial prefix (>= 64 tokens or
-                // >= 75% of the prompt) is already cached; a tiny chat-template system header
-                // (~19 tokens) is ~14x faster via one Packed Prefill than 32 serial prefills
-                // (`clade:RFC-131` M0).
+                // Only defer to prefix-cache cloning when a genuinely long prefix (>= 128 tokens)
+                // is already cached; for short prompts (< 128 tokens), one Packed Prefill across
+                // the entire burst is ~5–15x faster than N serial cache clones + 1-token prefills
+                // (`clade:RFC-131`, `clade:RFC-132`).
+                const MIN_PACK_SKIP_PREFIX_HIT: usize = 128;
                 let hit_len = pc.longest_match_len(&req.prompt_ids);
-                let major_cache_hit = hit_len >= 64
-                    || hit_len.saturating_mul(4) >= req.prompt_ids.len().saturating_mul(3);
+                let major_cache_hit = hit_len >= MIN_PACK_SKIP_PREFIX_HIT;
                 !req.cancel.load(Ordering::Relaxed)
                     && req.base_state_id.is_none()
                     && req.matcher.is_none()
@@ -1213,23 +1213,23 @@ fn run_gpu_thread(
                     && !qwen4_rs_engine::SamplingConfig::from_sampling_params(&req.params)
                         .has_penalties()
             };
-            let shares_prefix_with_other =
-                |idx: usize, queue: &VecDeque<GenerateCommand>| -> bool {
-                    let p = &queue[idx].prompt_ids;
-                    // Require a substantial shared prefix (>= 64 tokens or >= 75% of prompt length)
-                    // so distinct chat prompts sharing only a ~19-token template header still pack!
-                    let thresh = 64_usize
-                        .min(p.len().saturating_mul(3) / 4)
-                        .max(MIN_AUTO_PREFIX_HIT);
-                    if p.len() < thresh {
-                        return false;
-                    }
-                    let head = &p[..thresh];
-                    queue
-                        .iter()
-                        .enumerate()
-                        .any(|(j, other)| j != idx && other.prompt_ids.get(..thresh) == Some(head))
-                };
+            let shares_prefix_with_other = |idx: usize,
+                                            queue: &VecDeque<GenerateCommand>|
+             -> bool {
+                let p = &queue[idx].prompt_ids;
+                // Only split out into serial prefix-cache cloning when sibling requests share
+                // a genuinely long prefix (>= 128 tokens); short bursts (Distinct or SamePrompt
+                // < 128 tokens) are ~5–10x faster via ONE Packed Multi-Prompt Prefill!
+                const MIN_SHARED_PREFIX_FOR_SERIAL_CLONE: usize = 128;
+                if p.len() < MIN_SHARED_PREFIX_FOR_SERIAL_CLONE {
+                    return false;
+                }
+                let head = &p[..MIN_SHARED_PREFIX_FOR_SERIAL_CLONE];
+                queue.iter().enumerate().any(|(j, other)| {
+                    j != idx
+                        && other.prompt_ids.get(..MIN_SHARED_PREFIX_FOR_SERIAL_CLONE) == Some(head)
+                })
+            };
 
             let mut pack_count = 0_usize;
             let mut pack_tokens = 0_usize;
@@ -1651,9 +1651,9 @@ fn run_gpu_thread(
                             Vec::with_capacity(cur_sessions.len());
                         let mut quantum_step = 0_usize;
 
-                        // Track high-batch steady-state bucket for zero-allocation ramp-down
-                        // padding (`clade:RFC-131` M0).
-                        if cur_sessions.len() >= 8 && cur_sessions.len() >= pad_bucket {
+                        // Track high-batch steady-state power-of-two bucket for zero-recapture
+                        // ramp-down padding (`clade:RFC-131`, `clade:RFC-132`).
+                        if cur_sessions.len() >= 4 && cur_sessions.len() >= pad_bucket {
                             pad_bucket = cur_sessions.len();
                             pad_caches.clear();
                         }
@@ -1663,16 +1663,22 @@ fn run_gpu_thread(
                             // Evict any stale pad caches that are approaching `max_ctx`.
                             pad_caches
                                 .retain(|c| c.processed_tokens.saturating_add(32) < c.max_ctx);
-                            let pad_count = if pad_bucket >= 8
-                                && real_b >= (pad_bucket * 3) / 4
-                                && real_b < pad_bucket
-                            {
+                            // Power-of-two ramp-down buckets (32 -> 16 -> 8 -> 4 -> 2): keep the
+                            // active CUDA Graph bucket pinned while `real_b > pad_bucket / 2`,
+                            // then halve once to the next cached power-of-two bucket without
+                            // discarding reusable pad caches!
+                            if pad_bucket >= 4 && real_b <= pad_bucket / 2 {
+                                let next_bucket = if real_b >= 2 {
+                                    real_b.next_power_of_two().min(pad_bucket / 2)
+                                } else {
+                                    0
+                                };
+                                pad_bucket = next_bucket;
+                                pad_caches.truncate(pad_bucket.saturating_sub(real_b));
+                            }
+                            let pad_count = if pad_bucket >= 4 && real_b < pad_bucket {
                                 (pad_bucket - real_b).min(pad_caches.len())
                             } else {
-                                if real_b < (pad_bucket * 3) / 4 {
-                                    pad_caches.clear();
-                                    pad_bucket = if real_b >= 8 { real_b } else { 0 };
-                                }
                                 0
                             };
 
@@ -1727,6 +1733,9 @@ fn run_gpu_thread(
                             let mut any_finished = false;
 
                             if chosen_k >= 1 {
+                                let all_unbounded = cur_sessions
+                                    .iter()
+                                    .all(|s| s.session.remaining_tokens() > chosen_k);
                                 scratch_max_accept.clear();
                                 scratch_max_accept.extend(
                                     cur_sessions.iter().map(|s| s.session.remaining_tokens()),
@@ -1836,7 +1845,8 @@ fn run_gpu_thread(
                                                 // slot while peer sessions still have >= 2 tokens
                                                 // left to decode, avoiding B-1/B-2 graph
                                                 // recaptures!
-                                                let keep_as_pad = pad_bucket >= 8
+                                                let keep_as_pad = pad_bucket >= 4
+                                                    && next_sessions.len() >= 2
                                                     && next_sessions
                                                         .iter()
                                                         .any(|s| s.session.remaining_tokens() >= 2)
@@ -1868,13 +1878,24 @@ fn run_gpu_thread(
                                                 );
                                             }
                                         }
-                                        adaptive_mtp.observe_with_cycle_ms(
-                                            step_acc,
-                                            step_drafted,
-                                            real_b,
-                                            chosen_k,
-                                            mtp_t0.elapsed().as_secs_f32() * 1e3,
-                                        );
+                                        // Only feed steady-state, full-batch, unclipped cycles into
+                                        // `adaptive_mtp` so ramp-down truncation (`remaining <= K`)
+                                        // and one-time CUDA Graph instantiation spikes never poison
+                                        // `ewma_accept` or `ewma_tps_k2` (`clade:RFC-132`).
+                                        let cycle_ms = mtp_t0.elapsed().as_secs_f32() * 1e3;
+                                        if !any_finished
+                                            && pad_count == 0
+                                            && all_unbounded
+                                            && cycle_ms < 60.0
+                                        {
+                                            adaptive_mtp.observe_with_cycle_ms(
+                                                step_acc,
+                                                step_drafted,
+                                                real_b,
+                                                chosen_k,
+                                                cycle_ms,
+                                            );
+                                        }
                                     }
                                     Err(e) => {
                                         let _ = ws.drain_pending();

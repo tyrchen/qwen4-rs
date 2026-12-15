@@ -3457,10 +3457,6 @@ Q4_KERNEL_BOUNDS(128, 4) qmm_marlin32_4b(MARLIN_GEMM_ARGS) {
     (void)q4_threads_per_grid;
     marlin_detail::qmm_marlin_impl<4, 32u>(x, w_marlin, sb_marlin, y, partial, done, p, threadgroup_position_in_grid());
 }
-Q4_KERNEL_BOUNDS(128, 4) qmm_marlin48_4b(MARLIN_GEMM_ARGS) {
-    (void)q4_threads_per_grid;
-    marlin_detail::qmm_marlin_impl<4, 48u>(x, w_marlin, sb_marlin, y, partial, done, p, threadgroup_position_in_grid());
-}
 Q4_KERNEL_BOUNDS(128, 4) qmm_marlin16_8b(MARLIN_GEMM_ARGS) {
     (void)q4_threads_per_grid;
     marlin_detail::qmm_marlin_impl<8, 16u>(x, w_marlin, sb_marlin, y, partial, done, p, threadgroup_position_in_grid());
@@ -3760,7 +3756,6 @@ Q4_KERNEL_BOUNDS(128, 6) moe_marlin_gemv_down_combine_4b(
 
 MARLIN_STUB_GEMM(qmm_marlin16_4b)
 MARLIN_STUB_GEMM(qmm_marlin32_4b)
-MARLIN_STUB_GEMM(qmm_marlin48_4b)
 MARLIN_STUB_GEMM(qmm_marlin16_8b)
 MARLIN_STUB_GEMM(qmm_marlin32_8b)
 MARLIN_STUB_GEMM(qmm_marlin_swiglu16_4b)

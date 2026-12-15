@@ -997,7 +997,11 @@ impl<B: Backend> ModelCache<B> {
                                dmax: u32|
          -> Result<()> {
             if so > 0 {
-                let copy_elems = so * hd;
+                // Quantize copy lengths to coarse buckets (64 tokens / 4 indexer blocks) so
+                // `clone_on_gpu` reuses one cached CUDA graph instead of re-instantiating a
+                // 128-launch graph for every distinct integer `processed_tokens` (`clade:RFC-132`).
+                let copy_toks = so.next_multiple_of(64).min(smax).min(dmax);
+                let copy_elems = copy_toks * hd;
                 for h in 0..hk {
                     let src_off = h * smax * hd;
                     let dst_off = h * dmax * hd;
@@ -1006,7 +1010,9 @@ impl<B: Backend> ModelCache<B> {
                 }
                 let cur_blocks = so / r;
                 if cur_blocks > 0 {
-                    pipes.copy_bf16_slice(b, sbk.view(), dbk.view(), 0, 0, cur_blocks * idx_d)?;
+                    let max_blocks = (smax / r).min(dmax / r);
+                    let copy_blocks = cur_blocks.next_multiple_of(4).min(max_blocks);
+                    pipes.copy_bf16_slice(b, sbk.view(), dbk.view(), 0, 0, copy_blocks * idx_d)?;
                 }
             }
             copy_buf(b, spk, dpk)?;
@@ -1040,8 +1046,7 @@ impl<B: Backend> ModelCache<B> {
                         copy_buf(&mut batch, &sp[*spa], &dp[0])?;
                     }
                     if let (Some(st), Some(dt)) = (spt, dpt) {
-                        let vals = st[*spa].to_vec::<i32>()?;
-                        dt[0] = ctx.buffer_from_slice(&vals)?;
+                        copy_buf(&mut batch, &st[*spa], &dt[0])?;
                     }
                     *dpa = 0;
                 }
