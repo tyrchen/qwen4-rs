@@ -57,6 +57,9 @@ struct BatchedSlotKernels<B: Backend> {
     /// Sparse reject replay `[fmt (0=fp32, 1=fp16, 2=int8)]` paired with 1-Write Optimistic GDN
     /// Verify.
     gdn_reject_replay: Option<[B::Kernel; 3]>,
+    /// Mega-fused variable-length batched GDN prefill `[fmt (0=fp32, 1=fp16, 2=int8)]`
+    /// (`clade:RFC-132`).
+    gdn_varlen_prefill: Option<[B::Kernel; 3]>,
     qsa_indexer_update: B::Kernel,
     qsa_qk_rope_kv: B::Kernel,
     qsa_dense_sdpa_gated: B::Kernel,
@@ -395,34 +398,40 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
                     None,
                 )
             };
-            let (gdn_fused_verify_1write, gdn_reject_replay) = if tuning.marlin_sm80 {
-                (
-                    Some([
-                        [
-                            lib.kernel("gdn_fused_verify2_1write_batched_native")?,
-                            lib.kernel("gdn_fused_verify2_1write_batched_fp16_native")?,
-                            lib.kernel("gdn_fused_verify2_1write_batched_int8_native")?,
-                        ],
-                        [
-                            lib.kernel("gdn_fused_verify3_1write_batched_native")?,
-                            lib.kernel("gdn_fused_verify3_1write_batched_fp16_native")?,
-                            lib.kernel("gdn_fused_verify3_1write_batched_int8_native")?,
-                        ],
-                        [
-                            lib.kernel("gdn_fused_verify4_1write_batched_native")?,
-                            lib.kernel("gdn_fused_verify4_1write_batched_fp16_native")?,
-                            lib.kernel("gdn_fused_verify4_1write_batched_int8_native")?,
-                        ],
-                    ]),
-                    Some([
-                        lib.kernel("gdn_reject_replay_batched_native")?,
-                        lib.kernel("gdn_reject_replay_batched_fp16_native")?,
-                        lib.kernel("gdn_reject_replay_batched_int8_native")?,
-                    ]),
-                )
-            } else {
-                (None, None)
-            };
+            let (gdn_fused_verify_1write, gdn_reject_replay, gdn_varlen_prefill) =
+                if tuning.marlin_sm80 {
+                    (
+                        Some([
+                            [
+                                lib.kernel("gdn_fused_verify2_1write_batched_native")?,
+                                lib.kernel("gdn_fused_verify2_1write_batched_fp16_native")?,
+                                lib.kernel("gdn_fused_verify2_1write_batched_int8_native")?,
+                            ],
+                            [
+                                lib.kernel("gdn_fused_verify3_1write_batched_native")?,
+                                lib.kernel("gdn_fused_verify3_1write_batched_fp16_native")?,
+                                lib.kernel("gdn_fused_verify3_1write_batched_int8_native")?,
+                            ],
+                            [
+                                lib.kernel("gdn_fused_verify4_1write_batched_native")?,
+                                lib.kernel("gdn_fused_verify4_1write_batched_fp16_native")?,
+                                lib.kernel("gdn_fused_verify4_1write_batched_int8_native")?,
+                            ],
+                        ]),
+                        Some([
+                            lib.kernel("gdn_reject_replay_batched_native")?,
+                            lib.kernel("gdn_reject_replay_batched_fp16_native")?,
+                            lib.kernel("gdn_reject_replay_batched_int8_native")?,
+                        ]),
+                        Some([
+                            lib.kernel("gdn_varlen_prefill_batched_native")?,
+                            lib.kernel("gdn_varlen_prefill_batched_fp16_native")?,
+                            lib.kernel("gdn_varlen_prefill_batched_int8_native")?,
+                        ]),
+                    )
+                } else {
+                    (None, None, None)
+                };
             Some(BatchedSlotKernels {
                 gdn_pre_gbeta: lib.kernel("gdn_pre_gbeta_batched_native")?,
                 gdn_step: lib.kernel("gdn_step_batched_native")?,
@@ -441,6 +450,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
                 gdn_step_norm_gated_verify3_int8,
                 gdn_fused_verify_1write,
                 gdn_reject_replay,
+                gdn_varlen_prefill,
                 qsa_indexer_update: lib.kernel("qsa_indexer_update_blocks_batched_native")?,
                 qsa_qk_rope_kv: lib.kernel("qsa_qk_norm_rope_kv_write_batched_native")?,
                 qsa_dense_sdpa_gated: lib.kernel("qsa_dense_sdpa_gated_batched_native")?,
@@ -4018,6 +4028,71 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_buffer(8, out)?;
         batch.set_bytes(9, &params)?;
         batch.dispatch_threadgroups((1, params.hv as usize, params.s as usize), (32, 8, 1))
+    }
+
+    /// Returns `true` when Mega-Fused Variable-Length Batched GDN Prefill is available on this
+    /// backend (`clade:RFC-132`).
+    #[must_use]
+    pub fn has_gdn_varlen_prefill(&self) -> bool {
+        self.batched_slots
+            .as_ref()
+            .is_some_and(|bs| bs.gdn_varlen_prefill.is_some())
+    }
+
+    /// Encodes Mega-Fused Variable-Length Batched GDN Prefill (`clade:RFC-132`): replaces `2 * B`
+    /// per-prompt launches (`gdn_pre_gbeta` + `gdn_step_only_typed`) + `gdn_norm_gated` with ONE
+    /// launch (`grid = (1, HV, B)`, `block = (32, 16, 1)`), keeping the `128x128` head state in
+    /// registers across all prompt tokens and skipping initial state reads when `zero_init != 0`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_varlen_prefill_batched(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        slots: B::View<'_>,
+        conv_w: B::View<'_>,
+        a_log: B::View<'_>,
+        dt_bias: B::View<'_>,
+        norm_w: B::View<'_>,
+        out: B::View<'_>,
+        params: GdnParams,
+        state_mode: u8,
+    ) -> Result<()> {
+        let Some(bs) = &self.batched_slots else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_varlen_prefill_batched",
+                reason: "batched slot table kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let Some(table) = &bs.gdn_varlen_prefill else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_varlen_prefill_batched",
+                reason: "varlen batched GDN prefill kernels unavailable on this backend".to_owned(),
+            });
+        };
+        if params.d != 128 || params.conv_k != 4 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_varlen_prefill_batched",
+                reason: format!(
+                    "varlen batched GDN prefill requires D==128 and conv_k==4, got d={}, conv_k={}",
+                    params.d, params.conv_k
+                ),
+            });
+        }
+        let f_idx = usize::from(state_mode.min(2));
+        batch.set_kernel(&table[f_idx])?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, slots)?;
+        batch.set_buffer(2, conv_w)?;
+        batch.set_buffer(3, a_log)?;
+        batch.set_buffer(4, dt_bias)?;
+        batch.set_buffer(5, norm_w)?;
+        batch.set_buffer(6, out)?;
+        batch.set_bytes(7, &params)?;
+        batch.dispatch_threadgroups((1, params.hv as usize, params.s as usize), (32, 16, 1))
     }
 
     /// Returns `true` when Mega-Fused 1-Write Optimistic GDN Verify (`STEPS in {2, 3, 4}`) and

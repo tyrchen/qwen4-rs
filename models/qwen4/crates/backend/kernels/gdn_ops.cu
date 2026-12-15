@@ -196,6 +196,19 @@ struct GdnVerify1WriteSlotDesc {
     unsigned long long _pad;
 };
 
+// 40-byte slot descriptor for Mega-Fused Varlen Batched GDN Prefill (`clade:RFC-132`).
+// Byte-identical to Rust `#[repr(C)] GdnVarlenPrefillSlotDesc`.
+struct GdnVarlenPrefillSlotDesc {
+    unsigned long long rec_state;
+    unsigned long long conv_in;
+    unsigned long long conv_out;
+    uint tok_off;
+    uint tok_len;
+    uint zero_init;
+    uint _pad;
+};
+static_assert(sizeof(GdnVarlenPrefillSlotDesc) == 40, "GdnVarlenPrefillSlotDesc size mismatch");
+
 // Vectorized coalesced INT8 per-row scale preload/flush (`clade:RFC-131` M1):
 // One warp loads or stores all 128 FP16 scales for `(hv, 0..128)` as 32x `uint2` (256 bytes,
 // 2 cache sectors) instead of 128 uncoalesced 2-byte scalar transactions in the hot loop.
@@ -2313,6 +2326,246 @@ __device__ __forceinline__ void gdn_reject_replay_batched_impl(
     }
 }
 
+// Mega-Fused Variable-Length Batched GDN Prefill (`clade:RFC-132`):
+// Replaces `2 * B` per-prompt launches (`gdn_pre_gbeta` + `gdn_step_only_typed`) + `gdn_norm_gated`
+// with ONE launch (`grid = (1, HV, B)`, `block = (32, 16, 1)` = 512 threads = 16 warps/CTA).
+// Keeps the entire 128x128 head state in registers (`8 rows x 4 cols = 32 floats/thread`, zero
+// spills) across all `t in 0..tok_len`, fuses Conv1d + SiLU + QK-Norm + (g, beta) + recurrence +
+// Gated RMSNorm directly into `out`, and skips initial state/conv reads when `zero_init != 0`
+// (eliminating per-cache `cuMemsetD8Async` resets for recycled/fresh caches!).
+template <int STATE_FMT>
+__device__ __forceinline__ void gdn_varlen_prefill_batched_impl(
+    const bfloat* __restrict__ proj_all,
+    const GdnVarlenPrefillSlotDesc* __restrict__ slots,
+    const bfloat* __restrict__ conv_w,
+    const float* __restrict__ a_log,
+    const bfloat* __restrict__ dt_bias,
+    const bfloat* __restrict__ norm_w,
+    bfloat* __restrict__ out,
+    const GdnParams& p,
+    uint3 tgid
+) {
+    const uint hv = tgid.y;
+    const uint b = tgid.z;
+    if (hv >= p.HV || b >= p.S) return;
+
+    const GdnVarlenPrefillSlotDesc desc = slots[b];
+    const uint tok_len = desc.tok_len;
+    if (tok_len == 0u) return;
+
+    __shared__ float s_cw[3u][4u][128u];
+    __shared__ float s_nw[128u];
+    __shared__ float s_q[128u];
+    __shared__ float s_k[128u];
+    __shared__ float s_v[128u];
+    __shared__ float s_y[128u];
+    __shared__ float s_gb[2u];
+    __shared__ float s_in_sc[128u];
+    __shared__ ushort s_out_sc[128u];
+
+    const uint lane = thread_index_in_simdgroup();
+    const uint warp = simdgroup_index_in_threadgroup();
+    const uint d_lane = lane * 4u;
+    const uint ratio = p.HV / p.HK;
+    const uint hk = hv / ratio;
+    const uint total_heads = 2u * p.HK + p.HV;
+    const uint conv_dim = total_heads * 128u;
+    const uint tok_off = desc.tok_off;
+    const bool zero_init = (desc.zero_init != 0u);
+
+    const bfloat* proj_base = proj_all + size_t(tok_off) * size_t(p.in_stride);
+    const bfloat* prev_conv = reinterpret_cast<const bfloat*>(desc.conv_in);
+    bfloat* new_conv = reinterpret_cast<bfloat*>(desc.conv_out);
+    void* rec_state = reinterpret_cast<void*>(desc.rec_state);
+
+    // Prologue: preload conv_w (warps 0..2), norm_w (warp 3), and INT8 scales (warp 4).
+    if (warp < 3u) {
+        const uint head_w = (warp == 0u) ? hk : ((warp == 1u) ? (p.HK + hk) : (2u * p.HK + hv));
+        const uint ch0 = head_w * 128u + d_lane;
+        const F4 w0 = load_bf4(conv_w + size_t(ch0 + 0u) * 4u);
+        const F4 w1 = load_bf4(conv_w + size_t(ch0 + 1u) * 4u);
+        const F4 w2 = load_bf4(conv_w + size_t(ch0 + 2u) * 4u);
+        const F4 w3 = load_bf4(conv_w + size_t(ch0 + 3u) * 4u);
+        s_cw[warp][0u][d_lane + 0u] = w0.x; s_cw[warp][0u][d_lane + 1u] = w1.x;
+        s_cw[warp][0u][d_lane + 2u] = w2.x; s_cw[warp][0u][d_lane + 3u] = w3.x;
+        s_cw[warp][1u][d_lane + 0u] = w0.y; s_cw[warp][1u][d_lane + 1u] = w1.y;
+        s_cw[warp][1u][d_lane + 2u] = w2.y; s_cw[warp][1u][d_lane + 3u] = w3.y;
+        s_cw[warp][2u][d_lane + 0u] = w0.z; s_cw[warp][2u][d_lane + 1u] = w1.z;
+        s_cw[warp][2u][d_lane + 2u] = w2.z; s_cw[warp][2u][d_lane + 3u] = w3.z;
+        s_cw[warp][3u][d_lane + 0u] = w0.w; s_cw[warp][3u][d_lane + 1u] = w1.w;
+        s_cw[warp][3u][d_lane + 2u] = w2.w; s_cw[warp][3u][d_lane + 3u] = w3.w;
+    } else if (warp == 3u) {
+        const F4 nw = load_bf4(norm_w + d_lane);
+        s_nw[d_lane + 0u] = nw.x; s_nw[d_lane + 1u] = nw.y;
+        s_nw[d_lane + 2u] = nw.z; s_nw[d_lane + 3u] = nw.w;
+    } else if (warp == 4u) {
+        if constexpr (STATE_FMT == 2) {
+            if (!zero_init) {
+                preload_int8_scales_warp(rec_state, hv, p.HV, 128u, lane, s_in_sc);
+            }
+        }
+    }
+    threadgroup_barrier_all();
+
+    const float a_exp = expf(a_log[hv]);
+    const float dt_b = float(dt_bias[hv]);
+    const size_t st_head_base = size_t(hv) * 128u * 128u;
+    const uint dv_warp_base = warp * 8u;
+
+    float st[8u][4u];
+    if (zero_init) {
+#pragma unroll
+        for (uint r = 0u; r < 8u; ++r) {
+            st[r][0u] = 0.0f; st[r][1u] = 0.0f; st[r][2u] = 0.0f; st[r][3u] = 0.0f;
+        }
+    } else {
+#pragma unroll
+        for (uint r = 0u; r < 8u; ++r) {
+            const uint dv = dv_warp_base + r;
+            const size_t row_off = st_head_base + size_t(dv) * 128u + d_lane;
+            const float sc = (STATE_FMT == 2) ? s_in_sc[dv] : 0.0f;
+            const float4 sv = load_state4_cs_sc<STATE_FMT>(rec_state, row_off, sc);
+            st[r][0u] = sv.x; st[r][1u] = sv.y; st[r][2u] = sv.z; st[r][3u] = sv.w;
+        }
+    }
+
+    for (uint t = 0u; t < tok_len; ++t) {
+        // Stage A: Warps 0/1/2 compute Q/K/V via causal Conv1d + SiLU + L2-norm; Warp 3 computes (g, beta).
+        if (warp < 3u) {
+            const uint head_w = (warp == 0u) ? hk : ((warp == 1u) ? (p.HK + hk) : (2u * p.HK + hv));
+            const uint ch0 = head_w * 128u + d_lane;
+            float acc[4u] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (uint k = 0u; k < 4u; ++k) {
+                const int t_in = int(t) + int(k) - 3;
+                F4 tap;
+                if (t_in < 0) {
+                    tap = zero_init
+                        ? F4{0.0f, 0.0f, 0.0f, 0.0f}
+                        : load_bf4(prev_conv + size_t(t_in + 3) * size_t(conv_dim) + ch0);
+                } else {
+                    tap = load_bf4(proj_base + size_t(t_in) * size_t(p.in_stride) + ch0);
+                }
+                acc[0u] = fmaf(tap.x, s_cw[warp][k][d_lane + 0u], acc[0u]);
+                acc[1u] = fmaf(tap.y, s_cw[warp][k][d_lane + 1u], acc[1u]);
+                acc[2u] = fmaf(tap.z, s_cw[warp][k][d_lane + 2u], acc[2u]);
+                acc[3u] = fmaf(tap.w, s_cw[warp][k][d_lane + 3u], acc[3u]);
+            }
+            float sum_sq = 0.0f;
+#pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                const float sv = acc[i] / (1.0f + expf(-acc[i]));
+                acc[i] = sv;
+                if (warp < 2u) sum_sq = fmaf(sv, sv, sum_sq);
+            }
+            if (warp == 0u) {
+                const float sc = rsqrtf(simd_sum(sum_sq) + 1e-6f) * rsqrtf(128.0f);
+                s_q[d_lane + 0u] = acc[0u] * sc; s_q[d_lane + 1u] = acc[1u] * sc;
+                s_q[d_lane + 2u] = acc[2u] * sc; s_q[d_lane + 3u] = acc[3u] * sc;
+            } else if (warp == 1u) {
+                const float sc = rsqrtf(simd_sum(sum_sq) + 1e-6f);
+                s_k[d_lane + 0u] = acc[0u] * sc; s_k[d_lane + 1u] = acc[1u] * sc;
+                s_k[d_lane + 2u] = acc[2u] * sc; s_k[d_lane + 3u] = acc[3u] * sc;
+            } else {
+                s_v[d_lane + 0u] = acc[0u]; s_v[d_lane + 1u] = acc[1u];
+                s_v[d_lane + 2u] = acc[2u]; s_v[d_lane + 3u] = acc[3u];
+            }
+        } else if (warp == 3u && lane == 0u) {
+            const size_t row = size_t(t) * size_t(p.in_stride);
+            const float av = float(proj_base[row + p.a_off + hv]) + dt_b;
+            const float sp = (av > 20.0f) ? av : logf(1.0f + expf(av));
+            s_gb[0u] = expf(-a_exp * sp);
+            const float bv = float(proj_base[row + p.b_off + hv]);
+            s_gb[1u] = 1.0f / (1.0f + expf(-bv));
+        }
+        threadgroup_barrier_all();
+
+        // Stage B: All 16 warps update their 8 register-resident rows in parallel.
+        const float gt = s_gb[0u];
+        const float bt = s_gb[1u];
+        const float4 q4 = *reinterpret_cast<const float4*>(&s_q[d_lane]);
+        const float4 k4 = *reinterpret_cast<const float4*>(&s_k[d_lane]);
+#pragma unroll
+        for (uint r = 0u; r < 8u; ++r) {
+            st[r][0u] *= gt; st[r][1u] *= gt; st[r][2u] *= gt; st[r][3u] *= gt;
+            const float kv_p = fmaf(st[r][0u], k4.x,
+                fmaf(st[r][1u], k4.y, fmaf(st[r][2u], k4.z, st[r][3u] * k4.w)));
+            const float delta = (s_v[dv_warp_base + r] - simd_sum(kv_p)) * bt;
+            st[r][0u] = fmaf(k4.x, delta, st[r][0u]);
+            st[r][1u] = fmaf(k4.y, delta, st[r][1u]);
+            st[r][2u] = fmaf(k4.z, delta, st[r][2u]);
+            st[r][3u] = fmaf(k4.w, delta, st[r][3u]);
+            const float y_p = fmaf(st[r][0u], q4.x,
+                fmaf(st[r][1u], q4.y, fmaf(st[r][2u], q4.z, st[r][3u] * q4.w)));
+            const float y_val = simd_sum(y_p);
+            if (lane == 0u) s_y[dv_warp_base + r] = y_val;
+        }
+        threadgroup_barrier_all();
+
+        // Stage C: Warp 0 computes gated RMSNorm from `s_y` directly into `out`.
+        // Safe to overlap with Warps 1..3 starting Stage A of `t + 1` because `s_y` is not
+        // written again until Stage B of `t + 1` (after Stage A's barrier).
+        if (warp == 0u) {
+            const float y0 = s_y[d_lane + 0u];
+            const float y1 = s_y[d_lane + 1u];
+            const float y2 = s_y[d_lane + 2u];
+            const float y3 = s_y[d_lane + 3u];
+            const float sq = fmaf(y0, y0, fmaf(y1, y1, fmaf(y2, y2, y3 * y3)));
+            const float inv_rms = rsqrtf(simd_sum(sq) * (1.0f / 128.0f) + p.eps);
+            const size_t z_off_t = size_t(t) * size_t(p.in_stride) + size_t(p.z_off) + size_t(hv) * 128u + d_lane;
+            const F4 gv = load_bf4(proj_base + z_off_t);
+            const float g4[4u] = {gv.x, gv.y, gv.z, gv.w};
+            const float y4[4u] = {y0, y1, y2, y3};
+            float res[4u];
+#pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                const float sig = 1.0f / (1.0f + expf(-g4[i]));
+                const float act = (p.use_sigmoid != 0u) ? sig : (g4[i] * sig);
+                res[i] = (y4[i] * inv_rms * s_nw[d_lane + i]) * act;
+            }
+            const size_t out_off = (size_t(tok_off + t) * size_t(p.HV) + size_t(hv)) * 128u + d_lane;
+            store_bf4(out + out_off, res[0u], res[1u], res[2u], res[3u]);
+        }
+    }
+
+    // Epilogue 1: persist trailing 3 conv_state rows once per head (v always; q/k on first hv of group).
+    const bool owns_qk = (hv == hk * ratio);
+    if (warp == 2u || (owns_qk && warp < 2u)) {
+        const uint head_w = (warp == 0u) ? hk : ((warp == 1u) ? (p.HK + hk) : (2u * p.HK + hv));
+        const uint ch0 = head_w * 128u + d_lane;
+#pragma unroll
+        for (uint k = 0u; k < 3u; ++k) {
+            const int t_src = int(tok_len) - 3 + int(k);
+            uint2 val_u2;
+            if (t_src < 0) {
+                val_u2 = zero_init
+                    ? make_uint2(0u, 0u)
+                    : *reinterpret_cast<const uint2*>(prev_conv + size_t(t_src + 3) * size_t(conv_dim) + ch0);
+            } else {
+                val_u2 = *reinterpret_cast<const uint2*>(proj_base + size_t(t_src) * size_t(p.in_stride) + ch0);
+            }
+            *reinterpret_cast<uint2*>(new_conv + size_t(k) * size_t(conv_dim) + ch0) = val_u2;
+        }
+    }
+
+    // Epilogue 2: flush final register-resident state once to HBM.
+#pragma unroll
+    for (uint r = 0u; r < 8u; ++r) {
+        const uint dv = dv_warp_base + r;
+        const size_t row_off = st_head_base + size_t(dv) * 128u + d_lane;
+        store_state4_cs_sc<STATE_FMT>(
+            rec_state, row_off, lane,
+            st[r][0u], st[r][1u], st[r][2u], st[r][3u],
+            &s_out_sc[dv]);
+    }
+    if constexpr (STATE_FMT == 2) {
+        threadgroup_barrier_all();
+        if (warp == 0u) {
+            flush_int8_scales_warp(rec_state, hv, p.HV, 128u, lane, s_out_sc);
+        }
+    }
+}
+
 }  // namespace gdn_detail
 
 Q4_KERNEL_BOUNDS(256, 4) gdn_fused_step_batched_native(
@@ -2500,3 +2753,25 @@ GDN_DEFINE_REPLAY(gdn_reject_replay_batched_int8_native, 2)
 
 #undef GDN_DEFINE_REPLAY
 #undef GDN_REPLAY_ARGS
+
+#define GDN_VARLEN_PREFILL_ARGS                                                          \
+    Q4_GRID_PARAM, const bfloat *__restrict__ proj_all,                                  \
+        const gdn_detail::GdnVarlenPrefillSlotDesc *__restrict__ slots,                  \
+        const bfloat *__restrict__ conv_w, const float *__restrict__ a_log,              \
+        const bfloat *__restrict__ dt_bias, const bfloat *__restrict__ norm_w,           \
+        bfloat *__restrict__ out, const gdn_detail::GdnParams p
+
+#define GDN_DEFINE_VARLEN_PREFILL(NAME, FMT)                                             \
+    Q4_KERNEL_BOUNDS(512, 2) NAME(GDN_VARLEN_PREFILL_ARGS) {                             \
+        (void)q4_threads_per_grid;                                                       \
+        gdn_detail::gdn_varlen_prefill_batched_impl<FMT>(                                \
+            proj_all, slots, conv_w, a_log, dt_bias, norm_w, out, p,                     \
+            threadgroup_position_in_grid());                                             \
+    }
+
+GDN_DEFINE_VARLEN_PREFILL(gdn_varlen_prefill_batched_native, 0)
+GDN_DEFINE_VARLEN_PREFILL(gdn_varlen_prefill_batched_fp16_native, 1)
+GDN_DEFINE_VARLEN_PREFILL(gdn_varlen_prefill_batched_int8_native, 2)
+
+#undef GDN_DEFINE_VARLEN_PREFILL
+#undef GDN_VARLEN_PREFILL_ARGS

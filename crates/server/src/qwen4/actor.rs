@@ -1149,11 +1149,54 @@ fn run_gpu_thread(
                 &mut pending_gens,
             );
         }
-        // Adaptive micro-window burst coalescing (`clade:RFC-131` M0):
-        // - Solo B=1 (`pending_gens.len() == 1`): ZERO wait (0.00 ms TTFT impact).
-        // - Concurrent burst (`pending_gens.len() >= 2` while idle): coalesce simultaneous HTTP
-        //   arrivals for up to 1.5 ms (exiting early once `max_active_sessions` are queued or after
-        //   300 us of quiet) so all peers enter ONE Packed Prefill & full-B CUDA Graph.
+        // Adaptive micro-window burst coalescing (`clade:RFC-131` M0, `clade:RFC-132`):
+        // - When idle and the first request arrives (`pending_gens.len() == 1`), wait a tiny 250 us
+        //   micro-probe so concurrent HTTP burst peers join BEFORE Request #1 triggers a ~25 ms
+        //   solo prefill bubble (adds only 0.25 ms to solo B=1 TTFT!).
+        // - Once `pending_gens.len() >= 2`, coalesce simultaneous arrivals for up to 1.5 ms
+        //   (exiting early once `max_active_sessions` are queued or after 300 us of quiet) so all
+        //   peers enter ONE Packed Prefill & full-B CUDA Graph in lockstep.
+        if active_sessions.is_empty()
+            && pending_gens.len() == 1
+            && max_active_sessions > 1
+            && !shutdown.load(Ordering::Acquire)
+        {
+            match rx.recv_timeout(Duration::from_micros(250)) {
+                Ok(ActorCommand::Shutdown) => {
+                    shutdown.store(true, Ordering::Release);
+                }
+                Ok(cmd) => {
+                    dispatch_or_enqueue(
+                        cmd,
+                        &model,
+                        &metrics,
+                        &mut peak_gpu_bytes,
+                        &mut state_pool,
+                        &mut prefix_cache,
+                        &mut pending_gens,
+                    );
+                    while let Ok(more) = rx.try_recv() {
+                        if matches!(more, ActorCommand::Shutdown) {
+                            shutdown.store(true, Ordering::Release);
+                            break;
+                        }
+                        dispatch_or_enqueue(
+                            more,
+                            &model,
+                            &metrics,
+                            &mut peak_gpu_bytes,
+                            &mut state_pool,
+                            &mut prefix_cache,
+                            &mut pending_gens,
+                        );
+                    }
+                }
+                Err(flume::RecvTimeoutError::Timeout) => {}
+                Err(flume::RecvTimeoutError::Disconnected) => {
+                    shutdown.store(true, Ordering::Release);
+                }
+            }
+        }
         if active_sessions.is_empty()
             && pending_gens.len() >= 2
             && pending_gens.len() < max_active_sessions
@@ -1298,8 +1341,10 @@ fn run_gpu_thread(
                             .next_power_of_two()
                             .max(512);
                     let cache_res = match prefix_cache.pop_recycled() {
-                        Some(mut c) => model.reset_cache(&mut c, init_ctx).map(|()| c),
-                        None => model.new_cache(init_ctx),
+                        Some(mut c) => model
+                            .reset_cache_for_batched_prefill(&mut c, init_ctx)
+                            .map(|()| c),
+                        None => model.new_cache_for_batched_prefill(init_ctx),
                     };
                     match cache_res {
                         Ok(c) => {

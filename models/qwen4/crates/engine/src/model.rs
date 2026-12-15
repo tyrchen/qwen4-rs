@@ -20,10 +20,11 @@ use std::{
 
 use qwen4_rs_backend::{
     Backend, BackendError, BatchOptions, BatchedMtpSampleParams, BatchedSampleSlotDesc,
-    CommandList, DeviceBuffer, DeviceCaps, DeviceView, EmbedParams, GdnParams, HcMixParams,
-    HcNormParams, IndexerParams, KernelEncoder, MTP_SPARSE_DIST_M, MarlinWeight, MoeParams,
-    PendingWork, Placement, PleGateParams, PleHashParams, QsaParams, QuantWeight, Qwen4Backend,
-    Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, ResidencySet, SafetensorsRepo,
+    CommandList, DeviceBuffer, DeviceCaps, DeviceView, EmbedParams, GdnParams,
+    GdnVarlenPrefillSlotDesc, HcMixParams, HcNormParams, IndexerParams, KernelEncoder,
+    MTP_SPARSE_DIST_M, MarlinWeight, MoeParams, PendingWork, Placement, PleGateParams,
+    PleHashParams, QsaParams, QuantWeight, Qwen4Backend, Qwen4Kernels, Qwen4QuantExt,
+    Qwen4WeightsExt, ResidencySet, SafetensorsRepo,
 };
 use qwen4_rs_core::{DenseBits, PleBits, SamplingParams, VocabFilter};
 
@@ -511,6 +512,15 @@ pub struct BatchedDecodeWorkspace<B: Backend> {
     prefill_h_save: Option<(usize, B::Buffer)>,
     /// Lazily cached host-visible flat token-ID buffer for packed prefill `(cap_tokens, buf)`.
     prefill_ids_buf: Option<(usize, B::Buffer)>,
+    /// Lazily cached host-visible flat shifted token-ID buffer for packed MTP prefill priming
+    /// `(cap_tokens, buf)` (`clade:RFC-132`).
+    prefill_mtp_ids_buf: Option<(usize, B::Buffer)>,
+    /// Lazily cached host-visible per-layer descriptor table for Mega-Fused Varlen Batched GDN
+    /// Prefill `(cap_bytes, buf)` (`clade:RFC-132`).
+    prefill_gdn_descs: Option<(usize, B::Buffer)>,
+    /// Lazily cached host-visible per-slot sampling descriptors for 1-launch batched prefill
+    /// sampling `(cap_slots, buf)` (`clade:RFC-132`).
+    prefill_sample_descs: Option<(usize, B::Buffer)>,
     /// Provisioned maximum batch size (`scratch.max_s`).
     pub max_batch: u32,
     /// Provisioned maximum context length for sparse indexer scratch.
@@ -1229,6 +1239,13 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
         } else if let Ok(v) = std::env::var("TENSA_GDN_STATE_DTYPE") {
             GdnStateDtype::from_env_str(&v).unwrap_or(GdnStateDtype::Fp32)
         } else if ctx.caps().is_wide_gpu
+            && ctx.recommended_max_working_set_bytes() >= 36 * GIB
+            && pipes.has_gdn_int8_state()
+        {
+            // Bank-conflict-free INT8 GDN (`clade:RFC-132` R3) is both faster than FP16 on A100
+            // (22.95 vs 23.99 ms/cyc at B=32 K=2) and halves GDN state VRAM.
+            GdnStateDtype::Int8PerRow
+        } else if ctx.caps().is_wide_gpu
             && ctx.recommended_max_working_set_bytes() >= 60 * GIB
             && pipes.has_gdn_fp16_state()
         {
@@ -1460,6 +1477,55 @@ impl<B: Backend> Qwen4Model<B> {
             &self.config.text_config,
             required_ctx,
             self.eos_token_id,
+        )
+    }
+
+    /// Resets a recycled [`ModelCache`] in place for [`Self::prefill_batched_sampled`], skipping
+    /// all 60 GDN `cuMemsetD8Async` calls when varlen batched GDN prefill (`zero_init = 1`) is
+    /// available (`clade:RFC-132`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU memset or capacity-growth errors.
+    pub fn reset_cache_for_batched_prefill(
+        &self,
+        cache: &mut ModelCache<B>,
+        required_ctx: u32,
+    ) -> Result<()> {
+        if self.pipes.has_gdn_varlen_prefill()
+            && self.config.text_config.linear_key_head_dim == 128
+            && self.config.text_config.linear_conv_kernel_dim == 4
+        {
+            cache.reset_in_place_lazy(
+                &*self.ctx,
+                &self.pipes,
+                &self.config.text_config,
+                required_ctx,
+                self.eos_token_id,
+            )
+        } else {
+            self.reset_cache(cache, required_ctx)
+        }
+    }
+
+    /// Allocates a fresh 40-layer GPU cache for [`Self::prefill_batched_sampled`], deferring GDN
+    /// zero-initialization to `gdn_varlen_prefill_batched(zero_init=1)` when available
+    /// (`clade:RFC-132`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU allocation errors.
+    pub fn new_cache_for_batched_prefill(&self, max_ctx: u32) -> Result<ModelCache<B>> {
+        let lazy = self.pipes.has_gdn_varlen_prefill()
+            && self.config.text_config.linear_key_head_dim == 128
+            && self.config.text_config.linear_conv_kernel_dim == 4;
+        ModelCache::new_for_batched_prefill(
+            &*self.ctx,
+            &self.config.text_config,
+            max_ctx,
+            self.eos_token_id,
+            self.gdn_state_dtype,
+            lazy,
         )
     }
 
@@ -1747,6 +1813,9 @@ impl<B: Backend> Qwen4Model<B> {
             prefill_scratch: None,
             prefill_h_save: None,
             prefill_ids_buf: None,
+            prefill_mtp_ids_buf: None,
+            prefill_gdn_descs: None,
+            prefill_sample_descs: None,
             max_batch: cap,
             max_ctx,
         })
@@ -4202,24 +4271,6 @@ impl<B: Backend> Qwen4Model<B> {
             let draft2_v = mtp_ws.verify_ids_buf.slice(2 * b * 4, b * 4)?;
             let dist_seg_bytes = b * (MTP_SPARSE_DIST_M as usize) * 8;
             let sd_bytes = b * std::mem::size_of::<BatchedSampleSlotDesc>();
-            if use_stochastic && let Some(sl) = slots {
-                let descs: Vec<BatchedSampleSlotDesc> = sl
-                    .iter()
-                    .map(|s| BatchedSampleSlotDesc {
-                        inv_temp: if s.sampling.is_greedy() {
-                            0.0
-                        } else {
-                            1.0 / s.sampling.temperature
-                        },
-                        top_p: s.sampling.top_p,
-                        min_p: s.sampling.min_p,
-                        top_k: s.sampling.top_k,
-                        rng_seed: s.step_seed,
-                        ..BatchedSampleSlotDesc::default()
-                    })
-                    .collect();
-                mtp_ws.sample_slot_descs.write_slice(&descs)?;
-            }
             let d1_stoch = if use_stochastic {
                 Some((
                     mtp_ws.sample_slot_descs.slice(0, sd_bytes)?,
@@ -7035,9 +7086,135 @@ impl<B: Backend> Qwen4Model<B> {
             let buf = self.ctx.alloc_buffer(cap_bytes, Placement::Device)?;
             ws.prefill_h_save = Some((cap_bytes, buf));
         }
+        if self.mtp.is_some()
+            && ws
+                .prefill_mtp_ids_buf
+                .as_ref()
+                .is_none_or(|(cap, _)| ids_need > *cap)
+        {
+            let cap_ids = ids_need.next_power_of_two().max(512);
+            let buf = self.ctx.alloc_buffer(cap_ids * 4, Placement::Host)?;
+            ws.prefill_mtp_ids_buf = Some((cap_ids, buf));
+        }
+
+        let use_varlen_gdn = self.pipes.has_gdn_varlen_prefill()
+            && tc.linear_key_head_dim == 128
+            && tc.linear_conv_kernel_dim == 4;
+        let gdn_desc_bytes = std::mem::size_of::<GdnVarlenPrefillSlotDesc>();
+        let gdn_table_bytes = self.layers.len() * b * gdn_desc_bytes;
+        if use_varlen_gdn {
+            if ws
+                .prefill_gdn_descs
+                .as_ref()
+                .is_none_or(|(cap, _)| gdn_table_bytes > *cap)
+            {
+                let cap_bytes = gdn_table_bytes.next_power_of_two().max(4096);
+                let buf = self.ctx.alloc_buffer(cap_bytes, Placement::Host)?;
+                ws.prefill_gdn_descs = Some((cap_bytes, buf));
+            }
+            let mut descs = vec![GdnVarlenPrefillSlotDesc::default(); self.layers.len() * b];
+            for (li, layer) in self.layers.iter().enumerate() {
+                if !matches!(layer.mixer, Mixer::Gdn(_)) {
+                    continue;
+                }
+                for (pi, cache) in caches.iter().enumerate() {
+                    let LayerCache::DeltaNet {
+                        conv_state,
+                        conv_active,
+                        recurrent_state,
+                        ..
+                    } = &cache.layers[li]
+                    else {
+                        return Err(EngineError::InvalidInput(
+                            "mismatched GDN cache on packed prefill".to_owned(),
+                        ));
+                    };
+                    let cur_c = *conv_active;
+                    let nxt_c = 1 - cur_c;
+                    let (Some(rec_addr), Some(cin_addr), Some(cout_addr)) = (
+                        recurrent_state.view().gpu_address(),
+                        conv_state[cur_c].view().gpu_address(),
+                        conv_state[nxt_c].view().gpu_address(),
+                    ) else {
+                        return Err(EngineError::InvalidInput(
+                            "missing GPU addresses for varlen GDN prefill".to_owned(),
+                        ));
+                    };
+                    descs[li * b + pi] = GdnVarlenPrefillSlotDesc {
+                        rec_state: rec_addr,
+                        conv_in: cin_addr,
+                        conv_out: cout_addr,
+                        tok_off: u32::try_from(offsets[pi]).unwrap_or(0),
+                        tok_len: lens[pi],
+                        zero_init: u32::from(cache.processed_tokens == 0 || cache.gdn_state_dirty),
+                        _pad: 0,
+                    };
+                }
+            }
+            if let Some((_, ref mut gdn_descs_buf)) = ws.prefill_gdn_descs {
+                gdn_descs_buf.write_slice(&descs)?;
+            }
+        } else {
+            for cache in caches.iter_mut() {
+                cache.flush_dirty_gdn(&self.ctx)?;
+            }
+        }
+
+        let use_batched_stochastic_sample = slots.is_some_and(|sl| {
+            sl.iter().any(|s| !s.sampling.is_greedy())
+                && sl.iter().all(|s| {
+                    s.grammar_mask.is_none()
+                        && !(s.sampling.has_penalties()
+                            && s.penalty_bufs.as_ref().is_some_and(|(_, _, n)| *n > 0))
+                })
+        });
+        if use_batched_stochastic_sample && let Some(sl) = slots {
+            if ws
+                .prefill_sample_descs
+                .as_ref()
+                .is_none_or(|(cap, _)| b > *cap)
+            {
+                let cap_slots = b.next_power_of_two().max(32);
+                let buf = self.ctx.alloc_buffer(
+                    cap_slots * std::mem::size_of::<BatchedSampleSlotDesc>(),
+                    Placement::Host,
+                )?;
+                ws.prefill_sample_descs = Some((cap_slots, buf));
+            }
+            let sample_descs: Vec<BatchedSampleSlotDesc> = sl
+                .iter()
+                .map(|s| BatchedSampleSlotDesc {
+                    inv_temp: if s.sampling.is_greedy() {
+                        0.0
+                    } else {
+                        1.0 / s.sampling.temperature
+                    },
+                    top_p: s.sampling.top_p,
+                    min_p: s.sampling.min_p,
+                    top_k: s.sampling.top_k,
+                    rng_seed: s.step_seed,
+                    ..BatchedSampleSlotDesc::default()
+                })
+                .collect();
+            if let Some((_, ref mut sbuf)) = ws.prefill_sample_descs {
+                sbuf.write_slice(&sample_descs)?;
+            }
+        }
 
         if let Some((_, ref mut ids_buf)) = ws.prefill_ids_buf {
             ids_buf.write_slice(&flat_ids)?;
+        }
+        if self.mtp.is_some()
+            && let Some((_, ref mut mtp_ids_buf)) = ws.prefill_mtp_ids_buf
+        {
+            let mut shifted_ids = Vec::with_capacity(ids_need);
+            for p in prompts {
+                if p.len() > 1 {
+                    shifted_ids.extend_from_slice(&p[1..]);
+                }
+                shifted_ids.push(0);
+            }
+            mtp_ids_buf.write_slice(&shifted_ids)?;
         }
         let Some((_, _, ref prefill_scratch)) = ws.prefill_scratch else {
             return Err(EngineError::InvalidInput(
@@ -7051,6 +7228,21 @@ impl<B: Backend> Qwen4Model<B> {
         };
         let h_save = if self.mtp.is_some() {
             ws.prefill_h_save.as_ref().map(|(_, b)| b)
+        } else {
+            None
+        };
+        let mtp_ids_buf = if self.mtp.is_some() {
+            ws.prefill_mtp_ids_buf.as_ref().map(|(_, b)| b)
+        } else {
+            None
+        };
+        let gdn_descs_buf = if use_varlen_gdn {
+            ws.prefill_gdn_descs.as_ref().map(|(_, b)| b)
+        } else {
+            None
+        };
+        let sample_descs_buf = if use_batched_stochastic_sample {
+            ws.prefill_sample_descs.as_ref().map(|(_, b)| b)
         } else {
             None
         };
@@ -7313,38 +7505,145 @@ impl<B: Backend> Qwen4Model<B> {
                         total_s,
                     )?;
                     batch.barrier()?;
-                    // Stage 1: concurrent per-prompt `gdn_pre_gbeta`
-                    for (pi, cache) in caches.iter().enumerate() {
-                        let LayerCache::DeltaNet {
-                            conv_state,
-                            conv_active,
-                            ..
-                        } = &cache.layers[li]
-                        else {
-                            return Err(EngineError::InvalidInput(
-                                "mismatched GDN cache on packed prefill".to_owned(),
-                            ));
-                        };
-                        let cur_c = *conv_active;
-                        let nxt_c = 1 - cur_c;
-                        let off = offsets[pi];
-                        let len = lens[pi];
-                        let len_u = len as usize;
-                        self.pipes.gdn_pre_gbeta(
+                    if let Some(gdn_descs) = gdn_descs_buf {
+                        // Mega-Fused Varlen Batched GDN Prefill (`clade:RFC-132`): replaces 2*B
+                        // per-prompt launches + gdn_norm_gated with ONE launch (`grid=(1, HV, B)`),
+                        // keeping 128x128 head state in registers across all prompt tokens and
+                        // skipping initial state reads when `zero_init = 1`!
+                        self.pipes.gdn_varlen_prefill_batched(
                             &mut batch,
-                            in_proj_v.subslice(off * in_stride_bytes, len_u * in_stride_bytes)?,
-                            conv_state[cur_c].view(),
-                            conv_state[nxt_c].view(),
+                            in_proj_v,
+                            gdn_descs.slice(li * b * gdn_desc_bytes, b * gdn_desc_bytes)?,
                             gdn.conv_w.view(),
                             gdn.a_log.view(),
                             gdn.dt_bias.view(),
-                            q_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
-                            k_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
-                            v_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
-                            g_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
-                            beta_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                            gdn.norm_w.view(),
+                            attn_gated_v,
                             GdnParams {
+                                s: b_u32,
+                                hk: tc.linear_num_key_heads,
+                                hv: tc.linear_num_value_heads,
+                                d: tc.linear_key_head_dim,
+                                conv_k: tc.linear_conv_kernel_dim,
+                                in_stride: gdn.in_proj.out_dim(),
+                                z_off: gdn.splits[0],
+                                b_off: gdn.splits[1],
+                                a_off: gdn.splits[2],
+                                use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
+                                eps: tc.rms_norm_eps,
+                            },
+                            self.gdn_state_dtype.storage_mode(),
+                        )?;
+                        for cache in caches.iter_mut() {
+                            if let LayerCache::DeltaNet { conv_active, .. } = &mut cache.layers[li]
+                            {
+                                *conv_active = 1 - *conv_active;
+                            }
+                        }
+                        batch.barrier()?;
+                    } else {
+                        // Stage 1: concurrent per-prompt `gdn_pre_gbeta`
+                        for (pi, cache) in caches.iter().enumerate() {
+                            let LayerCache::DeltaNet {
+                                conv_state,
+                                conv_active,
+                                ..
+                            } = &cache.layers[li]
+                            else {
+                                return Err(EngineError::InvalidInput(
+                                    "mismatched GDN cache on packed prefill".to_owned(),
+                                ));
+                            };
+                            let cur_c = *conv_active;
+                            let nxt_c = 1 - cur_c;
+                            let off = offsets[pi];
+                            let len = lens[pi];
+                            let len_u = len as usize;
+                            self.pipes.gdn_pre_gbeta(
+                                &mut batch,
+                                in_proj_v
+                                    .subslice(off * in_stride_bytes, len_u * in_stride_bytes)?,
+                                conv_state[cur_c].view(),
+                                conv_state[nxt_c].view(),
+                                gdn.conv_w.view(),
+                                gdn.a_log.view(),
+                                gdn.dt_bias.view(),
+                                q_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                                k_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                                v_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
+                                g_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                                beta_v
+                                    .subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                                GdnParams {
+                                    s: len,
+                                    hk: tc.linear_num_key_heads,
+                                    hv: tc.linear_num_value_heads,
+                                    d: tc.linear_key_head_dim,
+                                    conv_k: tc.linear_conv_kernel_dim,
+                                    in_stride: gdn.in_proj.out_dim(),
+                                    z_off: gdn.splits[0],
+                                    b_off: gdn.splits[1],
+                                    a_off: gdn.splits[2],
+                                    use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
+                                    eps: tc.rms_norm_eps,
+                                },
+                            )?;
+                        }
+                        batch.barrier()?;
+                        // Stage 2: concurrent per-prompt `gdn_step_only`
+                        for (pi, cache) in caches.iter_mut().enumerate() {
+                            let LayerCache::DeltaNet {
+                                conv_active,
+                                recurrent_state,
+                                ..
+                            } = &mut cache.layers[li]
+                            else {
+                                return Err(EngineError::InvalidInput(
+                                    "mismatched GDN cache on packed prefill".to_owned(),
+                                ));
+                            };
+                            *conv_active = 1 - *conv_active;
+                            let off = offsets[pi];
+                            let len = lens[pi];
+                            let len_u = len as usize;
+                            let gp = GdnParams {
                                 s: len,
+                                hk: tc.linear_num_key_heads,
+                                hv: tc.linear_num_value_heads,
+                                d: tc.linear_key_head_dim,
+                                conv_k: tc.linear_conv_kernel_dim,
+                                in_stride: gdn.in_proj.out_dim(),
+                                z_off: gdn.splits[0],
+                                b_off: gdn.splits[1],
+                                a_off: gdn.splits[2],
+                                use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
+                                eps: tc.rms_norm_eps,
+                            };
+                            self.pipes.gdn_step_only_typed(
+                                &mut batch,
+                                q_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                                k_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                                v_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
+                                g_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                                beta_v
+                                    .subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                                recurrent_state.view(),
+                                gdn_y_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
+                                recurrent_state.view(),
+                                gp,
+                                self.gdn_state_dtype.storage_mode(),
+                            )?;
+                        }
+                        batch.barrier()?;
+                        // Stage 3: packed stateless `gdn_norm_gated` (`S = total_s`)
+                        self.pipes.gdn_norm_gated(
+                            &mut batch,
+                            gdn_y_v,
+                            in_proj_v,
+                            gdn.norm_w.view(),
+                            attn_gated_v,
+                            GdnParams {
+                                s: total_s,
                                 hk: tc.linear_num_key_heads,
                                 hv: tc.linear_num_value_heads,
                                 d: tc.linear_key_head_dim,
@@ -7357,74 +7656,8 @@ impl<B: Backend> Qwen4Model<B> {
                                 eps: tc.rms_norm_eps,
                             },
                         )?;
+                        batch.barrier()?;
                     }
-                    batch.barrier()?;
-                    // Stage 2: concurrent per-prompt `gdn_step_only`
-                    for (pi, cache) in caches.iter_mut().enumerate() {
-                        let LayerCache::DeltaNet {
-                            conv_active,
-                            recurrent_state,
-                            ..
-                        } = &mut cache.layers[li]
-                        else {
-                            return Err(EngineError::InvalidInput(
-                                "mismatched GDN cache on packed prefill".to_owned(),
-                            ));
-                        };
-                        *conv_active = 1 - *conv_active;
-                        let off = offsets[pi];
-                        let len = lens[pi];
-                        let len_u = len as usize;
-                        let gp = GdnParams {
-                            s: len,
-                            hk: tc.linear_num_key_heads,
-                            hv: tc.linear_num_value_heads,
-                            d: tc.linear_key_head_dim,
-                            conv_k: tc.linear_conv_kernel_dim,
-                            in_stride: gdn.in_proj.out_dim(),
-                            z_off: gdn.splits[0],
-                            b_off: gdn.splits[1],
-                            a_off: gdn.splits[2],
-                            use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
-                            eps: tc.rms_norm_eps,
-                        };
-                        self.pipes.gdn_step_only_typed(
-                            &mut batch,
-                            q_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
-                            k_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
-                            v_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
-                            g_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
-                            beta_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
-                            recurrent_state.view(),
-                            gdn_y_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
-                            recurrent_state.view(),
-                            gp,
-                            self.gdn_state_dtype.storage_mode(),
-                        )?;
-                    }
-                    batch.barrier()?;
-                    // Stage 3: packed stateless `gdn_norm_gated` (`S = total_s`)
-                    self.pipes.gdn_norm_gated(
-                        &mut batch,
-                        gdn_y_v,
-                        in_proj_v,
-                        gdn.norm_w.view(),
-                        attn_gated_v,
-                        GdnParams {
-                            s: total_s,
-                            hk: tc.linear_num_key_heads,
-                            hv: tc.linear_num_value_heads,
-                            d: tc.linear_key_head_dim,
-                            conv_k: tc.linear_conv_kernel_dim,
-                            in_stride: gdn.in_proj.out_dim(),
-                            z_off: gdn.splits[0],
-                            b_off: gdn.splits[1],
-                            a_off: gdn.splits[2],
-                            use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
-                            eps: tc.rms_norm_eps,
-                        },
-                    )?;
-                    batch.barrier()?;
                     gdn.out_proj.encode_matmul(
                         &self.pipes,
                         &mut batch,
@@ -7631,6 +7864,7 @@ impl<B: Backend> Qwen4Model<B> {
                 cache.last_h = Some(lh);
             }
             cache.processed_tokens = cache.processed_tokens.saturating_add(lens[pi]);
+            cache.gdn_state_dirty = false;
         }
         batch.barrier()?;
 
@@ -7658,7 +7892,31 @@ impl<B: Backend> Qwen4Model<B> {
         self.lm_head
             .encode_matmul(&self.pipes, &mut batch, ws_mixed_v, ws_logits_v, b_u32)?;
         batch.barrier()?;
-        if let Some(slot_views) = slots {
+        if let Some(sbuf) = sample_descs_buf {
+            // 1-launch batched stochastic/mixed Top-P/Top-K/Min-P sampling (`mode = 2`,
+            // `clade:RFC-132`): replaces B serial `sample_top_p_mapped` launches!
+            let sd_bytes = b * std::mem::size_of::<BatchedSampleSlotDesc>();
+            let dummy_acc = wa.view(ws.scratch.sample_probs_dummy)?;
+            self.pipes.mtp_verify_sample_batched(
+                &mut batch,
+                ws_logits_v,
+                sbuf.slice(0, sd_bytes)?,
+                self.vocab_c2o(),
+                ws.out_tok_buf.view(),
+                dummy_acc,
+                ws.out_tok_buf.view(),
+                dummy_acc,
+                BatchedMtpSampleParams {
+                    b: b_u32,
+                    v: self.active_vocab(),
+                    use_vocab_map: u32::from(self.vocab_c2o().is_some()),
+                    sparse_m: MTP_SPARSE_DIST_M,
+                    stage_salt: 0x01,
+                    mode: 2,
+                },
+            )?;
+            batch.barrier()?;
+        } else if let Some(slot_views) = slots {
             self.encode_batched_logits_sampling(
                 &mut batch,
                 &ws.scratch,
@@ -7679,34 +7937,26 @@ impl<B: Backend> Qwen4Model<B> {
             batch.barrier()?;
         }
 
-        // Prime each prompt's 1-layer MTP QSA cache (`prompt_len - 1` tokens) using `h_save`!
-        if let (Some(mtp), Some(hs)) = (self.mtp.as_ref(), h_save.as_ref()) {
-            for (pi, cache) in caches.iter_mut().enumerate() {
-                let len = lens[pi];
-                if len > 1
-                    && let Some(mtp_c) = cache.mtp_layer.as_mut()
-                {
-                    let off = offsets[pi];
-                    let prefix_len = len - 1;
-                    let h_prefix =
-                        hs.slice(off * hc_d_bytes, (prefix_len as usize) * hc_d_bytes)?;
-                    let ids_shift = ids_buf.slice((off + 1) * 4, (prefix_len as usize) * 4)?;
-                    mtp.encode_step(
-                        &mut batch,
-                        &self.pipes,
-                        tc,
-                        &self.embed,
-                        h_prefix,
-                        ids_shift,
-                        prefix_len,
-                        mtp_c,
-                        prefill_scratch,
-                        None,
-                        None,
-                    )?;
-                    batch.barrier()?;
-                }
-            }
+        // Packed multi-prompt MTP prefill prime (`clade:RFC-132`): runs all dense MTP projections
+        // ONCE across `total_s` packed tokens and skips thrown-away `qsa_dense_gated` + `o_proj`!
+        if let (Some(mtp), Some(hs), Some(m_ids)) =
+            (self.mtp.as_ref(), h_save.as_ref(), mtp_ids_buf.as_ref())
+        {
+            let mut mtp_caches: Vec<Option<&mut LayerCache<B>>> =
+                caches.iter_mut().map(|c| c.mtp_layer.as_mut()).collect();
+            mtp.encode_batched_prefill_prime(
+                &mut batch,
+                &self.pipes,
+                tc,
+                &self.embed,
+                hs.view(),
+                m_ids.view(),
+                total_s,
+                &offsets,
+                &lens,
+                &mut mtp_caches,
+                prefill_scratch,
+            )?;
         }
         batch.commit_and_wait()?;
 
