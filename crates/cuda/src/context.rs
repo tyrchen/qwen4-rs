@@ -406,6 +406,44 @@ impl Backend for CudaContext {
         Ok(buf)
     }
 
+    fn alloc_filled_u32_buffer(
+        &self,
+        count: usize,
+        value: u32,
+        placement: Placement,
+    ) -> Result<CudaBuffer> {
+        let len_bytes = count
+            .checked_mul(4)
+            .ok_or_else(|| BackendError::Allocation("u32 buffer byte size overflow".to_owned()))?;
+        let mut buf = self.alloc_buffer(len_bytes, placement)?;
+        if count > 0 {
+            if placement == Placement::Host {
+                let data = vec![value; count];
+                buf.write_slice(&data)?;
+            } else {
+                self.ctx.bind_to_thread().map_err(|err| {
+                    BackendError::Allocation(format!("cuCtxSetCurrent failed: {err}"))
+                })?;
+                // SAFETY: `buf.allocation()` is a live 4-byte-aligned device allocation of at
+                // least `count * 4` bytes; the context is bound and `self.stream` is valid.
+                #[allow(unsafe_code)]
+                unsafe {
+                    sys::cuMemsetD32Async(
+                        buf.allocation().ptr(),
+                        value,
+                        count,
+                        self.stream.cu_stream(),
+                    )
+                }
+                .result()
+                .map_err(|err| {
+                    BackendError::Allocation(format!("cuMemsetD32Async failed: {err}"))
+                })?;
+            }
+        }
+        Ok(buf)
+    }
+
     fn begin(&self, opts: BatchOptions) -> Result<CommandBatch> {
         Ok(CommandBatch::new(
             Arc::clone(&self.stream),

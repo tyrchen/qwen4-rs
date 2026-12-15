@@ -249,6 +249,24 @@ pub trait Backend: fmt::Debug + Sized + Send + Sync + 'static {
     /// Returns [`crate::BackendError::Allocation`] when the device refuses the allocation.
     fn buffer_from_slice<T: Copy>(&self, data: &[T]) -> Result<Self::Buffer>;
 
+    /// Allocates a buffer of `count` 32-bit words filled with `value` using `placement`
+    /// (on CUDA, uses `cuMemAllocAsync` + `cuMemsetD32Async` for device placements so per-session
+    /// GPU state avoids `cuMemAllocManaged` UVM VMA overhead).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::Allocation`] when the device refuses the allocation.
+    fn alloc_filled_u32_buffer(
+        &self,
+        count: usize,
+        value: u32,
+        placement: Placement,
+    ) -> Result<Self::Buffer> {
+        let _ = placement;
+        let data = vec![value; count];
+        self.buffer_from_slice(&data)
+    }
+
     /// Starts recording a batch of kernel launches.
     ///
     /// # Errors

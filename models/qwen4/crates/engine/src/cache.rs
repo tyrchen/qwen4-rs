@@ -777,15 +777,23 @@ impl<B: Backend> ModelCache<B> {
                 layers.push(Self::new_qsa_layer(ctx, cfg, max_ctx)?);
             } else {
                 let (ple_conv_state, ple_ngram_tail) = if cfg.ple_index_for_layer(i).is_some() {
-                    let tail_init = vec![eos_token_id; ngram_keep];
+                    let eos_u32 = u32::from_ne_bytes(eos_token_id.to_ne_bytes());
                     (
                         Some([
                             ctx.alloc_zeroed_buffer(ple_conv_bytes, Placement::DeviceUntracked)?,
                             ctx.alloc_zeroed_buffer(ple_conv_bytes, Placement::DeviceUntracked)?,
                         ]),
                         Some([
-                            ctx.buffer_from_slice(&tail_init)?,
-                            ctx.buffer_from_slice(&tail_init)?,
+                            ctx.alloc_filled_u32_buffer(
+                                ngram_keep,
+                                eos_u32,
+                                Placement::DeviceUntracked,
+                            )?,
+                            ctx.alloc_filled_u32_buffer(
+                                ngram_keep,
+                                eos_u32,
+                                Placement::DeviceUntracked,
+                            )?,
                         ]),
                     )
                 } else {
