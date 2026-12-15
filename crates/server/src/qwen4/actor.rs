@@ -1150,18 +1150,19 @@ fn run_gpu_thread(
             );
         }
         // Adaptive micro-window burst coalescing (`clade:RFC-131` M0, `clade:RFC-132`):
-        // - When idle and the first request arrives (`pending_gens.len() == 1`), wait a tiny 250 us
+        // - When idle and the first request arrives (`pending_gens.len() == 1`), wait a tiny 500 us
         //   micro-probe so concurrent HTTP burst peers join BEFORE Request #1 triggers a ~25 ms
-        //   solo prefill bubble (adds only 0.25 ms to solo B=1 TTFT!).
-        // - Once `pending_gens.len() >= 2`, coalesce simultaneous arrivals for up to 1.5 ms
-        //   (exiting early once `max_active_sessions` are queued or after 300 us of quiet) so all
-        //   peers enter ONE Packed Prefill & full-B CUDA Graph in lockstep.
+        //   solo prefill bubble (adds only 0.5 ms to solo B=1 TTFT!).
+        // - Once `pending_gens.len() >= 2`, coalesce simultaneous arrivals for up to 8 ms (exiting
+        //   early once `max_active_sessions` are queued or after 1.5 ms of quiet) so all peers
+        //   enter ONE Packed Prefill & full-B CUDA Graph in lockstep instead of splitting into 2–3
+        //   staggered prefills.
         if active_sessions.is_empty()
             && pending_gens.len() == 1
             && max_active_sessions > 1
             && !shutdown.load(Ordering::Acquire)
         {
-            match rx.recv_timeout(Duration::from_micros(250)) {
+            match rx.recv_timeout(Duration::from_micros(500)) {
                 Ok(ActorCommand::Shutdown) => {
                     shutdown.store(true, Ordering::Release);
                 }
@@ -1202,12 +1203,12 @@ fn run_gpu_thread(
             && pending_gens.len() < max_active_sessions
             && !shutdown.load(Ordering::Acquire)
         {
-            let coalesce_deadline = Instant::now() + Duration::from_micros(1_500);
+            let coalesce_deadline = Instant::now() + Duration::from_millis(8);
             while pending_gens.len() < max_active_sessions {
                 let Some(rem) = coalesce_deadline.checked_duration_since(Instant::now()) else {
                     break;
                 };
-                let step_wait = rem.min(Duration::from_micros(300));
+                let step_wait = rem.min(Duration::from_micros(1_500));
                 match rx.recv_timeout(step_wait) {
                     Ok(ActorCommand::Shutdown) => {
                         shutdown.store(true, Ordering::Release);
@@ -1414,6 +1415,12 @@ fn run_gpu_thread(
                             ) {
                                 Ok(first_toks) => {
                                     let ttft_secs = prefill_t0.elapsed().as_secs_f64();
+                                    tracing::debug!(
+                                        pack_count = batch_reqs.len(),
+                                        pack_tokens,
+                                        prefill_ms = format_args!("{:.1}", ttft_secs * 1e3),
+                                        "packed batched prefill complete"
+                                    );
                                     for ((req, cache), first_tok) in
                                         batch_reqs.into_iter().zip(batch_caches).zip(first_toks)
                                     {
