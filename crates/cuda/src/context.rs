@@ -444,6 +444,54 @@ impl Backend for CudaContext {
         Ok(buf)
     }
 
+    fn zero_buffer(&self, buf: &mut CudaBuffer) -> Result<()> {
+        let len_bytes = buf.len_bytes();
+        if len_bytes == 0 {
+            return Ok(());
+        }
+        if buf.allocation().placement() == Placement::Host {
+            buf.as_mut_bytes()?.fill(0);
+            return Ok(());
+        }
+        self.ctx
+            .bind_to_thread()
+            .map_err(|err| BackendError::Execution(format!("cuCtxSetCurrent failed: {err}")))?;
+        let ptr = buf.view().device_ptr();
+        // SAFETY: `buf` owns a live device range `[ptr, ptr + len_bytes)`; context is bound and
+        // `self.stream` is valid.
+        #[allow(unsafe_code)]
+        unsafe { sys::cuMemsetD8Async(ptr, 0, len_bytes, self.stream.cu_stream()) }
+            .result()
+            .map_err(|err| BackendError::Execution(format!("cuMemsetD8Async failed: {err}")))?;
+        Ok(())
+    }
+
+    fn fill_u32_buffer(&self, buf: &mut CudaBuffer, value: u32) -> Result<()> {
+        let count = buf.len_bytes() / 4;
+        if count == 0 {
+            return Ok(());
+        }
+        if buf.allocation().placement() == Placement::Host {
+            let pattern = value.to_ne_bytes();
+            let bytes = buf.as_mut_bytes()?;
+            for chunk in bytes.as_chunks_mut::<4>().0 {
+                chunk.copy_from_slice(&pattern);
+            }
+            return Ok(());
+        }
+        self.ctx
+            .bind_to_thread()
+            .map_err(|err| BackendError::Execution(format!("cuCtxSetCurrent failed: {err}")))?;
+        let ptr = buf.view().device_ptr();
+        // SAFETY: `buf` owns a live 4-byte-aligned device range of at least `count * 4` bytes;
+        // context is bound and `self.stream` is valid.
+        #[allow(unsafe_code)]
+        unsafe { sys::cuMemsetD32Async(ptr, value, count, self.stream.cu_stream()) }
+            .result()
+            .map_err(|err| BackendError::Execution(format!("cuMemsetD32Async failed: {err}")))?;
+        Ok(())
+    }
+
     fn begin(&self, opts: BatchOptions) -> Result<CommandBatch> {
         Ok(CommandBatch::new(
             Arc::clone(&self.stream),

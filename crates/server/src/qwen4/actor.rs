@@ -709,16 +709,35 @@ struct PrefixCache<V = EngineCache> {
     max_tokens: usize,
     entries: VecDeque<PrefixEntry<V>>,
     total_tokens: usize,
+    recycle: Vec<V>,
+    max_recycle: usize,
 }
 
 impl<V> PrefixCache<V> {
+    #[cfg(test)]
     fn new(max_entries: usize, max_tokens: usize) -> Self {
+        Self::with_recycle_pool(max_entries, max_tokens, 0)
+    }
+
+    fn with_recycle_pool(max_entries: usize, max_tokens: usize, max_recycle: usize) -> Self {
         Self {
             max_entries,
             max_tokens: max_tokens.max(MIN_AUTO_PREFIX_HIT),
             entries: VecDeque::new(),
             total_tokens: 0,
+            recycle: Vec::new(),
+            max_recycle,
         }
+    }
+
+    fn recycle_cache(&mut self, cache: V) {
+        if self.recycle.len() < self.max_recycle {
+            self.recycle.push(cache);
+        }
+    }
+
+    fn pop_recycled(&mut self) -> Option<V> {
+        self.recycle.pop()
     }
 
     /// Finds the longest exact prefix entry strictly shorter than `prompt_ids.len()` (at least
@@ -783,6 +802,7 @@ impl<V> PrefixCache<V> {
             .unwrap_or(0);
         if let Some(old) = self.entries.remove(victim_idx) {
             self.total_tokens = self.total_tokens.saturating_sub(old.token_ids.len());
+            self.recycle_cache(old.cache);
             true
         } else {
             false
@@ -805,6 +825,7 @@ impl<V> PrefixCache<V> {
             {
                 if let Some(old) = self.entries.remove(idx) {
                     self.total_tokens = self.total_tokens.saturating_sub(old.token_ids.len());
+                    self.recycle_cache(old.cache);
                 }
             } else {
                 // Keep shared SystemHeaders intact unless another insert explicitly needs room.
@@ -831,26 +852,35 @@ impl<V> PrefixCache<V> {
         if self.max_entries == 0 || new_len < MIN_AUTO_PREFIX_HIT {
             return;
         }
-        // 1. Deduplicate identical prefixes & prune superseded same-session non-header ancestors.
-        self.entries.retain(|e| {
-            if e.token_ids == token_ids {
-                self.total_tokens = self.total_tokens.saturating_sub(e.token_ids.len());
-                return false;
-            }
-            if kind != PrefixKind::SystemHeader
-                && e.kind != PrefixKind::SystemHeader
-                && e.token_ids.len() < new_len
-                && token_ids.starts_with(&e.token_ids)
-            {
-                let preserve_current_pregen = e.kind == PrefixKind::PreGen
-                    && keep_pregen_len.is_some_and(|p| e.token_ids.len() == p);
-                if !preserve_current_pregen {
-                    self.total_tokens = self.total_tokens.saturating_sub(e.token_ids.len());
-                    return false;
+        // 1. Deduplicate identical prefixes & prune superseded same-session non-header ancestors,
+        //    recycling evicted GPU caches into the free-list instead of freeing & reallocating!
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            let remove = {
+                let e = &self.entries[idx];
+                if e.token_ids == token_ids {
+                    true
+                } else if kind != PrefixKind::SystemHeader
+                    && e.kind != PrefixKind::SystemHeader
+                    && e.token_ids.len() < new_len
+                    && token_ids.starts_with(&e.token_ids)
+                {
+                    let preserve_current_pregen = e.kind == PrefixKind::PreGen
+                        && keep_pregen_len.is_some_and(|p| e.token_ids.len() == p);
+                    !preserve_current_pregen
+                } else {
+                    false
                 }
+            };
+            if remove {
+                if let Some(old) = self.entries.remove(idx) {
+                    self.total_tokens = self.total_tokens.saturating_sub(old.token_ids.len());
+                    self.recycle_cache(old.cache);
+                }
+            } else {
+                idx += 1;
             }
-            true
-        });
+        }
 
         // 2. Enforce entry-count and total-token ceilings, protecting shared SystemHeaders.
         while self.entries.len() >= self.max_entries
@@ -1012,9 +1042,10 @@ fn run_gpu_thread(
         default_max_active_sessions(working_set_bytes)
     };
     let max_active_sessions = base_active_sessions.min(cfg.max_concurrency.max(1));
-    let max_prefix_cache = cfg
-        .max_prefix_cache
-        .max(max_active_sessions.saturating_mul(2));
+    // Keep prefix cache bounded (`<= 32` entries by default) so live CUDA async pool blocks stay
+    // compact while a dedicated recycle pool reuses `ModelCache` allocations across bursts
+    // (`clade:RFC-132`).
+    let max_prefix_cache = cfg.max_prefix_cache.min(32);
 
     tracing::info!(
         device = model.device_name(),
@@ -1060,7 +1091,8 @@ fn run_gpu_thread(
     }
 
     let mut state_pool = StatePool::new(cfg.max_states, state_token_budget);
-    let mut prefix_cache = PrefixCache::new(max_prefix_cache, prefix_token_budget);
+    let mut prefix_cache =
+        PrefixCache::with_recycle_pool(max_prefix_cache, prefix_token_budget, max_active_sessions);
     let mut pending_gens: VecDeque<GenerateCommand> = VecDeque::new();
     let mut active_sessions: Vec<ActiveSession> = Vec::new();
     let mut batched_ws: Option<BatchedDecodeWorkspace<EngineBackend>> = None;
@@ -1081,7 +1113,9 @@ fn run_gpu_thread(
     while !shutdown.load(Ordering::Acquire) {
         if active_sessions.is_empty() && pending_gens.is_empty() {
             if !pad_caches.is_empty() {
-                pad_caches.clear();
+                for c in pad_caches.drain(..) {
+                    prefix_cache.recycle_cache(c);
+                }
                 pad_bucket = 0;
             }
             let Ok(first) = rx.recv() else {
@@ -1263,7 +1297,11 @@ fn run_gpu_thread(
                             .unwrap_or(1024)
                             .next_power_of_two()
                             .max(512);
-                    match model.new_cache(init_ctx) {
+                    let cache_res = match prefix_cache.pop_recycled() {
+                        Some(mut c) => model.reset_cache(&mut c, init_ctx).map(|()| c),
+                        None => model.new_cache(init_ctx),
+                    };
+                    match cache_res {
                         Ok(c) => {
                             let p_i32: Vec<i32> = req
                                 .prompt_ids
@@ -1651,30 +1689,56 @@ fn run_gpu_thread(
                             Vec::with_capacity(cur_sessions.len());
                         let mut quantum_step = 0_usize;
 
-                        // Track high-batch steady-state power-of-two bucket for zero-recapture
-                        // ramp-down padding (`clade:RFC-131`, `clade:RFC-132`).
+                        // Track high-batch steady-state bucket `{32, 24, 16, 8, 4}` for
+                        // zero-recapture ramp-down padding (`clade:RFC-131`, `clade:RFC-132`).
                         if cur_sessions.len() >= 4 && cur_sessions.len() >= pad_bucket {
                             pad_bucket = cur_sessions.len();
-                            pad_caches.clear();
+                            for c in pad_caches.drain(..) {
+                                prefix_cache.recycle_cache(c);
+                            }
                         }
 
                         loop {
                             let real_b = cur_sessions.len();
-                            // Evict any stale pad caches that are approaching `max_ctx`.
-                            pad_caches
-                                .retain(|c| c.processed_tokens.saturating_add(32) < c.max_ctx);
-                            // Power-of-two ramp-down buckets (32 -> 16 -> 8 -> 4 -> 2): keep the
-                            // active CUDA Graph bucket pinned while `real_b > pad_bucket / 2`,
-                            // then halve once to the next cached power-of-two bucket without
-                            // discarding reusable pad caches!
-                            if pad_bucket >= 4 && real_b <= pad_bucket / 2 {
-                                let next_bucket = if real_b >= 2 {
-                                    real_b.next_power_of_two().min(pad_bucket / 2)
+                            // Recycle any stale pad caches that are approaching `max_ctx`.
+                            let mut keep_pads = Vec::with_capacity(pad_caches.len());
+                            for c in pad_caches.drain(..) {
+                                if c.processed_tokens.saturating_add(32) < c.max_ctx {
+                                    keep_pads.push(c);
                                 } else {
+                                    prefix_cache.recycle_cache(c);
+                                }
+                            }
+                            pad_caches = keep_pads;
+                            // Coarse ramp-down buckets `{32 -> 24 -> 16 -> 8 -> 4}`: drop down a
+                            // tier cleanly once `real_b` fits in the next smaller bucket, saving
+                            // compute on stragglers while keeping CUDA Graph hits at 100%!
+                            let target_bucket = if pad_bucket >= 4 {
+                                let step_down = if real_b <= 1 {
                                     0
+                                } else if real_b <= 4 {
+                                    4
+                                } else if real_b <= 8 {
+                                    8
+                                } else if real_b <= 16 {
+                                    16
+                                } else if real_b <= 24 {
+                                    24
+                                } else {
+                                    pad_bucket
                                 };
-                                pad_bucket = next_bucket;
-                                pad_caches.truncate(pad_bucket.saturating_sub(real_b));
+                                step_down.min(pad_bucket)
+                            } else {
+                                0
+                            };
+                            if target_bucket < pad_bucket {
+                                pad_bucket = target_bucket;
+                                let want = pad_bucket.saturating_sub(real_b);
+                                while pad_caches.len() > want {
+                                    if let Some(extra) = pad_caches.pop() {
+                                        prefix_cache.recycle_cache(extra);
+                                    }
+                                }
                             }
                             let pad_count = if pad_bucket >= 4 && real_b < pad_bucket {
                                 (pad_bucket - real_b).min(pad_caches.len())
@@ -1859,6 +1923,27 @@ fn run_gpu_thread(
                                                     && pad_caches.len()
                                                         < pad_bucket
                                                             .saturating_sub(next_sessions.len());
+                                                if keep_as_pad
+                                                    && active.req.prompt_ids.len() < 128
+                                                    && let Ok(StreamStepOutcome::Finished(stats)) =
+                                                        outcome
+                                                {
+                                                    // Move retired short-prompt cache directly into
+                                                    // `pad_caches` with ZERO `clone_cache` GPU copy
+                                                    // or graph capture (`clade:RFC-132`)!
+                                                    metrics.record_generation(&stats);
+                                                    update_gpu_metrics(
+                                                        &model,
+                                                        &metrics,
+                                                        &mut peak_gpu_bytes,
+                                                    );
+                                                    let _ = active.req.tx.send(TokenEvent::Done {
+                                                        stats,
+                                                        saved_state_id: None,
+                                                    });
+                                                    pad_caches.push(active.cache);
+                                                    continue;
+                                                }
                                                 if keep_as_pad
                                                     && let Ok(cloned_pad) =
                                                         model.clone_cache(&active.cache)
@@ -2542,7 +2627,11 @@ fn resolve_initial_cache(
                         .unwrap_or(4096)
                         .next_power_of_two()
                         .clamp(512, 131_072);
-                match model.new_cache(init_ctx) {
+                let cache_res = match prefix_cache.pop_recycled() {
+                    Some(mut c) => model.reset_cache(&mut c, init_ctx).map(|()| c),
+                    None => model.new_cache(init_ctx),
+                };
+                match cache_res {
                     Ok(c) => Some((c, 0, 0)),
                     Err(e) => {
                         metrics.record_failure();

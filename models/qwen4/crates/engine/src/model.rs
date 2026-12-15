@@ -1447,6 +1447,22 @@ impl<B: Backend> Qwen4Model<B> {
         )
     }
 
+    /// Resets a recycled [`ModelCache`] in place for a new request without reallocating its
+    /// underlying GPU buffers (`clade:RFC-132`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU memset or capacity-growth errors.
+    pub fn reset_cache(&self, cache: &mut ModelCache<B>, required_ctx: u32) -> Result<()> {
+        cache.reset_in_place(
+            &*self.ctx,
+            &self.pipes,
+            &self.config.text_config,
+            required_ctx,
+            self.eos_token_id,
+        )
+    }
+
     /// Runs a tiny 4-token prefill + 1-token decode warmup pass so GPU shader pipelines and
     /// residency page tables are hot before the server serves Request #1.
     ///
@@ -7598,7 +7614,12 @@ impl<B: Backend> Qwen4Model<B> {
                 hc_d,
             )?;
             if self.mtp.is_some() {
-                let lh = self.ctx.alloc_buffer(hc_d_bytes, Placement::Device)?;
+                let lh = match cache.last_h.take() {
+                    Some(existing) if existing.len_bytes() >= hc_d_bytes => existing,
+                    _ => self
+                        .ctx
+                        .alloc_buffer(hc_d_bytes, Placement::DeviceUntracked)?,
+                };
                 self.pipes.copy_bf16_slice(
                     &mut batch,
                     h_view,

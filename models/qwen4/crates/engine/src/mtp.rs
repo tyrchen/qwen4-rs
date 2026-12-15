@@ -1490,16 +1490,16 @@ mod tests {
         assert_eq!(ov3.choose_k_max(32, 3), 3);
         assert_eq!(ov3.choose_k_max(32, 2), 2);
 
-        // High acceptance at B=32 promotes K=2 -> K=3 and demotes back if K=3 is slower.
+        // High acceptance at B=8 promotes K=2 -> K=3 and demotes back if K=3 is slower.
         let mut c3 = AdaptiveMtpController::new(None);
         for _ in 0..10 {
-            c3.observe_with_cycle_ms(52, 64, 32, 2, 24.0);
+            c3.observe_with_cycle_ms(52, 64, 8, 2, 12.0);
         }
-        assert_eq!(c3.choose_k_max(32, 3), 3);
+        assert_eq!(c3.choose_k_max(8, 3), 3);
         for _ in 0..10 {
-            c3.observe_with_cycle_ms(52, 96, 32, 3, 32.0);
+            c3.observe_with_cycle_ms(52, 96, 8, 3, 18.0);
         }
-        assert_eq!(c3.choose_k_max(32, 3), 2);
+        assert_eq!(c3.choose_k_max(8, 3), 2);
     }
 }
 
@@ -1674,10 +1674,7 @@ impl AdaptiveMtpController {
                 self.current_k = 1;
                 self.steps_in_state = 0;
             }
-            2 if self.ewma_accept > 0.74
-                && (8..=Self::MAX_AUTO_K2_BATCH).contains(&batch_size)
-                && !k3_slower_than_k2 =>
-            {
+            2 if self.ewma_accept > 0.74 && (8..16).contains(&batch_size) && !k3_slower_than_k2 => {
                 self.current_k = 3;
                 self.steps_in_state = 0;
             }

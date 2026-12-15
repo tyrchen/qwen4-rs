@@ -824,6 +824,63 @@ impl<B: Backend> ModelCache<B> {
         })
     }
 
+    /// Resets all recurrent, convolutional, PLE, and QSA offsets in place so a recycled
+    /// [`ModelCache`] can be reused by a new request without `cuMemAllocAsync` / `cuMemFreeAsync`
+    /// pool churn (`clade:RFC-132`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU memset or capacity-growth errors.
+    pub fn reset_in_place(
+        &mut self,
+        ctx: &B,
+        pipes: &Qwen4Kernels<B>,
+        cfg: &TextConfig,
+        required_ctx: u32,
+        eos_token_id: i32,
+    ) -> Result<()> {
+        let eos_u32 = u32::from_ne_bytes(eos_token_id.to_ne_bytes());
+        for layer in &mut self.layers {
+            match layer {
+                LayerCache::DeltaNet {
+                    conv_state,
+                    conv_active,
+                    recurrent_state,
+                    ple_conv_state,
+                    ple_ngram_tail,
+                    ple_active,
+                } => {
+                    *conv_active = 0;
+                    ctx.zero_buffer(&mut conv_state[0])?;
+                    ctx.zero_buffer(recurrent_state)?;
+                    *ple_active = 0;
+                    if let Some(pc) = ple_conv_state {
+                        ctx.zero_buffer(&mut pc[0])?;
+                    }
+                    if let Some(pt) = ple_ngram_tail {
+                        ctx.fill_u32_buffer(&mut pt[0], eos_u32)?;
+                    }
+                }
+                LayerCache::Qsa {
+                    pending_k, offset, ..
+                } => {
+                    *offset = 0;
+                    ctx.zero_buffer(pending_k)?;
+                }
+            }
+        }
+        if let Some(LayerCache::Qsa {
+            pending_k, offset, ..
+        }) = self.mtp_layer.as_mut()
+        {
+            *offset = 0;
+            ctx.zero_buffer(pending_k)?;
+        }
+        self.processed_tokens = 0;
+        self.ensure_capacity(ctx, pipes, cfg, required_ctx)?;
+        Ok(())
+    }
+
     /// Ensures all QSA KV caches (and the embedded MTP QSA layer if present) have capacity for at
     /// least `required_ctx` tokens, growing dynamically on GPU via powers of two without losing
     /// existing KV entries or DeltaNet states.
