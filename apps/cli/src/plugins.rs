@@ -99,7 +99,7 @@ pub async fn build_default_registry(
         registry.push(Box::new(VoxCpmPlugin {
             backend: Arc::clone(&backend),
             model_spec: opts.tts_model,
-            model_id: opts.tts_model_id,
+            model_id: opts.tts_model_id.clone(),
             lora: opts.tts_lora,
         }));
     }
@@ -134,11 +134,21 @@ pub async fn build_default_registry(
     #[cfg(feature = "svg")]
     {
         registry.push(Box::new(UnlimitedSvgPlugin {
-            backend,
+            backend: Arc::clone(&backend),
             model_dir: opts.svg_model_dir,
             model_id: opts.svg_model_id,
             precision: opts.svg_precision,
         }));
+    }
+
+    #[cfg(feature = "realtime")]
+    {
+        registry.push(Box::new(tensa_server::realtime::FishRealtimePlugin::new(
+            backend,
+            None,
+            None,
+            opts.tts_model_id,
+        )));
     }
 
     registry
