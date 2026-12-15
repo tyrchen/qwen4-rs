@@ -9,7 +9,7 @@ use crate::{
     config::{FishAudioEncoderConfig, feat_extract_output_len},
     error::{FishAudioError, Result},
     kernels::{FishAudioBackend, FishAudioKernels, FishLinear, load_bf16_tensor},
-    params::{AudioRopeParams, AudioSdpaParams, Conv2dParams, ConvPackParams},
+    params::{AudioRopeParams, AudioSdpaParams, Conv2dParams, ConvPackParams, LinearParams},
 };
 
 /// Single Transformer encoder layer weights (`fish_qwen3_audio_encoder`).
@@ -363,6 +363,12 @@ impl<B: FishAudioBackend> FishAudioEncoder<B> {
         let conv1_out = dev.alloc_buffer(num_blocks * ds * h1 * w1 * 2, Placement::Device)?;
         let conv2_out = dev.alloc_buffer(num_blocks * ds * h2 * w2 * 2, Placement::Device)?;
         let conv3_out = dev.alloc_buffer(num_blocks * ds * h3 * w3 * 2, Placement::Device)?;
+        // Shared im2col + GEMM staging for fast Conv2d stages 2 & 3 (avoids naive scalar 480x480x9
+        // loops).
+        let conv2_m = num_blocks * h2 * w2;
+        let conv3_m = num_blocks * h3 * w3;
+        let im2col_buf = dev.alloc_buffer(conv2_m * ds * 9 * 2, Placement::Device)?;
+        let conv_gemm_buf = dev.alloc_buffer(conv2_m * ds * 2, Placement::Device)?;
         let packed_conv = dev.alloc_buffer(total_frames * conv_feat * 2, Placement::Device)?;
         let hidden = dev.alloc_buffer(total_frames * d_model * 2, Placement::Device)?;
         let norm_buf = dev.alloc_buffer(total_frames * d_model * 2, Placement::Device)?;
@@ -402,40 +408,94 @@ impl<B: FishAudioBackend> FishAudioEncoder<B> {
         )?;
         batch.barrier()?;
 
-        audio_kernels.conv2d_3x3_s2_gelu(
-            &mut batch,
-            conv1_out.view(),
-            self.conv2d2_w.view(),
-            self.conv2d2_b.view(),
-            conv2_out.view(),
-            Conv2dParams {
-                batch: num_blocks as u32,
-                c_in: ds as u32,
-                c_out: ds as u32,
-                h_in: h1 as u32,
-                w_in: w1 as u32,
-                h_out: h2 as u32,
-                w_out: w2 as u32,
-            },
-        )?;
+        let conv2_p = Conv2dParams {
+            batch: num_blocks as u32,
+            c_in: ds as u32,
+            c_out: ds as u32,
+            h_in: h1 as u32,
+            w_in: w1 as u32,
+            h_out: h2 as u32,
+            w_out: w2 as u32,
+        };
+        if ds >= 16 && conv2_m >= 16 {
+            audio_kernels.im2col_3x3_s2(
+                &mut batch,
+                conv1_out.view(),
+                im2col_buf.view(),
+                conv2_p,
+            )?;
+            batch.barrier()?;
+            audio_kernels.bf16_linear_raw(
+                &mut batch,
+                im2col_buf.view(),
+                self.conv2d2_w.view(),
+                self.conv2d2_b.view(),
+                conv_gemm_buf.view(),
+                LinearParams {
+                    m: conv2_m as u32,
+                    n: ds as u32,
+                    k: (ds * 9) as u32,
+                    has_bias: 1,
+                    apply_gelu: 1,
+                },
+            )?;
+            batch.barrier()?;
+            audio_kernels.col2chw(&mut batch, conv_gemm_buf.view(), conv2_out.view(), conv2_p)?;
+        } else {
+            audio_kernels.conv2d_3x3_s2_gelu(
+                &mut batch,
+                conv1_out.view(),
+                self.conv2d2_w.view(),
+                self.conv2d2_b.view(),
+                conv2_out.view(),
+                conv2_p,
+            )?;
+        }
         batch.barrier()?;
 
-        audio_kernels.conv2d_3x3_s2_gelu(
-            &mut batch,
-            conv2_out.view(),
-            self.conv2d3_w.view(),
-            self.conv2d3_b.view(),
-            conv3_out.view(),
-            Conv2dParams {
-                batch: num_blocks as u32,
-                c_in: ds as u32,
-                c_out: ds as u32,
-                h_in: h2 as u32,
-                w_in: w2 as u32,
-                h_out: h3 as u32,
-                w_out: w3 as u32,
-            },
-        )?;
+        let conv3_p = Conv2dParams {
+            batch: num_blocks as u32,
+            c_in: ds as u32,
+            c_out: ds as u32,
+            h_in: h2 as u32,
+            w_in: w2 as u32,
+            h_out: h3 as u32,
+            w_out: w3 as u32,
+        };
+        if ds >= 16 && conv3_m >= 16 {
+            audio_kernels.im2col_3x3_s2(
+                &mut batch,
+                conv2_out.view(),
+                im2col_buf.view(),
+                conv3_p,
+            )?;
+            batch.barrier()?;
+            audio_kernels.bf16_linear_raw(
+                &mut batch,
+                im2col_buf.view(),
+                self.conv2d3_w.view(),
+                self.conv2d3_b.view(),
+                conv_gemm_buf.view(),
+                LinearParams {
+                    m: conv3_m as u32,
+                    n: ds as u32,
+                    k: (ds * 9) as u32,
+                    has_bias: 1,
+                    apply_gelu: 1,
+                },
+            )?;
+            batch.barrier()?;
+            audio_kernels.col2chw(&mut batch, conv_gemm_buf.view(), conv3_out.view(), conv3_p)?;
+        } else {
+            audio_kernels.conv2d_3x3_s2_gelu(
+                &mut batch,
+                conv2_out.view(),
+                self.conv2d3_w.view(),
+                self.conv2d3_b.view(),
+                conv3_out.view(),
+                conv3_p,
+            )?;
+        }
         batch.barrier()?;
 
         // 3. Permute + unpack valid frames + conv_out projection.

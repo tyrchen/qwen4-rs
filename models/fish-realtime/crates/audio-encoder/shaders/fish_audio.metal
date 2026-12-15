@@ -132,6 +132,189 @@ kernel void conv2d_3x3_s2_gelu_bf16(
 }
 
 // ---------------------------------------------------------------------------
+// 1b. im2col for 3x3 Stride-2 Pad-1 Conv2d: [B, C_in, H_in, W_in] -> [B * H_out * W_out, C_in * 9]
+//     Grid: (C_in * 9, H_out * W_out, B)
+// ---------------------------------------------------------------------------
+
+kernel void im2col_3x3_s2_bf16(
+    const device bfloat* input [[buffer(0)]],
+    device bfloat* col [[buffer(1)]],
+    constant Conv2dParams& p [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint k_col = gid.x;
+    uint hw = gid.y;
+    uint b = gid.z;
+    uint k_dim = p.c_in * 9u;
+    uint hw_out = p.h_out * p.w_out;
+    if (k_col >= k_dim || hw >= hw_out || b >= p.batch) {
+        return;
+    }
+    uint ic = k_col / 9u;
+    uint rem = k_col - ic * 9u;
+    int kh = int(rem / 3u);
+    int kw = int(rem % 3u);
+    uint oh = hw / p.w_out;
+    uint ow = hw - oh * p.w_out;
+    int ih = int(oh * 2u) - 1 + kh;
+    int iw = int(ow * 2u) - 1 + kw;
+
+    bfloat val = bfloat(0.0f);
+    if (ih >= 0 && ih < int(p.h_in) && iw >= 0 && iw < int(p.w_in)) {
+        size_t in_idx = (((size_t(b) * size_t(p.c_in) + size_t(ic)) * size_t(p.h_in) + size_t(ih))
+            * size_t(p.w_in)) + size_t(iw);
+        val = input[in_idx];
+    }
+    size_t row = size_t(b) * size_t(hw_out) + size_t(hw);
+    col[row * size_t(k_dim) + size_t(k_col)] = val;
+}
+
+// ---------------------------------------------------------------------------
+// 1c. Transpose [B * H_out * W_out, C_out] -> [B, C_out, H_out, W_out]
+//     Grid: (H_out * W_out, C_out, B)
+// ---------------------------------------------------------------------------
+
+kernel void col2chw_bf16(
+    const device bfloat* src [[buffer(0)]],
+    device bfloat* dst [[buffer(1)]],
+    constant Conv2dParams& p [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint hw = gid.x;
+    uint oc = gid.y;
+    uint b = gid.z;
+    uint hw_out = p.h_out * p.w_out;
+    if (hw >= hw_out || oc >= p.c_out || b >= p.batch) {
+        return;
+    }
+    size_t src_row = size_t(b) * size_t(hw_out) + size_t(hw);
+    size_t dst_idx = (size_t(b) * size_t(p.c_out) + size_t(oc)) * size_t(hw_out) + size_t(hw);
+    dst[dst_idx] = src[src_row * size_t(p.c_out) + size_t(oc)];
+}
+
+// ---------------------------------------------------------------------------
+// 3b. Hardware-Accelerated 32x32x32 Tiled BF16 GEMM (simdgroup_float8x8) + Bias + Optional GELU
+//     Grid (threadgroups): (ceil(N / 32), ceil(M / 32), 1), Threadgroup: (128, 1, 1)
+// ---------------------------------------------------------------------------
+
+kernel void bf16_gemm_bias_sg(
+    const device bfloat* x [[buffer(0)]],
+    const device bfloat* w [[buffer(1)]],
+    const device bfloat* bias [[buffer(2)]],
+    device bfloat* out [[buffer(3)]],
+    constant LinearParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BM = 32u;
+    constexpr uint BN = 32u;
+    constexpr uint BK = 32u;
+    constexpr uint BK_PAD = 36u;
+
+    uint row0 = tgid.y * BM;
+    uint col0 = tgid.x * BN;
+    if (row0 >= p.m || col0 >= p.n) {
+        return;
+    }
+
+    uint tid = sgitg * 32u + lane;
+    uint sg_m = sgitg >> 1;
+    uint sg_n = sgitg & 1u;
+
+    threadgroup float sA[BM * BK_PAD];
+    threadgroup float sB[BN * BK_PAD];
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    bool k_vec = ((p.k & 3u) == 0u);
+    for (uint k0 = 0u; k0 < p.k; k0 += BK) {
+        bool full_k = (k0 + BK <= p.k);
+        for (uint idx = tid * 4u; idx < BM * BK; idx += 128u * 4u) {
+            uint r = idx / BK;
+            uint c = idx % BK;
+            uint gr = row0 + r;
+            uint gc = col0 + r;
+
+            threadgroup float* dst_a = sA + r * BK_PAD + c;
+            if (gr < p.m) {
+                const device bfloat* xp = x + size_t(gr) * size_t(p.k) + size_t(k0 + c);
+                if (full_k && k_vec) {
+                    *reinterpret_cast<threadgroup float4*>(dst_a) =
+                        float4(*reinterpret_cast<const device bfloat4*>(xp));
+                } else {
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0u; i < 4u; ++i) {
+                        uint gk = k0 + c + i;
+                        dst_a[i] = (gk < p.k) ? float(xp[i]) : 0.0f;
+                    }
+                }
+            } else {
+                *reinterpret_cast<threadgroup float4*>(dst_a) = float4(0.0f);
+            }
+
+            threadgroup float* dst_b = sB + r * BK_PAD + c;
+            if (gc < p.n) {
+                const device bfloat* wp = w + size_t(gc) * size_t(p.k) + size_t(k0 + c);
+                if (full_k && k_vec) {
+                    *reinterpret_cast<threadgroup float4*>(dst_b) =
+                        float4(*reinterpret_cast<const device bfloat4*>(wp));
+                } else {
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0u; i < 4u; ++i) {
+                        uint gk = k0 + c + i;
+                        dst_b[i] = (gk < p.k) ? float(wp[i]) : 0.0f;
+                    }
+                }
+            } else {
+                *reinterpret_cast<threadgroup float4*>(dst_b) = float4(0.0f);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint kk = 0u; kk < BK; kk += 8u) {
+            simdgroup_float8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, sA + (sg_m * 16u + 0u) * BK_PAD + kk, BK_PAD);
+            simdgroup_load(a1, sA + (sg_m * 16u + 8u) * BK_PAD + kk, BK_PAD);
+            simdgroup_load(b0, sB + (sg_n * 16u + 0u) * BK_PAD + kk, BK_PAD, ulong2(0, 0), true);
+            simdgroup_load(b1, sB + (sg_n * 16u + 8u) * BK_PAD + kk, BK_PAD, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+            simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+            simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+            simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(acc00, sA + (sg_m * 16u + 0u) * BN + (sg_n * 16u + 0u), BN);
+    simdgroup_store(acc01, sA + (sg_m * 16u + 0u) * BN + (sg_n * 16u + 8u), BN);
+    simdgroup_store(acc10, sA + (sg_m * 16u + 8u) * BN + (sg_n * 16u + 0u), BN);
+    simdgroup_store(acc11, sA + (sg_m * 16u + 8u) * BN + (sg_n * 16u + 8u), BN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < BM * BN; idx += 128u) {
+        uint r = idx / BN;
+        uint c = idx % BN;
+        uint gr = row0 + r;
+        uint gc = col0 + c;
+        if (gr < p.m && gc < p.n) {
+            float v = sA[idx];
+            if (p.has_bias != 0u) {
+                v += float(bias[gc]);
+            }
+            if (p.apply_gelu != 0u) {
+                v = fish_gelu(v);
+            }
+            out[size_t(gr) * size_t(p.n) + size_t(gc)] = bfloat(v);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 2. Permute [B_blk, C, F, T_pad] -> Packed [TotalFrames, C * F]
 //    block_out_lens[b]: valid frames in block b; block_out_offs[b]: destination frame offset.
 //    Grid: (channels * freq_dim, t_padded, num_blocks)
@@ -164,9 +347,10 @@ kernel void conv2d_permute_pack_bf16(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Vectorized BF16 Linear: out[m, n] = dot(x[m, :], w[n, :]) (+ bias[n]) (optional GELU)
-//    Threadgroup: (32, 4, 1) -> 4 simdgroups compute 4 output features per threadgroup.
-//    Grid (threadgroups): (ceil(N / 4), M, 1)
+// 3. Register-Tiled Vectorized BF16 Linear (BM=8 rows reuse each weight load 8x!):
+//    out[m, n] = dot(x[m, :], w[n, :]) (+ bias[n]) (optional GELU)
+//    Threadgroup: (32, 4, 1) -> 4 simdgroups compute 4 output features x up to 8 input rows.
+//    Grid (threadgroups): (ceil(N / 4), ceil(M / 8), 1)
 // ---------------------------------------------------------------------------
 
 kernel void bf16_linear_bias(
@@ -180,39 +364,51 @@ kernel void bf16_linear_bias(
     uint3 tgid [[threadgroup_position_in_grid]]
 ) {
     uint n = tgid.x * 4u + sg_id;
-    uint m = tgid.y;
-    if (n >= p.n || m >= p.m) {
+    uint m0 = tgid.y * 8u;
+    if (n >= p.n || m0 >= p.m) {
         return;
     }
+    uint bm = min(8u, p.m - m0);
 
-    const device bfloat* x_row = x + size_t(m) * size_t(p.k);
     const device bfloat* w_row = w + size_t(n) * size_t(p.k);
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-    float acc = 0.0f;
     uint k4 = p.k >> 2;
-    const device bfloat4* x4 = reinterpret_cast<const device bfloat4*>(x_row);
     const device bfloat4* w4 = reinterpret_cast<const device bfloat4*>(w_row);
     for (uint i = lane; i < k4; i += 32u) {
-        float4 xv = float4(x4[i]);
         float4 wv = float4(w4[i]);
-        acc = fma(xv.x, wv.x, acc);
-        acc = fma(xv.y, wv.y, acc);
-        acc = fma(xv.z, wv.z, acc);
-        acc = fma(xv.w, wv.w, acc);
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < 8u; ++r) {
+            if (r < bm) {
+                const device bfloat4* x4 = reinterpret_cast<const device bfloat4*>(
+                    x + size_t(m0 + r) * size_t(p.k)
+                );
+                float4 xv = float4(x4[i]);
+                acc[r] = fma(xv.x, wv.x, acc[r]);
+                acc[r] = fma(xv.y, wv.y, acc[r]);
+                acc[r] = fma(xv.z, wv.z, acc[r]);
+                acc[r] = fma(xv.w, wv.w, acc[r]);
+            }
+        }
     }
     uint tail_start = k4 << 2;
     for (uint i = tail_start + lane; i < p.k; i += 32u) {
-        acc = fma(float(x_row[i]), float(w_row[i]), acc);
+        float wv = float(w_row[i]);
+        for (uint r = 0; r < bm; ++r) {
+            acc[r] = fma(float(x[size_t(m0 + r) * size_t(p.k) + i]), wv, acc[r]);
+        }
     }
-    float sum = simd_sum(acc);
-    if (lane == 0u) {
-        if (p.has_bias != 0u) {
-            sum += float(bias[n]);
+
+    float bval = (p.has_bias != 0u) ? float(bias[n]) : 0.0f;
+    for (uint r = 0; r < bm; ++r) {
+        float sum = simd_sum(acc[r]);
+        if (lane == 0u) {
+            sum += bval;
+            if (p.apply_gelu != 0u) {
+                sum = fish_gelu(sum);
+            }
+            out[size_t(m0 + r) * size_t(p.n) + size_t(n)] = bfloat(sum);
         }
-        if (p.apply_gelu != 0u) {
-            sum = fish_gelu(sum);
-        }
-        out[size_t(m) * size_t(p.n) + size_t(n)] = bfloat(sum);
     }
 }
 

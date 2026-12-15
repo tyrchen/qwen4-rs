@@ -543,7 +543,7 @@ fn test_should_run_multimodal_thinker_prefill_and_decode_on_metal_gpu() {
     let cancel = AtomicBool::new(false);
     let opts = GenerateOptions {
         max_new_tokens: 4,
-        stop_token_ids: Vec::new(),
+        ..GenerateOptions::default()
     };
     let generated = model
         .generate_stream(&mut cache, &prompt, &[&pcm_16k], &opts, &cancel, |_| {})

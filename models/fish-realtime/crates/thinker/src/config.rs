@@ -111,7 +111,7 @@ pub struct FishThinkerTextConfig {
     /// Routed expert intermediate size (`512`).
     pub moe_intermediate_size: usize,
     /// Shared expert intermediate size (`512`).
-    #[serde(default = "default_shared_inter", alias = "intermediate_size")]
+    #[serde(default = "default_shared_inter")]
     pub shared_expert_intermediate_size: usize,
     /// Whether `q_proj` packs a sigmoid output gate (`true`).
     #[serde(default = "default_true")]

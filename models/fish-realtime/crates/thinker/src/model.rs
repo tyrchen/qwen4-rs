@@ -280,6 +280,8 @@ pub struct GenerateOptions {
     pub max_new_tokens: usize,
     /// Additional EOS stop token IDs beyond `config.eos_token_id`.
     pub stop_token_ids: Vec<u32>,
+    /// Whether the prompt already opened `<think>\n` so the stream parser starts in Thinking mode.
+    pub starts_in_thinking: bool,
 }
 
 impl Default for GenerateOptions {
@@ -287,6 +289,7 @@ impl Default for GenerateOptions {
         Self {
             max_new_tokens: 512,
             stop_token_ids: Vec::new(),
+            starts_in_thinking: false,
         }
     }
 }
@@ -330,15 +333,26 @@ impl<B: FishAudioBackend> FishThinkerModel<B> {
         let qwen_kernels = Qwen4Kernels::load(dev.as_ref())?;
         let mel = LogMelSpectrogram::new(MelCalibration::default())?;
 
+        let audio_repo = if repo.contains("audio_encoder.conv2d1.weight") {
+            None
+        } else {
+            let sidecar = model_dir.join("audio_encoder.safetensors");
+            if sidecar.is_file() {
+                Some(SafetensorsRepo::open_file(&sidecar)?)
+            } else {
+                None
+            }
+        };
         let audio_encoder = FishAudioEncoder::load(
             dev.as_ref(),
-            &repo,
+            audio_repo.as_ref().unwrap_or(&repo),
             config.audio_encoder_config.clone(),
             "audio_encoder",
         )?;
 
         // Auto-detect MLX vs HuggingFace official weight prefix.
-        let (lm_pfx, head_pfx) = if repo.contains("language_model.model.embed_tokens.weight") {
+        let is_mlx = repo.contains("language_model.model.embed_tokens.weight");
+        let (lm_pfx, head_pfx) = if is_mlx {
             ("language_model.model", "language_model.lm_head")
         } else {
             ("model.language_model", "lm_head")
@@ -346,7 +360,10 @@ impl<B: FishAudioBackend> FishThinkerModel<B> {
 
         let tc = &config.text_config;
         let d = tc.hidden_size;
-        let add_one = tc.layernorm_zero_centered_gamma;
+        // `mlx-lm`'s Qwen3.5 converter already folds `+1.0` into zero-centered RMSNorm weights
+        // when writing MLX checkpoints (`language_model.model.*`), while keeping
+        // `layernorm_zero_centered_gamma: true` in `config.json`.
+        let add_one = tc.layernorm_zero_centered_gamma && !is_mlx;
 
         let embed_tokens = FishLinear::load(
             dev.as_ref(),
@@ -485,13 +502,21 @@ impl<B: FishAudioBackend> FishThinkerModel<B> {
                 d,
                 sh_i,
             )?;
-            let shared_gate = FishLinear::load(
+            // `shared_expert_gate` is a single `[1, D]` vector (4 KiB in BF16); dequantize once at
+            // load time if stored in MLX 8-bit format so prefill QMM never sees `N = 1`.
+            let shared_gate_w = load_router_as_bf16(
                 dev.as_ref(),
                 &repo,
                 &format!("{mp}.shared_expert_gate"),
                 1,
                 d,
             )?;
+            let shared_gate = FishLinear::Bf16 {
+                weight: shared_gate_w,
+                bias: None,
+                out_dim: 1,
+                in_dim: d as u32,
+            };
 
             layers.push(ThinkerLayer {
                 input_ln,
@@ -750,7 +775,7 @@ impl<B: FishAudioBackend> FishThinkerModel<B> {
         }
         let mut next_tok = self.prefill_multimodal(cache, token_ids, audio_clips_16k)?;
         let mut generated = Vec::new();
-        let mut parser = ThinkerStreamParser::new();
+        let mut parser = ThinkerStreamParser::new_with_thinking(opts.starts_in_thinking);
         let mut prev_decoded_len = 0_usize;
 
         for _ in 0..opts.max_new_tokens {

@@ -61,6 +61,8 @@ pub struct ModelServeOptions {
     pub svg_model_dir: Option<PathBuf>,
     pub svg_model_id: String,
     pub svg_precision: String,
+    pub fish_atd_model_dir: Option<PathBuf>,
+    pub fish_thinker_model_dir: Option<PathBuf>,
 }
 
 /// Builds the default [`PluginRegistry`] containing every model family enabled at compile time.
@@ -145,8 +147,8 @@ pub async fn build_default_registry(
     {
         registry.push(Box::new(tensa_server::realtime::FishRealtimePlugin::new(
             backend,
-            None,
-            None,
+            opts.fish_atd_model_dir,
+            opts.fish_thinker_model_dir,
             opts.tts_model_id,
         )));
     }

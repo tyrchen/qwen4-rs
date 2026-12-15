@@ -1428,6 +1428,7 @@ dependencies = [
  "approx",
  "fish-audio-encoder",
  "half",
+ "hound",
  "qwen4-rs-backend",
  "safetensors",
  "serde",
@@ -1480,6 +1481,7 @@ version = "0.1.0"
 dependencies = [
  "fish-audio-encoder",
  "half",
+ "hound",
  "qwen4-rs-backend",
  "safetensors",
  "serde",

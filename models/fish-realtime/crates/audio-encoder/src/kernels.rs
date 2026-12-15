@@ -370,8 +370,11 @@ fn load_concat_bf16_tensors<B: Backend>(
 pub struct FishAudioKernels<B: Backend> {
     _library: B::Library,
     conv2d_3x3_s2_gelu_bf16: B::Kernel,
+    im2col_3x3_s2_bf16: B::Kernel,
+    col2chw_bf16: B::Kernel,
     conv2d_permute_pack_bf16: B::Kernel,
     bf16_linear_bias: B::Kernel,
+    bf16_gemm_bias_sg: B::Kernel,
     layernorm_bf16: B::Kernel,
     audio_rope_interleaved_bf16: B::Kernel,
     audio_window_sdpa_bf16: B::Kernel,
@@ -394,8 +397,11 @@ impl<B: FishAudioBackend> FishAudioKernels<B> {
         let dummy_bias = dev.alloc_zeroed_buffer(4, Placement::Device)?;
         Ok(Self {
             conv2d_3x3_s2_gelu_bf16: lib.kernel("conv2d_3x3_s2_gelu_bf16")?,
+            im2col_3x3_s2_bf16: lib.kernel("im2col_3x3_s2_bf16")?,
+            col2chw_bf16: lib.kernel("col2chw_bf16")?,
             conv2d_permute_pack_bf16: lib.kernel("conv2d_permute_pack_bf16")?,
             bf16_linear_bias: lib.kernel("bf16_linear_bias")?,
+            bf16_gemm_bias_sg: lib.kernel("bf16_gemm_bias_sg")?,
             layernorm_bf16: lib.kernel("layernorm_bf16")?,
             audio_rope_interleaved_bf16: lib.kernel("audio_rope_interleaved_bf16")?,
             audio_window_sdpa_bf16: lib.kernel("audio_window_sdpa_bf16")?,
@@ -437,6 +443,50 @@ impl<B: FishAudioBackend> FishAudioKernels<B> {
         batch.dispatch_threads(
             (params.w_out as usize, params.h_out as usize, grid_z),
             (8, 8, 1),
+        )
+    }
+
+    /// Encodes `im2col_3x3_s2_bf16` (`[B, C_in, H_in, W_in]` -> `[B * H_out * W_out, C_in * 9]`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates kernel encoding errors.
+    pub fn im2col_3x3_s2(
+        &self,
+        batch: &mut B::Batch,
+        input: B::View<'_>,
+        col: B::View<'_>,
+        params: Conv2dParams,
+    ) -> CoreResult<()> {
+        batch.set_kernel(&self.im2col_3x3_s2_bf16)?;
+        batch.set_buffer(0, input)?;
+        batch.set_buffer(1, col)?;
+        batch.set_bytes(2, &params)?;
+        let k_dim = (params.c_in as usize) * 9;
+        let hw_out = (params.h_out as usize) * (params.w_out as usize);
+        batch.dispatch_threads((k_dim, hw_out, params.batch as usize), (64, 1, 1))
+    }
+
+    /// Encodes `col2chw_bf16` (`[B * H_out * W_out, C_out]` -> `[B, C_out, H_out, W_out]`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates kernel encoding errors.
+    pub fn col2chw(
+        &self,
+        batch: &mut B::Batch,
+        src: B::View<'_>,
+        dst: B::View<'_>,
+        params: Conv2dParams,
+    ) -> CoreResult<()> {
+        batch.set_kernel(&self.col2chw_bf16)?;
+        batch.set_buffer(0, src)?;
+        batch.set_buffer(1, dst)?;
+        batch.set_bytes(2, &params)?;
+        let hw_out = (params.h_out as usize) * (params.w_out as usize);
+        batch.dispatch_threads(
+            (hw_out, params.c_out as usize, params.batch as usize),
+            (64, 1, 1),
         )
     }
 
@@ -542,6 +592,17 @@ impl<B: FishAudioBackend> FishAudioKernels<B> {
         out: B::View<'_>,
         params: LinearParams,
     ) -> CoreResult<()> {
+        if params.m >= 16 && params.n >= 32 && params.k >= 32 {
+            batch.set_kernel(&self.bf16_gemm_bias_sg)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, w)?;
+            batch.set_buffer(2, bias)?;
+            batch.set_buffer(3, out)?;
+            batch.set_bytes(4, &params)?;
+            let tg_x = (params.n as usize).div_ceil(32);
+            let tg_y = (params.m as usize).div_ceil(32);
+            return batch.dispatch_threadgroups((tg_x, tg_y, 1), (128, 1, 1));
+        }
         batch.set_kernel(&self.bf16_linear_bias)?;
         batch.set_buffer(0, x)?;
         batch.set_buffer(1, w)?;
@@ -549,7 +610,8 @@ impl<B: FishAudioBackend> FishAudioKernels<B> {
         batch.set_buffer(3, out)?;
         batch.set_bytes(4, &params)?;
         let tg_x = (params.n as usize).div_ceil(4);
-        batch.dispatch_threadgroups((tg_x, params.m as usize, 1), (32, 4, 1))
+        let tg_y = (params.m as usize).div_ceil(8);
+        batch.dispatch_threadgroups((tg_x, tg_y, 1), (32, 4, 1))
     }
 
     /// Encodes standard LayerNorm (`eps = 1e-5`).
