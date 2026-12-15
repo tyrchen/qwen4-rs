@@ -843,8 +843,10 @@ __device__ __forceinline__ void qmm_marlin_impl(
     __shared__ __align__(16) uint sSB[STAGES][4u][16u];
     __shared__ uint s_is_last;
 
-    const uint m_block = tgid.y * BM;
-    const uint n_block = tgid.x * BN;
+    const uint m_tile = tgid.x;
+    const uint n_tile = tgid.y;
+    const uint m_block = m_tile * BM;
+    const uint n_block = n_tile * BN;
     if (m_block >= p.M || n_block >= p.N) {
         return;
     }
@@ -871,7 +873,7 @@ __device__ __forceinline__ void qmm_marlin_impl(
     const uint a_row_off = lane8 + ((mat & 1u) << 3);
     const uint a_c4_off = mat >> 1;
 
-    const uint n_tile_warp = tgid.x * 4u + sg_id;
+    const uint n_tile_warp = n_tile * 4u + sg_id;
     const uint n_tiles_total = (p.N + 15u) >> 4;
     const bool warp_valid = n_tile_warp < n_tiles_total;
     const size_t warp_tile_base =
@@ -979,7 +981,7 @@ __device__ __forceinline__ void qmm_marlin_impl(
         }
     };
 
-    if (split_k == 1u) {
+    if (BM > 32u || split_k == 1u) {
 #pragma unroll
         for (uint mi = 0u; mi < M_TILES; ++mi) {
             const uint r0 = mi * 16u + gid;
@@ -994,39 +996,12 @@ __device__ __forceinline__ void qmm_marlin_impl(
         return;
     }
 
-    constexpr uint ELEMS = BM * BN;
-    const uint grid_x = (p.N + BN - 1u) / BN;
-    const uint tile_id = tgid.y * grid_x + tgid.x;
-    const size_t split_base = (static_cast<size_t>(tile_id) * static_cast<size_t>(split_k) + static_cast<size_t>(tgid.z)) *
-                              static_cast<size_t>(ELEMS);
-#pragma unroll
-    for (uint mi = 0u; mi < M_TILES; ++mi) {
-        const uint r0 = mi * 16u + gid;
-        const uint r1 = r0 + 8u;
-#pragma unroll
-        for (uint ni = 0u; ni < 2u; ++ni) {
-            const uint col_local = warp_n + ni * 8u + tid4 * 2u;
-            *reinterpret_cast<float2*>(partial + split_base + r0 * BN + col_local) =
-                make_float2(c[mi][ni][0], c[mi][ni][1]);
-            *reinterpret_cast<float2*>(partial + split_base + r1 * BN + col_local) =
-                make_float2(c[mi][ni][2], c[mi][ni][3]);
-        }
-    }
-    threadgroup_barrier_all();
-    __threadfence();
-
-    if (tid == 0u) {
-        const uint prev = atomicAdd(done + tile_id, 1u);
-        const uint last = (prev == split_k - 1u) ? 1u : 0u;
-        s_is_last = last;
-        if (last != 0u) {
-            done[tile_id] = 0u;
-        }
-    }
-    threadgroup_barrier_all();
-
-    if (s_is_last != 0u) {
-        const size_t tile_base = static_cast<size_t>(tile_id) * static_cast<size_t>(split_k) * static_cast<size_t>(ELEMS);
+    if constexpr (BM <= 32u) {
+        constexpr uint ELEMS = BM * BN;
+        const uint grid_n = (p.N + BN - 1u) / BN;
+        const uint tile_id = m_tile * grid_n + n_tile;
+        const size_t split_base = (static_cast<size_t>(tile_id) * static_cast<size_t>(split_k) + static_cast<size_t>(tgid.z)) *
+                                  static_cast<size_t>(ELEMS);
 #pragma unroll
         for (uint mi = 0u; mi < M_TILES; ++mi) {
             const uint r0 = mi * 16u + gid;
@@ -1034,18 +1009,47 @@ __device__ __forceinline__ void qmm_marlin_impl(
 #pragma unroll
             for (uint ni = 0u; ni < 2u; ++ni) {
                 const uint col_local = warp_n + ni * 8u + tid4 * 2u;
-                float s00 = 0.0f, s01 = 0.0f, s10 = 0.0f, s11 = 0.0f;
-                for (uint sp = 0u; sp < split_k; ++sp) {
-                    const size_t base = tile_base + static_cast<size_t>(sp) * static_cast<size_t>(ELEMS);
-                    const float2 v0 = marlin_ldcg_f32x2(partial + base + r0 * BN + col_local);
-                    const float2 v1 = marlin_ldcg_f32x2(partial + base + r1 * BN + col_local);
-                    s00 += v0.x;
-                    s01 += v0.y;
-                    s10 += v1.x;
-                    s11 += v1.y;
+                *reinterpret_cast<float2*>(partial + split_base + r0 * BN + col_local) =
+                    make_float2(c[mi][ni][0], c[mi][ni][1]);
+                *reinterpret_cast<float2*>(partial + split_base + r1 * BN + col_local) =
+                    make_float2(c[mi][ni][2], c[mi][ni][3]);
+            }
+        }
+        threadgroup_barrier_all();
+        __threadfence();
+
+        if (tid == 0u) {
+            const uint prev = atomicAdd(done + tile_id, 1u);
+            const uint last = (prev == split_k - 1u) ? 1u : 0u;
+            s_is_last = last;
+            if (last != 0u) {
+                done[tile_id] = 0u;
+            }
+        }
+        threadgroup_barrier_all();
+
+        if (s_is_last != 0u) {
+            const size_t tile_base = static_cast<size_t>(tile_id) * static_cast<size_t>(split_k) * static_cast<size_t>(ELEMS);
+#pragma unroll
+            for (uint mi = 0u; mi < M_TILES; ++mi) {
+                const uint r0 = mi * 16u + gid;
+                const uint r1 = r0 + 8u;
+#pragma unroll
+                for (uint ni = 0u; ni < 2u; ++ni) {
+                    const uint col_local = warp_n + ni * 8u + tid4 * 2u;
+                    float s00 = 0.0f, s01 = 0.0f, s10 = 0.0f, s11 = 0.0f;
+                    for (uint sp = 0u; sp < split_k; ++sp) {
+                        const size_t base = tile_base + static_cast<size_t>(sp) * static_cast<size_t>(ELEMS);
+                        const float2 v0 = marlin_ldcg_f32x2(partial + base + r0 * BN + col_local);
+                        const float2 v1 = marlin_ldcg_f32x2(partial + base + r1 * BN + col_local);
+                        s00 += v0.x;
+                        s01 += v0.y;
+                        s10 += v1.x;
+                        s11 += v1.y;
+                    }
+                    store_pair(r0, col_local, s00, s01);
+                    store_pair(r1, col_local, s10, s11);
                 }
-                store_pair(r0, col_local, s00, s01);
-                store_pair(r1, col_local, s10, s11);
             }
         }
     }
@@ -2430,8 +2434,10 @@ __device__ __forceinline__ void qmm_marlin_bn32_impl(
     __shared__ __align__(16) uint sSB[STAGES][2u][16u];
     __shared__ uint s_is_last;
 
-    const uint m_block = tgid.y * BM;
-    const uint n_block = tgid.x * BN;
+    const uint m_tile = tgid.x;
+    const uint n_tile = tgid.y;
+    const uint m_block = m_tile * BM;
+    const uint n_block = n_tile * BN;
     if (m_block >= p.M || n_block >= p.N) {
         return;
     }
@@ -3453,6 +3459,10 @@ Q4_KERNEL_BOUNDS(128, 4) qmm_marlin32_4b(MARLIN_GEMM_ARGS) {
     (void)q4_threads_per_grid;
     marlin_detail::qmm_marlin_impl<4, 32u>(x, w_marlin, sb_marlin, y, partial, done, p, threadgroup_position_in_grid());
 }
+Q4_KERNEL_BOUNDS(128, 4) qmm_marlin48_4b(MARLIN_GEMM_ARGS) {
+    (void)q4_threads_per_grid;
+    marlin_detail::qmm_marlin_impl<4, 48u>(x, w_marlin, sb_marlin, y, partial, done, p, threadgroup_position_in_grid());
+}
 Q4_KERNEL_BOUNDS(128, 4) qmm_marlin16_8b(MARLIN_GEMM_ARGS) {
     (void)q4_threads_per_grid;
     marlin_detail::qmm_marlin_impl<8, 16u>(x, w_marlin, sb_marlin, y, partial, done, p, threadgroup_position_in_grid());
@@ -3752,6 +3762,7 @@ Q4_KERNEL_BOUNDS(128, 6) moe_marlin_gemv_down_combine_4b(
 
 MARLIN_STUB_GEMM(qmm_marlin16_4b)
 MARLIN_STUB_GEMM(qmm_marlin32_4b)
+MARLIN_STUB_GEMM(qmm_marlin48_4b)
 MARLIN_STUB_GEMM(qmm_marlin16_8b)
 MARLIN_STUB_GEMM(qmm_marlin32_8b)
 MARLIN_STUB_GEMM(qmm_marlin_swiglu16_4b)

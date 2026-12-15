@@ -1223,10 +1223,16 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
                     )
                 });
 
+        const GIB: u64 = 1024 * 1024 * 1024;
         let requested_gdn_dtype = if opts.gdn_state_dtype.is_compact() {
             opts.gdn_state_dtype
         } else if let Ok(v) = std::env::var("TENSA_GDN_STATE_DTYPE") {
             GdnStateDtype::from_env_str(&v).unwrap_or(GdnStateDtype::Fp32)
+        } else if ctx.caps().is_wide_gpu
+            && ctx.recommended_max_working_set_bytes() >= 60 * GIB
+            && pipes.has_gdn_fp16_state()
+        {
+            GdnStateDtype::Fp16
         } else {
             GdnStateDtype::Fp32
         };

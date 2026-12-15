@@ -1848,6 +1848,10 @@ __device__ __forceinline__ void gdn_fused_verify_1write_batched_impl(
 ) {
     __shared__ float s_q[STEPS][128u];
     __shared__ float s_k[STEPS][128u];
+    // Bank-conflict-free 20-float-strided layout for 8-lane sub-warp INT8 `LDS.128`:
+    // `sub_lane * 20 % 32 = {0, 20, 8, 28, 16, 4, 24, 12}` hits all 32 banks uniquely!
+    __shared__ float s_q8[STEPS][8u][20u];
+    __shared__ float s_k8[STEPS][8u][20u];
     __shared__ float s_v[STEPS][128u];
     __shared__ float s_y[STEPS][128u];
     __shared__ float s_gb[STEPS][2u];
@@ -1927,15 +1931,32 @@ __device__ __forceinline__ void gdn_fused_verify_1write_batched_impl(
                     ? (rsqrtf(simd_sum(sum_sq) + 1e-6f) * rsqrtf(float(dk)))
                     : rsqrtf(simd_sum(sum_sq) + 1e-6f);
             }
-            float* dst_s = (part == 0u) ? s_q[s_i] : ((part == 1u) ? s_k[s_i] : s_v[s_i]);
             const float r0 = float(bfloat(v0 * scale));
             const float r1 = float(bfloat(v1 * scale));
             const float r2 = float(bfloat(v2 * scale));
             const float r3 = float(bfloat(v3 * scale));
-            dst_s[d_base + 0u] = r0;
-            dst_s[d_base + 1u] = r1;
-            dst_s[d_base + 2u] = r2;
-            dst_s[d_base + 3u] = r3;
+            if constexpr (STATE_FMT == 2) {
+                if (part < 2u) {
+                    const uint sl = d_base >> 4;
+                    const uint lo = d_base & 15u;
+                    float* dst8 = (part == 0u) ? s_q8[s_i][sl] : s_k8[s_i][sl];
+                    dst8[lo + 0u] = r0;
+                    dst8[lo + 1u] = r1;
+                    dst8[lo + 2u] = r2;
+                    dst8[lo + 3u] = r3;
+                } else {
+                    s_v[s_i][d_base + 0u] = r0;
+                    s_v[s_i][d_base + 1u] = r1;
+                    s_v[s_i][d_base + 2u] = r2;
+                    s_v[s_i][d_base + 3u] = r3;
+                }
+            } else {
+                float* dst_s = (part == 0u) ? s_q[s_i] : ((part == 1u) ? s_k[s_i] : s_v[s_i]);
+                dst_s[d_base + 0u] = r0;
+                dst_s[d_base + 1u] = r1;
+                dst_s[d_base + 2u] = r2;
+                dst_s[d_base + 3u] = r3;
+            }
             if (rep_dst != nullptr) {
                 bfloat* rep_vec = (part == 0u) ? rep_dst->q : ((part == 1u) ? rep_dst->k : rep_dst->v);
                 store_bf4(rep_vec + d_base, r0, r1, r2, r3);
@@ -1990,10 +2011,10 @@ __device__ __forceinline__ void gdn_fused_verify_1write_batched_impl(
             for (uint s_i = 0u; s_i < STEPS; ++s_i) {
                 const float gt = s_gb[s_i][0u];
                 const float bt = s_gb[s_i][1u];
-                const float4 k0 = *reinterpret_cast<const float4*>(&s_k[s_i][k_base + 0u]);
-                const float4 k1 = *reinterpret_cast<const float4*>(&s_k[s_i][k_base + 4u]);
-                const float4 k2 = *reinterpret_cast<const float4*>(&s_k[s_i][k_base + 8u]);
-                const float4 k3 = *reinterpret_cast<const float4*>(&s_k[s_i][k_base + 12u]);
+                const float4 k0 = *reinterpret_cast<const float4*>(&s_k8[s_i][sub_lane][0u]);
+                const float4 k1 = *reinterpret_cast<const float4*>(&s_k8[s_i][sub_lane][4u]);
+                const float4 k2 = *reinterpret_cast<const float4*>(&s_k8[s_i][sub_lane][8u]);
+                const float4 k3 = *reinterpret_cast<const float4*>(&s_k8[s_i][sub_lane][12u]);
                 s0.x *= gt; s0.y *= gt; s0.z *= gt; s0.w *= gt;
                 s1.x *= gt; s1.y *= gt; s1.z *= gt; s1.w *= gt;
                 s2.x *= gt; s2.y *= gt; s2.z *= gt; s2.w *= gt;
@@ -2011,10 +2032,10 @@ __device__ __forceinline__ void gdn_fused_verify_1write_batched_impl(
                 s2.z = fmaf(k2.z, delta, s2.z); s2.w = fmaf(k2.w, delta, s2.w);
                 s3.x = fmaf(k3.x, delta, s3.x); s3.y = fmaf(k3.y, delta, s3.y);
                 s3.z = fmaf(k3.z, delta, s3.z); s3.w = fmaf(k3.w, delta, s3.w);
-                const float4 q0 = *reinterpret_cast<const float4*>(&s_q[s_i][k_base + 0u]);
-                const float4 q1 = *reinterpret_cast<const float4*>(&s_q[s_i][k_base + 4u]);
-                const float4 q2 = *reinterpret_cast<const float4*>(&s_q[s_i][k_base + 8u]);
-                const float4 q3 = *reinterpret_cast<const float4*>(&s_q[s_i][k_base + 12u]);
+                const float4 q0 = *reinterpret_cast<const float4*>(&s_q8[s_i][sub_lane][0u]);
+                const float4 q1 = *reinterpret_cast<const float4*>(&s_q8[s_i][sub_lane][4u]);
+                const float4 q2 = *reinterpret_cast<const float4*>(&s_q8[s_i][sub_lane][8u]);
+                const float4 q3 = *reinterpret_cast<const float4*>(&s_q8[s_i][sub_lane][12u]);
                 float yv = fmaf(s0.x, q0.x, fmaf(s0.y, q0.y, fmaf(s0.z, q0.z, s0.w * q0.w)));
                 yv = fmaf(s1.x, q1.x, fmaf(s1.y, q1.y, fmaf(s1.z, q1.z, fmaf(s1.w, q1.w, yv))));
                 yv = fmaf(s2.x, q2.x, fmaf(s2.y, q2.y, fmaf(s2.z, q2.z, fmaf(s2.w, q2.w, yv))));
@@ -2042,13 +2063,21 @@ __device__ __forceinline__ void gdn_fused_verify_1write_batched_impl(
         }
     } else {
         const uint d_lane = lane * 4u;
+        float4 r0 = load_state4_cs_sc<STATE_FMT>(rec_state, st_head_base + size_t(dv_warp_base + 0u) * size_t(dk) + d_lane, 0.0f);
+        float4 r1 = load_state4_cs_sc<STATE_FMT>(rec_state, st_head_base + size_t(dv_warp_base + 1u) * size_t(dk) + d_lane, 0.0f);
+        float4 r2 = load_state4_cs_sc<STATE_FMT>(rec_state, st_head_base + size_t(dv_warp_base + 2u) * size_t(dk) + d_lane, 0.0f);
+        float4 r3 = load_state4_cs_sc<STATE_FMT>(rec_state, st_head_base + size_t(dv_warp_base + 3u) * size_t(dk) + d_lane, 0.0f);
 #pragma unroll 1
         for (uint ch = 0u; ch < 4u; ++ch) {
             const uint dv0 = dv_warp_base + ch * 4u;
-            float4 r0 = load_state4_cs_sc<STATE_FMT>(rec_state, st_head_base + size_t(dv0 + 0u) * size_t(dk) + d_lane, 0.0f);
-            float4 r1 = load_state4_cs_sc<STATE_FMT>(rec_state, st_head_base + size_t(dv0 + 1u) * size_t(dk) + d_lane, 0.0f);
-            float4 r2 = load_state4_cs_sc<STATE_FMT>(rec_state, st_head_base + size_t(dv0 + 2u) * size_t(dk) + d_lane, 0.0f);
-            float4 r3 = load_state4_cs_sc<STATE_FMT>(rec_state, st_head_base + size_t(dv0 + 3u) * size_t(dk) + d_lane, 0.0f);
+            float4 n0, n1, n2, n3;
+            if (ch + 1u < 4u) {
+                const uint dv_n = dv_warp_base + (ch + 1u) * 4u;
+                n0 = load_state4_cs_sc<STATE_FMT>(rec_state, st_head_base + size_t(dv_n + 0u) * size_t(dk) + d_lane, 0.0f);
+                n1 = load_state4_cs_sc<STATE_FMT>(rec_state, st_head_base + size_t(dv_n + 1u) * size_t(dk) + d_lane, 0.0f);
+                n2 = load_state4_cs_sc<STATE_FMT>(rec_state, st_head_base + size_t(dv_n + 2u) * size_t(dk) + d_lane, 0.0f);
+                n3 = load_state4_cs_sc<STATE_FMT>(rec_state, st_head_base + size_t(dv_n + 3u) * size_t(dk) + d_lane, 0.0f);
+            }
 #pragma unroll
             for (uint s_i = 0u; s_i < STEPS; ++s_i) {
                 const float gt = s_gb[s_i][0u];
@@ -2070,6 +2099,9 @@ __device__ __forceinline__ void gdn_fused_verify_1write_batched_impl(
             store_state4_cs_sc<STATE_FMT>(spec_state, st_head_base + size_t(dv0 + 1u) * size_t(dk) + d_lane, lane, r1.x, r1.y, r1.z, r1.w, &s_out_sc[dv0 + 1u]);
             store_state4_cs_sc<STATE_FMT>(spec_state, st_head_base + size_t(dv0 + 2u) * size_t(dk) + d_lane, lane, r2.x, r2.y, r2.z, r2.w, &s_out_sc[dv0 + 2u]);
             store_state4_cs_sc<STATE_FMT>(spec_state, st_head_base + size_t(dv0 + 3u) * size_t(dk) + d_lane, lane, r3.x, r3.y, r3.z, r3.w, &s_out_sc[dv0 + 3u]);
+            if (ch + 1u < 4u) {
+                r0 = n0; r1 = n1; r2 = n2; r3 = n3;
+            }
         }
     }
     threadgroup_barrier_all();
@@ -2126,6 +2158,7 @@ __device__ __forceinline__ void gdn_reject_replay_batched_impl(
     if (steps == 0u) return;
 
     __shared__ float s_k[3u][128u];
+    __shared__ float s_k8[3u][8u][20u];
     __shared__ float s_v[3u][128u];
     __shared__ float s_gb[3u][2u];
     __shared__ float s_in_sc[128u];
@@ -2143,8 +2176,15 @@ __device__ __forceinline__ void gdn_reject_replay_batched_impl(
         const uint d_base = lane * 4u;
         const F4 k4 = load_bf4(rep->k + d_base);
         const F4 v4 = load_bf4(rep->v + d_base);
-        s_k[warp][d_base + 0u] = k4.x; s_k[warp][d_base + 1u] = k4.y;
-        s_k[warp][d_base + 2u] = k4.z; s_k[warp][d_base + 3u] = k4.w;
+        if constexpr (STATE_FMT == 2) {
+            const uint sl = d_base >> 4;
+            const uint lo = d_base & 15u;
+            s_k8[warp][sl][lo + 0u] = k4.x; s_k8[warp][sl][lo + 1u] = k4.y;
+            s_k8[warp][sl][lo + 2u] = k4.z; s_k8[warp][sl][lo + 3u] = k4.w;
+        } else {
+            s_k[warp][d_base + 0u] = k4.x; s_k[warp][d_base + 1u] = k4.y;
+            s_k[warp][d_base + 2u] = k4.z; s_k[warp][d_base + 3u] = k4.w;
+        }
         s_v[warp][d_base + 0u] = v4.x; s_v[warp][d_base + 1u] = v4.y;
         s_v[warp][d_base + 2u] = v4.z; s_v[warp][d_base + 3u] = v4.w;
         if (lane == 0u) {
@@ -2187,10 +2227,10 @@ __device__ __forceinline__ void gdn_reject_replay_batched_impl(
             for (uint s_i = 0u; s_i < steps; ++s_i) {
                 const float gt = s_gb[s_i][0u];
                 const float bt = s_gb[s_i][1u];
-                const float4 k0 = *reinterpret_cast<const float4*>(&s_k[s_i][k_base + 0u]);
-                const float4 k1 = *reinterpret_cast<const float4*>(&s_k[s_i][k_base + 4u]);
-                const float4 k2 = *reinterpret_cast<const float4*>(&s_k[s_i][k_base + 8u]);
-                const float4 k3 = *reinterpret_cast<const float4*>(&s_k[s_i][k_base + 12u]);
+                const float4 k0 = *reinterpret_cast<const float4*>(&s_k8[s_i][sub_lane][0u]);
+                const float4 k1 = *reinterpret_cast<const float4*>(&s_k8[s_i][sub_lane][4u]);
+                const float4 k2 = *reinterpret_cast<const float4*>(&s_k8[s_i][sub_lane][8u]);
+                const float4 k3 = *reinterpret_cast<const float4*>(&s_k8[s_i][sub_lane][12u]);
                 s0.x *= gt; s0.y *= gt; s0.z *= gt; s0.w *= gt;
                 s1.x *= gt; s1.y *= gt; s1.z *= gt; s1.w *= gt;
                 s2.x *= gt; s2.y *= gt; s2.z *= gt; s2.w *= gt;
@@ -2228,13 +2268,21 @@ __device__ __forceinline__ void gdn_reject_replay_batched_impl(
         }
     } else {
         const uint d_lane = lane * 4u;
+        float4 r0 = load_state4_cs_sc<STATE_FMT>(src_state, st_head_base + size_t(dv_warp_base + 0u) * size_t(dk) + d_lane, 0.0f);
+        float4 r1 = load_state4_cs_sc<STATE_FMT>(src_state, st_head_base + size_t(dv_warp_base + 1u) * size_t(dk) + d_lane, 0.0f);
+        float4 r2 = load_state4_cs_sc<STATE_FMT>(src_state, st_head_base + size_t(dv_warp_base + 2u) * size_t(dk) + d_lane, 0.0f);
+        float4 r3 = load_state4_cs_sc<STATE_FMT>(src_state, st_head_base + size_t(dv_warp_base + 3u) * size_t(dk) + d_lane, 0.0f);
 #pragma unroll 1
         for (uint ch = 0u; ch < 4u; ++ch) {
             const uint dv0 = dv_warp_base + ch * 4u;
-            float4 r0 = load_state4_cs_sc<STATE_FMT>(src_state, st_head_base + size_t(dv0 + 0u) * size_t(dk) + d_lane, 0.0f);
-            float4 r1 = load_state4_cs_sc<STATE_FMT>(src_state, st_head_base + size_t(dv0 + 1u) * size_t(dk) + d_lane, 0.0f);
-            float4 r2 = load_state4_cs_sc<STATE_FMT>(src_state, st_head_base + size_t(dv0 + 2u) * size_t(dk) + d_lane, 0.0f);
-            float4 r3 = load_state4_cs_sc<STATE_FMT>(src_state, st_head_base + size_t(dv0 + 3u) * size_t(dk) + d_lane, 0.0f);
+            float4 n0, n1, n2, n3;
+            if (ch + 1u < 4u) {
+                const uint dv_n = dv_warp_base + (ch + 1u) * 4u;
+                n0 = load_state4_cs_sc<STATE_FMT>(src_state, st_head_base + size_t(dv_n + 0u) * size_t(dk) + d_lane, 0.0f);
+                n1 = load_state4_cs_sc<STATE_FMT>(src_state, st_head_base + size_t(dv_n + 1u) * size_t(dk) + d_lane, 0.0f);
+                n2 = load_state4_cs_sc<STATE_FMT>(src_state, st_head_base + size_t(dv_n + 2u) * size_t(dk) + d_lane, 0.0f);
+                n3 = load_state4_cs_sc<STATE_FMT>(src_state, st_head_base + size_t(dv_n + 3u) * size_t(dk) + d_lane, 0.0f);
+            }
             for (uint s_i = 0u; s_i < steps; ++s_i) {
                 const float gt = s_gb[s_i][0u];
                 const float bt = s_gb[s_i][1u];
@@ -2252,6 +2300,9 @@ __device__ __forceinline__ void gdn_reject_replay_batched_impl(
             store_state4_cs_sc<STATE_FMT>(dst_state, st_head_base + size_t(dv0 + 1u) * size_t(dk) + d_lane, lane, r1.x, r1.y, r1.z, r1.w, &s_out_sc[dv0 + 1u]);
             store_state4_cs_sc<STATE_FMT>(dst_state, st_head_base + size_t(dv0 + 2u) * size_t(dk) + d_lane, lane, r2.x, r2.y, r2.z, r2.w, &s_out_sc[dv0 + 2u]);
             store_state4_cs_sc<STATE_FMT>(dst_state, st_head_base + size_t(dv0 + 3u) * size_t(dk) + d_lane, lane, r3.x, r3.y, r3.z, r3.w, &s_out_sc[dv0 + 3u]);
+            if (ch + 1u < 4u) {
+                r0 = n0; r1 = n1; r2 = n2; r3 = n3;
+            }
         }
     }
     threadgroup_barrier_all();

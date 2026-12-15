@@ -147,6 +147,7 @@ pub(crate) struct MarlinKernels<B: Backend> {
     repack_gu_8b: B::Kernel,
     gemm16_4b: B::Kernel,
     gemm32_4b: B::Kernel,
+    gemm48_4b: B::Kernel,
     gemm16_8b: B::Kernel,
     gemm32_8b: B::Kernel,
     gemm_bn32_16_4b: B::Kernel,
@@ -213,6 +214,7 @@ impl<B: Backend> MarlinKernels<B> {
             repack_gu_8b: lib.kernel("marlin_repack_gate_up_8b")?,
             gemm16_4b: lib.kernel("qmm_marlin16_4b")?,
             gemm32_4b: lib.kernel("qmm_marlin32_4b")?,
+            gemm48_4b: lib.kernel("qmm_marlin48_4b")?,
             gemm16_8b: lib.kernel("qmm_marlin16_8b")?,
             gemm32_8b: lib.kernel("qmm_marlin32_8b")?,
             gemm_bn32_16_4b: lib.kernel("qmm_marlin_bn32_16_4b")?,
@@ -426,7 +428,9 @@ impl<B: Backend> MarlinKernels<B> {
         // Pick an exact integer split_k (not restricted to powers of 2!) targeting 1–2 full waves
         // of `sm_count` (e.g. `hc.down` 9 tiles * 12 = 108 CTAs -> zero wave-tail!).
         let target_blocks = (self.sm_count as usize).max(108);
-        if total_tiles >= target_blocks {
+        // Avoid Split-K writeback/barrier overhead once the grid already fills >=80% of SMs
+        // (e.g. 96 CTAs on 108 SMs for `out_proj` at `M=96, BM=32`).
+        if total_tiles.saturating_mul(5) >= target_blocks.saturating_mul(4) {
             return 1;
         }
         // Round up when `total_tiles` is below `sm_count` (e.g. 64 CTAs on 108 SMs -> split_k=2
@@ -564,28 +568,46 @@ impl<B: Backend> MarlinKernels<B> {
         }
 
         let tg_x = (w.out_dim as usize).div_ceil(64);
-        // Prefer lower-register BM=16 (`61` regs -> 6 CTAs/SM, zero split-K atomic overhead!) when
-        // BM=32 would launch fewer CTAs than SMs (e.g. `N=2048 -> tg_x=32` at `M=64/96`: BM=32
-        // gives only 64/96 CTAs requiring Split-K, while BM=16 gives 128/192 CTAs with zero
-        // Split-K and full L2 weight reuse! `clade:RFC-131`, `clade:RFC-132`).
         let sm_target = (self.sm_count as usize).max(108);
-        let use_bm16 =
-            m <= 16 || (m <= 96 && tg_x.saturating_mul((m as usize).div_ceil(32)) < sm_target);
-        let (bm, kernel) = match (use_bm16, w.bits) {
-            (true, 4) => (16_usize, &self.gemm16_4b),
-            (false, 4) => (32_usize, &self.gemm32_4b),
-            (true, 8) => (16_usize, &self.gemm16_8b),
-            (false, 8) => (32_usize, &self.gemm32_8b),
-            _ => {
-                return Err(BackendError::InvalidArgs {
-                    kernel: "qmm_marlin",
-                    reason: format!("unsupported Marlin bit-width {}", w.bits),
-                });
-            }
+        // For 4-bit wide projections at `M >= 48` where `BM=48` already fills >=80% of SMs
+        // (`gdn.in_proj`, `qsa.in_proj`, `lm_head` at `M=96`), use `BM=48` with `split_k=1` to
+        // cut weight-dequant ALU by 33% and pair with `(tg_y, tg_x)` L2 weight reuse
+        // (`clade:RFC-132`).
+        let use_bm48 = w.bits == 4
+            && m >= 48
+            && tg_x
+                .saturating_mul((m as usize).div_ceil(48))
+                .saturating_mul(5)
+                >= sm_target.saturating_mul(4);
+        let (bm, kernel, split_k) = if use_bm48 {
+            (48_usize, &self.gemm48_4b, 1_u32)
+        } else {
+            // Prefer lower-register BM=16 (`61` regs -> 6 CTAs/SM, zero split-K atomic overhead!)
+            // when BM=32 would leave >20% of SMs idle (`clade:RFC-131`, `clade:RFC-132`).
+            let use_bm16 = m <= 16
+                || (m <= 96
+                    && tg_x
+                        .saturating_mul((m as usize).div_ceil(32))
+                        .saturating_mul(5)
+                        < sm_target.saturating_mul(4));
+            let (bm, kernel) = match (use_bm16, w.bits) {
+                (true, 4) => (16_usize, &self.gemm16_4b),
+                (false, 4) => (32_usize, &self.gemm32_4b),
+                (true, 8) => (16_usize, &self.gemm16_8b),
+                (false, 8) => (32_usize, &self.gemm32_8b),
+                _ => {
+                    return Err(BackendError::InvalidArgs {
+                        kernel: "qmm_marlin",
+                        reason: format!("unsupported Marlin bit-width {}", w.bits),
+                    });
+                }
+            };
+            let tg_y = (m as usize).div_ceil(bm);
+            let total_tiles = tg_x.saturating_mul(tg_y);
+            let split_k = self.choose_split_k(total_tiles, k_tiles);
+            (bm, kernel, split_k)
         };
         let tg_y = (m as usize).div_ceil(bm);
-        let total_tiles = tg_x.saturating_mul(tg_y);
-        let split_k = self.choose_split_k(total_tiles, k_tiles);
         let params = MarlinGemmParams {
             m,
             n: w.out_dim,
@@ -600,7 +622,9 @@ impl<B: Backend> MarlinKernels<B> {
         batch.set_buffer(4, self.partial.view())?;
         batch.set_buffer(5, self.done.view())?;
         batch.set_bytes(6, &params)?;
-        batch.dispatch_threadgroups((tg_x, tg_y, split_k as usize), (32, 4, 1))
+        // Dispatch `(tg_y, tg_x, split_k)` so all M-tiles sharing one `n_block` co-schedule
+        // back-to-back on neighboring SMs for 100% L2 cache reuse on `w_marlin` (`clade:RFC-132`).
+        batch.dispatch_threadgroups((tg_y, tg_x, split_k as usize), (32, 4, 1))
     }
 
     /// Encodes fused `y [M, I] = silu(x @ W_gate^T) * (x @ W_up^T)` using paired Marlin weights.
