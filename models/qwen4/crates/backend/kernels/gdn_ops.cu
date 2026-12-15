@@ -145,24 +145,35 @@ __device__ __forceinline__ float subwarp8_max(float v) {
     return v;
 }
 
-__device__ __forceinline__ void unpack_i8x4_sc(uint packed, float sc, float* dst) {
-    dst[0] = float(static_cast<int8_t>(packed & 0xffu)) * sc;
-    dst[1] = float(static_cast<int8_t>((packed >> 8) & 0xffu)) * sc;
-    dst[2] = float(static_cast<int8_t>((packed >> 16) & 0xffu)) * sc;
-    dst[3] = float(static_cast<int8_t>((packed >> 24) & 0xffu)) * sc;
+__device__ __forceinline__ float4 unpack_i8x4_sc_f4(uint packed, float sc) {
+    return make_float4(
+        float(static_cast<int8_t>(packed & 0xffu)) * sc,
+        float(static_cast<int8_t>((packed >> 8) & 0xffu)) * sc,
+        float(static_cast<int8_t>((packed >> 16) & 0xffu)) * sc,
+        float(static_cast<int8_t>((packed >> 24) & 0xffu)) * sc
+    );
 }
 
-__device__ __forceinline__ uint pack_i8x4_sc(const float* src, float inv_sc) {
-    auto q_clip = [](float v) -> uint {
-        int qi = __float2int_rn(v);
+__device__ __forceinline__ uint pack_i8x4_sc_f4(float4 v, float inv_sc) {
+    auto q_clip = [](float x) -> uint {
+        int qi = __float2int_rn(x);
         if (qi > 127) qi = 127;
         if (qi < -127) qi = -127;
         return static_cast<uint>(static_cast<uint8_t>(static_cast<int8_t>(qi)));
     };
-    return q_clip(src[0] * inv_sc)
-        | (q_clip(src[1] * inv_sc) << 8)
-        | (q_clip(src[2] * inv_sc) << 16)
-        | (q_clip(src[3] * inv_sc) << 24);
+    return q_clip(v.x * inv_sc)
+        | (q_clip(v.y * inv_sc) << 8)
+        | (q_clip(v.z * inv_sc) << 16)
+        | (q_clip(v.w * inv_sc) << 24);
+}
+
+__device__ __forceinline__ void unpack_i8x4_sc(uint packed, float sc, float* dst) {
+    const float4 v = unpack_i8x4_sc_f4(packed, sc);
+    dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
+}
+
+__device__ __forceinline__ uint pack_i8x4_sc(const float* src, float inv_sc) {
+    return pack_i8x4_sc_f4(make_float4(src[0], src[1], src[2], src[3]), inv_sc);
 }
 
 // Per-`(step, b, hv)` compact replay record for 1-Write Optimistic GDN Verify + Sparse Reject Replay
@@ -1889,52 +1900,45 @@ __device__ __forceinline__ void gdn_fused_verify_1write_batched_impl(
             const F4 w1 = load_bf4(conv_w + size_t(ch0 + 1u) * 4u);
             const F4 w2 = load_bf4(conv_w + size_t(ch0 + 2u) * 4u);
             const F4 w3 = load_bf4(conv_w + size_t(ch0 + 3u) * 4u);
-            const float cw[4][4] = {
-                {w0.x, w1.x, w2.x, w3.x},
-                {w0.y, w1.y, w2.y, w3.y},
-                {w0.z, w1.z, w2.z, w3.z},
-                {w0.w, w1.w, w2.w, w3.w},
-            };
-            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-            for (uint k = 0u; k < 4u; ++k) {
-                const F4 tap = load_bf4(tap_ptr(s_i + k, ch0));
-                acc[0] = fmaf(tap.x, cw[k][0], acc[0]);
-                acc[1] = fmaf(tap.y, cw[k][1], acc[1]);
-                acc[2] = fmaf(tap.z, cw[k][2], acc[2]);
-                acc[3] = fmaf(tap.w, cw[k][3], acc[3]);
-            }
+            const F4 t0 = load_bf4(tap_ptr(s_i + 0u, ch0));
+            const F4 t1 = load_bf4(tap_ptr(s_i + 1u, ch0));
+            const F4 t2 = load_bf4(tap_ptr(s_i + 2u, ch0));
+            const F4 t3 = load_bf4(tap_ptr(s_i + 3u, ch0));
+            const float a0 = fmaf(t0.x, w0.x, fmaf(t1.x, w0.y, fmaf(t2.x, w0.z, t3.x * w0.w)));
+            const float a1 = fmaf(t0.y, w1.x, fmaf(t1.y, w1.y, fmaf(t2.y, w1.z, t3.y * w1.w)));
+            const float a2 = fmaf(t0.z, w2.x, fmaf(t1.z, w2.y, fmaf(t2.z, w2.z, t3.z * w2.w)));
+            const float a3 = fmaf(t0.w, w3.x, fmaf(t1.w, w3.y, fmaf(t2.w, w3.z, t3.w * w3.w)));
             if (write_conv && new_conv_s != nullptr) {
-#pragma unroll
-                for (uint k = 0u; k < 3u; ++k) {
-                    *reinterpret_cast<uint2*>(new_conv_s + size_t(k) * size_t(conv_dim) + ch0) =
-                        *reinterpret_cast<const uint2*>(tap_ptr(s_i + k + 1u, ch0));
-                }
+                *reinterpret_cast<uint2*>(new_conv_s + size_t(0u) * size_t(conv_dim) + ch0) =
+                    *reinterpret_cast<const uint2*>(tap_ptr(s_i + 1u, ch0));
+                *reinterpret_cast<uint2*>(new_conv_s + size_t(1u) * size_t(conv_dim) + ch0) =
+                    *reinterpret_cast<const uint2*>(tap_ptr(s_i + 2u, ch0));
+                *reinterpret_cast<uint2*>(new_conv_s + size_t(2u) * size_t(conv_dim) + ch0) =
+                    *reinterpret_cast<const uint2*>(tap_ptr(s_i + 3u, ch0));
             }
-            float vals[4];
-            float sum_sq = 0.0f;
-#pragma unroll
-            for (uint i = 0u; i < 4u; ++i) {
-                const float sv = acc[i] / (1.0f + expf(-acc[i]));
-                vals[i] = sv;
-                if (part < 2u) sum_sq = fmaf(sv, sv, sum_sq);
-            }
+            const float v0 = a0 / (1.0f + expf(-a0));
+            const float v1 = a1 / (1.0f + expf(-a1));
+            const float v2 = a2 / (1.0f + expf(-a2));
+            const float v3 = a3 / (1.0f + expf(-a3));
             float scale = 1.0f;
-            if (part == 0u) {
-                scale = rsqrtf(simd_sum(sum_sq) + 1e-6f) * rsqrtf(float(dk));
-            } else if (part == 1u) {
-                scale = rsqrtf(simd_sum(sum_sq) + 1e-6f);
+            if (part < 2u) {
+                const float sum_sq = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, v3 * v3)));
+                scale = (part == 0u)
+                    ? (rsqrtf(simd_sum(sum_sq) + 1e-6f) * rsqrtf(float(dk)))
+                    : rsqrtf(simd_sum(sum_sq) + 1e-6f);
             }
             float* dst_s = (part == 0u) ? s_q[s_i] : ((part == 1u) ? s_k[s_i] : s_v[s_i]);
-            float r4[4];
-#pragma unroll
-            for (uint i = 0u; i < 4u; ++i) {
-                r4[i] = float(bfloat(vals[i] * scale));
-                dst_s[d_base + i] = r4[i];
-            }
+            const float r0 = float(bfloat(v0 * scale));
+            const float r1 = float(bfloat(v1 * scale));
+            const float r2 = float(bfloat(v2 * scale));
+            const float r3 = float(bfloat(v3 * scale));
+            dst_s[d_base + 0u] = r0;
+            dst_s[d_base + 1u] = r1;
+            dst_s[d_base + 2u] = r2;
+            dst_s[d_base + 3u] = r3;
             if (rep_dst != nullptr) {
                 bfloat* rep_vec = (part == 0u) ? rep_dst->q : ((part == 1u) ? rep_dst->k : rep_dst->v);
-                store_bf4(rep_vec + d_base, r4[0], r4[1], r4[2], r4[3]);
+                store_bf4(rep_vec + d_base, r0, r1, r2, r3);
             }
         }
         if (lane == 0u) {
@@ -1963,102 +1967,109 @@ __device__ __forceinline__ void gdn_fused_verify_1write_batched_impl(
         const uint sub_row = lane >> 3;
         const uint sub_lane = lane & 7u;
         const uint k_base = sub_lane * 16u;
+        const uint dv_init = dv_warp_base + sub_row;
+        uint4 raw_cur = __ldcs(reinterpret_cast<const uint4*>(
+            reinterpret_cast<const int8_t*>(rec_state) + st_head_base + size_t(dv_init) * 128u + k_base));
 #pragma unroll 1
         for (uint it = 0u; it < 4u; ++it) {
             const uint dv = dv_warp_base + it * 4u + sub_row;
             const size_t row_off = st_head_base + size_t(dv) * 128u + k_base;
-            const uint4 raw = __ldcs(reinterpret_cast<const uint4*>(
-                reinterpret_cast<const int8_t*>(rec_state) + row_off));
+            uint4 raw_nxt;
+            if (it + 1u < 4u) {
+                const uint dv_n = dv_warp_base + (it + 1u) * 4u + sub_row;
+                raw_nxt = __ldcs(reinterpret_cast<const uint4*>(
+                    reinterpret_cast<const int8_t*>(rec_state) + st_head_base + size_t(dv_n) * 128u + k_base));
+            }
             const float sc_in = s_in_sc[dv];
-            float s[16u];
-            unpack_i8x4_sc(raw.x, sc_in, s + 0u);
-            unpack_i8x4_sc(raw.y, sc_in, s + 4u);
-            unpack_i8x4_sc(raw.z, sc_in, s + 8u);
-            unpack_i8x4_sc(raw.w, sc_in, s + 12u);
+            float4 s0 = unpack_i8x4_sc_f4(raw_cur.x, sc_in);
+            float4 s1 = unpack_i8x4_sc_f4(raw_cur.y, sc_in);
+            float4 s2 = unpack_i8x4_sc_f4(raw_cur.z, sc_in);
+            float4 s3 = unpack_i8x4_sc_f4(raw_cur.w, sc_in);
 
-#pragma unroll 1
+#pragma unroll
             for (uint s_i = 0u; s_i < STEPS; ++s_i) {
                 const float gt = s_gb[s_i][0u];
                 const float bt = s_gb[s_i][1u];
-                float kv_part = 0.0f;
-#pragma unroll
-                for (uint j = 0u; j < 4u; ++j) {
-                    const float4 k4 = *reinterpret_cast<const float4*>(&s_k[s_i][k_base + j * 4u]);
-                    s[j * 4u + 0u] *= gt; s[j * 4u + 1u] *= gt;
-                    s[j * 4u + 2u] *= gt; s[j * 4u + 3u] *= gt;
-                    kv_part = fmaf(s[j * 4u + 0u], k4.x, fmaf(s[j * 4u + 1u], k4.y,
-                              fmaf(s[j * 4u + 2u], k4.z, fmaf(s[j * 4u + 3u], k4.w, kv_part))));
-                }
-                const float delta = (s_v[s_i][dv] - subwarp8_sum(kv_part)) * bt;
-                float y_part = 0.0f;
-#pragma unroll
-                for (uint j = 0u; j < 4u; ++j) {
-                    const float4 k4 = *reinterpret_cast<const float4*>(&s_k[s_i][k_base + j * 4u]);
-                    const float4 q4 = *reinterpret_cast<const float4*>(&s_q[s_i][k_base + j * 4u]);
-                    s[j * 4u + 0u] = fmaf(k4.x, delta, s[j * 4u + 0u]);
-                    s[j * 4u + 1u] = fmaf(k4.y, delta, s[j * 4u + 1u]);
-                    s[j * 4u + 2u] = fmaf(k4.z, delta, s[j * 4u + 2u]);
-                    s[j * 4u + 3u] = fmaf(k4.w, delta, s[j * 4u + 3u]);
-                    y_part = fmaf(s[j * 4u + 0u], q4.x, fmaf(s[j * 4u + 1u], q4.y,
-                             fmaf(s[j * 4u + 2u], q4.z, fmaf(s[j * 4u + 3u], q4.w, y_part))));
-                }
-                const float y_val = subwarp8_sum(y_part);
+                const float4 k0 = *reinterpret_cast<const float4*>(&s_k[s_i][k_base + 0u]);
+                const float4 k1 = *reinterpret_cast<const float4*>(&s_k[s_i][k_base + 4u]);
+                const float4 k2 = *reinterpret_cast<const float4*>(&s_k[s_i][k_base + 8u]);
+                const float4 k3 = *reinterpret_cast<const float4*>(&s_k[s_i][k_base + 12u]);
+                s0.x *= gt; s0.y *= gt; s0.z *= gt; s0.w *= gt;
+                s1.x *= gt; s1.y *= gt; s1.z *= gt; s1.w *= gt;
+                s2.x *= gt; s2.y *= gt; s2.z *= gt; s2.w *= gt;
+                s3.x *= gt; s3.y *= gt; s3.z *= gt; s3.w *= gt;
+                float kv = fmaf(s0.x, k0.x, fmaf(s0.y, k0.y, fmaf(s0.z, k0.z, s0.w * k0.w)));
+                kv = fmaf(s1.x, k1.x, fmaf(s1.y, k1.y, fmaf(s1.z, k1.z, fmaf(s1.w, k1.w, kv))));
+                kv = fmaf(s2.x, k2.x, fmaf(s2.y, k2.y, fmaf(s2.z, k2.z, fmaf(s2.w, k2.w, kv))));
+                kv = fmaf(s3.x, k3.x, fmaf(s3.y, k3.y, fmaf(s3.z, k3.z, fmaf(s3.w, k3.w, kv))));
+                const float delta = (s_v[s_i][dv] - subwarp8_sum(kv)) * bt;
+                s0.x = fmaf(k0.x, delta, s0.x); s0.y = fmaf(k0.y, delta, s0.y);
+                s0.z = fmaf(k0.z, delta, s0.z); s0.w = fmaf(k0.w, delta, s0.w);
+                s1.x = fmaf(k1.x, delta, s1.x); s1.y = fmaf(k1.y, delta, s1.y);
+                s1.z = fmaf(k1.z, delta, s1.z); s1.w = fmaf(k1.w, delta, s1.w);
+                s2.x = fmaf(k2.x, delta, s2.x); s2.y = fmaf(k2.y, delta, s2.y);
+                s2.z = fmaf(k2.z, delta, s2.z); s2.w = fmaf(k2.w, delta, s2.w);
+                s3.x = fmaf(k3.x, delta, s3.x); s3.y = fmaf(k3.y, delta, s3.y);
+                s3.z = fmaf(k3.z, delta, s3.z); s3.w = fmaf(k3.w, delta, s3.w);
+                const float4 q0 = *reinterpret_cast<const float4*>(&s_q[s_i][k_base + 0u]);
+                const float4 q1 = *reinterpret_cast<const float4*>(&s_q[s_i][k_base + 4u]);
+                const float4 q2 = *reinterpret_cast<const float4*>(&s_q[s_i][k_base + 8u]);
+                const float4 q3 = *reinterpret_cast<const float4*>(&s_q[s_i][k_base + 12u]);
+                float yv = fmaf(s0.x, q0.x, fmaf(s0.y, q0.y, fmaf(s0.z, q0.z, s0.w * q0.w)));
+                yv = fmaf(s1.x, q1.x, fmaf(s1.y, q1.y, fmaf(s1.z, q1.z, fmaf(s1.w, q1.w, yv))));
+                yv = fmaf(s2.x, q2.x, fmaf(s2.y, q2.y, fmaf(s2.z, q2.z, fmaf(s2.w, q2.w, yv))));
+                yv = fmaf(s3.x, q3.x, fmaf(s3.y, q3.y, fmaf(s3.z, q3.z, fmaf(s3.w, q3.w, yv))));
+                const float y_val = subwarp8_sum(yv);
                 if (sub_lane == 0u) s_y[s_i][dv] = float(bfloat(y_val));
             }
 
-            float amax = 0.0f;
-#pragma unroll
-            for (uint j = 0u; j < 16u; ++j) {
-                amax = fmaxf(amax, fabsf(s[j]));
-            }
+            float amax = fmaxf(fmaxf(fabsf(s0.x), fabsf(s0.y)), fmaxf(fabsf(s0.z), fabsf(s0.w)));
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(s1.x), fabsf(s1.y)), fmaxf(fabsf(s1.z), fabsf(s1.w))));
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(s2.x), fabsf(s2.y)), fmaxf(fabsf(s2.z), fabsf(s2.w))));
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(s3.x), fabsf(s3.y)), fmaxf(fabsf(s3.z), fabsf(s3.w))));
             amax = subwarp8_max(amax);
             const float sc_out = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
             const float inv_sc = (amax > 0.0f) ? (__frcp_rn(amax) * 127.0f) : 0.0f;
             const uint4 out_q = make_uint4(
-                pack_i8x4_sc(s + 0u, inv_sc),
-                pack_i8x4_sc(s + 4u, inv_sc),
-                pack_i8x4_sc(s + 8u, inv_sc),
-                pack_i8x4_sc(s + 12u, inv_sc)
+                pack_i8x4_sc_f4(s0, inv_sc),
+                pack_i8x4_sc_f4(s1, inv_sc),
+                pack_i8x4_sc_f4(s2, inv_sc),
+                pack_i8x4_sc_f4(s3, inv_sc)
             );
             __stcs(reinterpret_cast<uint4*>(reinterpret_cast<int8_t*>(spec_state) + row_off), out_q);
             if (sub_lane == 0u) s_out_sc[dv] = q4_f32_to_f16(sc_out);
+            if (it + 1u < 4u) raw_cur = raw_nxt;
         }
     } else {
         const uint d_lane = lane * 4u;
 #pragma unroll 1
         for (uint ch = 0u; ch < 4u; ++ch) {
             const uint dv0 = dv_warp_base + ch * 4u;
-            float st[4][4];
+            float4 r0 = load_state4_cs_sc<STATE_FMT>(rec_state, st_head_base + size_t(dv0 + 0u) * size_t(dk) + d_lane, 0.0f);
+            float4 r1 = load_state4_cs_sc<STATE_FMT>(rec_state, st_head_base + size_t(dv0 + 1u) * size_t(dk) + d_lane, 0.0f);
+            float4 r2 = load_state4_cs_sc<STATE_FMT>(rec_state, st_head_base + size_t(dv0 + 2u) * size_t(dk) + d_lane, 0.0f);
+            float4 r3 = load_state4_cs_sc<STATE_FMT>(rec_state, st_head_base + size_t(dv0 + 3u) * size_t(dk) + d_lane, 0.0f);
 #pragma unroll
-            for (uint r = 0u; r < 4u; ++r) {
-                const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + d_lane;
-                const float4 sv = load_state4_cs_sc<STATE_FMT>(rec_state, row_off, 0.0f);
-                st[r][0] = sv.x; st[r][1] = sv.y; st[r][2] = sv.z; st[r][3] = sv.w;
-            }
-#pragma unroll 1
             for (uint s_i = 0u; s_i < STEPS; ++s_i) {
                 const float gt = s_gb[s_i][0u];
                 const float bt = s_gb[s_i][1u];
                 const float4 k4 = *reinterpret_cast<const float4*>(&s_k[s_i][d_lane]);
                 const float4 q4 = *reinterpret_cast<const float4*>(&s_q[s_i][d_lane]);
-#pragma unroll
-                for (uint r = 0u; r < 4u; ++r) {
-                    st[r][0] *= gt; st[r][1] *= gt; st[r][2] *= gt; st[r][3] *= gt;
-                    const float kv_part = fmaf(st[r][0], k4.x, fmaf(st[r][1], k4.y, fmaf(st[r][2], k4.z, st[r][3] * k4.w)));
-                    const float delta = (s_v[s_i][dv0 + r] - simd_sum(kv_part)) * bt;
-                    st[r][0] = fmaf(k4.x, delta, st[r][0]);
-                    st[r][1] = fmaf(k4.y, delta, st[r][1]);
-                    st[r][2] = fmaf(k4.z, delta, st[r][2]);
-                    st[r][3] = fmaf(k4.w, delta, st[r][3]);
-                    const float y_val = simd_sum(fmaf(st[r][0], q4.x, fmaf(st[r][1], q4.y, fmaf(st[r][2], q4.z, st[r][3] * q4.w))));
-                    if (lane == 0u) s_y[s_i][dv0 + r] = float(bfloat(y_val));
-                }
+                auto step_row = [&](float4& rv, uint r_idx) {
+                    rv.x *= gt; rv.y *= gt; rv.z *= gt; rv.w *= gt;
+                    const float kv_p = fmaf(rv.x, k4.x, fmaf(rv.y, k4.y, fmaf(rv.z, k4.z, rv.w * k4.w)));
+                    const float delta = (s_v[s_i][dv0 + r_idx] - simd_sum(kv_p)) * bt;
+                    rv.x = fmaf(k4.x, delta, rv.x); rv.y = fmaf(k4.y, delta, rv.y);
+                    rv.z = fmaf(k4.z, delta, rv.z); rv.w = fmaf(k4.w, delta, rv.w);
+                    const float y_val = simd_sum(fmaf(rv.x, q4.x, fmaf(rv.y, q4.y, fmaf(rv.z, q4.z, rv.w * q4.w))));
+                    if (lane == 0u) s_y[s_i][dv0 + r_idx] = float(bfloat(y_val));
+                };
+                step_row(r0, 0u); step_row(r1, 1u); step_row(r2, 2u); step_row(r3, 3u);
             }
-#pragma unroll
-            for (uint r = 0u; r < 4u; ++r) {
-                const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + d_lane;
-                store_state4_cs_sc<STATE_FMT>(spec_state, row_off, lane, st[r][0], st[r][1], st[r][2], st[r][3], &s_out_sc[dv0 + r]);
-            }
+            store_state4_cs_sc<STATE_FMT>(spec_state, st_head_base + size_t(dv0 + 0u) * size_t(dk) + d_lane, lane, r0.x, r0.y, r0.z, r0.w, &s_out_sc[dv0 + 0u]);
+            store_state4_cs_sc<STATE_FMT>(spec_state, st_head_base + size_t(dv0 + 1u) * size_t(dk) + d_lane, lane, r1.x, r1.y, r1.z, r1.w, &s_out_sc[dv0 + 1u]);
+            store_state4_cs_sc<STATE_FMT>(spec_state, st_head_base + size_t(dv0 + 2u) * size_t(dk) + d_lane, lane, r2.x, r2.y, r2.z, r2.w, &s_out_sc[dv0 + 2u]);
+            store_state4_cs_sc<STATE_FMT>(spec_state, st_head_base + size_t(dv0 + 3u) * size_t(dk) + d_lane, lane, r3.x, r3.y, r3.z, r3.w, &s_out_sc[dv0 + 3u]);
         }
     }
     threadgroup_barrier_all();
@@ -2154,90 +2165,93 @@ __device__ __forceinline__ void gdn_reject_replay_batched_impl(
         const uint sub_row = lane >> 3;
         const uint sub_lane = lane & 7u;
         const uint k_base = sub_lane * 16u;
+        const uint dv_init = dv_warp_base + sub_row;
+        uint4 raw_cur = __ldcs(reinterpret_cast<const uint4*>(
+            reinterpret_cast<const int8_t*>(src_state) + st_head_base + size_t(dv_init) * 128u + k_base));
 #pragma unroll 1
         for (uint it = 0u; it < 4u; ++it) {
             const uint dv = dv_warp_base + it * 4u + sub_row;
             const size_t row_off = st_head_base + size_t(dv) * 128u + k_base;
-            const uint4 raw = __ldcs(reinterpret_cast<const uint4*>(
-                reinterpret_cast<const int8_t*>(src_state) + row_off));
+            uint4 raw_nxt;
+            if (it + 1u < 4u) {
+                const uint dv_n = dv_warp_base + (it + 1u) * 4u + sub_row;
+                raw_nxt = __ldcs(reinterpret_cast<const uint4*>(
+                    reinterpret_cast<const int8_t*>(src_state) + st_head_base + size_t(dv_n) * 128u + k_base));
+            }
             const float sc_in = s_in_sc[dv];
-            float s[16u];
-            unpack_i8x4_sc(raw.x, sc_in, s + 0u);
-            unpack_i8x4_sc(raw.y, sc_in, s + 4u);
-            unpack_i8x4_sc(raw.z, sc_in, s + 8u);
-            unpack_i8x4_sc(raw.w, sc_in, s + 12u);
+            float4 s0 = unpack_i8x4_sc_f4(raw_cur.x, sc_in);
+            float4 s1 = unpack_i8x4_sc_f4(raw_cur.y, sc_in);
+            float4 s2 = unpack_i8x4_sc_f4(raw_cur.z, sc_in);
+            float4 s3 = unpack_i8x4_sc_f4(raw_cur.w, sc_in);
 
             for (uint s_i = 0u; s_i < steps; ++s_i) {
                 const float gt = s_gb[s_i][0u];
                 const float bt = s_gb[s_i][1u];
-                float kv_part = 0.0f;
-#pragma unroll
-                for (uint j = 0u; j < 4u; ++j) {
-                    const float4 k4 = *reinterpret_cast<const float4*>(&s_k[s_i][k_base + j * 4u]);
-                    s[j * 4u + 0u] *= gt; s[j * 4u + 1u] *= gt;
-                    s[j * 4u + 2u] *= gt; s[j * 4u + 3u] *= gt;
-                    kv_part = fmaf(s[j * 4u + 0u], k4.x, fmaf(s[j * 4u + 1u], k4.y,
-                              fmaf(s[j * 4u + 2u], k4.z, fmaf(s[j * 4u + 3u], k4.w, kv_part))));
-                }
-                const float delta = (s_v[s_i][dv] - subwarp8_sum(kv_part)) * bt;
-#pragma unroll
-                for (uint j = 0u; j < 4u; ++j) {
-                    const float4 k4 = *reinterpret_cast<const float4*>(&s_k[s_i][k_base + j * 4u]);
-                    s[j * 4u + 0u] = fmaf(k4.x, delta, s[j * 4u + 0u]);
-                    s[j * 4u + 1u] = fmaf(k4.y, delta, s[j * 4u + 1u]);
-                    s[j * 4u + 2u] = fmaf(k4.z, delta, s[j * 4u + 2u]);
-                    s[j * 4u + 3u] = fmaf(k4.w, delta, s[j * 4u + 3u]);
-                }
+                const float4 k0 = *reinterpret_cast<const float4*>(&s_k[s_i][k_base + 0u]);
+                const float4 k1 = *reinterpret_cast<const float4*>(&s_k[s_i][k_base + 4u]);
+                const float4 k2 = *reinterpret_cast<const float4*>(&s_k[s_i][k_base + 8u]);
+                const float4 k3 = *reinterpret_cast<const float4*>(&s_k[s_i][k_base + 12u]);
+                s0.x *= gt; s0.y *= gt; s0.z *= gt; s0.w *= gt;
+                s1.x *= gt; s1.y *= gt; s1.z *= gt; s1.w *= gt;
+                s2.x *= gt; s2.y *= gt; s2.z *= gt; s2.w *= gt;
+                s3.x *= gt; s3.y *= gt; s3.z *= gt; s3.w *= gt;
+                float kv = fmaf(s0.x, k0.x, fmaf(s0.y, k0.y, fmaf(s0.z, k0.z, s0.w * k0.w)));
+                kv = fmaf(s1.x, k1.x, fmaf(s1.y, k1.y, fmaf(s1.z, k1.z, fmaf(s1.w, k1.w, kv))));
+                kv = fmaf(s2.x, k2.x, fmaf(s2.y, k2.y, fmaf(s2.z, k2.z, fmaf(s2.w, k2.w, kv))));
+                kv = fmaf(s3.x, k3.x, fmaf(s3.y, k3.y, fmaf(s3.z, k3.z, fmaf(s3.w, k3.w, kv))));
+                const float delta = (s_v[s_i][dv] - subwarp8_sum(kv)) * bt;
+                s0.x = fmaf(k0.x, delta, s0.x); s0.y = fmaf(k0.y, delta, s0.y);
+                s0.z = fmaf(k0.z, delta, s0.z); s0.w = fmaf(k0.w, delta, s0.w);
+                s1.x = fmaf(k1.x, delta, s1.x); s1.y = fmaf(k1.y, delta, s1.y);
+                s1.z = fmaf(k1.z, delta, s1.z); s1.w = fmaf(k1.w, delta, s1.w);
+                s2.x = fmaf(k2.x, delta, s2.x); s2.y = fmaf(k2.y, delta, s2.y);
+                s2.z = fmaf(k2.z, delta, s2.z); s2.w = fmaf(k2.w, delta, s2.w);
+                s3.x = fmaf(k3.x, delta, s3.x); s3.y = fmaf(k3.y, delta, s3.y);
+                s3.z = fmaf(k3.z, delta, s3.z); s3.w = fmaf(k3.w, delta, s3.w);
             }
-            float amax = 0.0f;
-#pragma unroll
-            for (uint j = 0u; j < 16u; ++j) {
-                amax = fmaxf(amax, fabsf(s[j]));
-            }
+            float amax = fmaxf(fmaxf(fabsf(s0.x), fabsf(s0.y)), fmaxf(fabsf(s0.z), fabsf(s0.w)));
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(s1.x), fabsf(s1.y)), fmaxf(fabsf(s1.z), fabsf(s1.w))));
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(s2.x), fabsf(s2.y)), fmaxf(fabsf(s2.z), fabsf(s2.w))));
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(s3.x), fabsf(s3.y)), fmaxf(fabsf(s3.z), fabsf(s3.w))));
             amax = subwarp8_max(amax);
             const float sc_out = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
             const float inv_sc = (amax > 0.0f) ? (__frcp_rn(amax) * 127.0f) : 0.0f;
             const uint4 out_q = make_uint4(
-                pack_i8x4_sc(s + 0u, inv_sc),
-                pack_i8x4_sc(s + 4u, inv_sc),
-                pack_i8x4_sc(s + 8u, inv_sc),
-                pack_i8x4_sc(s + 12u, inv_sc)
+                pack_i8x4_sc_f4(s0, inv_sc),
+                pack_i8x4_sc_f4(s1, inv_sc),
+                pack_i8x4_sc_f4(s2, inv_sc),
+                pack_i8x4_sc_f4(s3, inv_sc)
             );
             __stcs(reinterpret_cast<uint4*>(reinterpret_cast<int8_t*>(dst_state) + row_off), out_q);
             if (sub_lane == 0u) s_out_sc[dv] = q4_f32_to_f16(sc_out);
+            if (it + 1u < 4u) raw_cur = raw_nxt;
         }
     } else {
         const uint d_lane = lane * 4u;
 #pragma unroll 1
         for (uint ch = 0u; ch < 4u; ++ch) {
             const uint dv0 = dv_warp_base + ch * 4u;
-            float st[4][4];
-#pragma unroll
-            for (uint r = 0u; r < 4u; ++r) {
-                const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + d_lane;
-                const float4 sv = load_state4_cs_sc<STATE_FMT>(src_state, row_off, 0.0f);
-                st[r][0] = sv.x; st[r][1] = sv.y; st[r][2] = sv.z; st[r][3] = sv.w;
-            }
+            float4 r0 = load_state4_cs_sc<STATE_FMT>(src_state, st_head_base + size_t(dv0 + 0u) * size_t(dk) + d_lane, 0.0f);
+            float4 r1 = load_state4_cs_sc<STATE_FMT>(src_state, st_head_base + size_t(dv0 + 1u) * size_t(dk) + d_lane, 0.0f);
+            float4 r2 = load_state4_cs_sc<STATE_FMT>(src_state, st_head_base + size_t(dv0 + 2u) * size_t(dk) + d_lane, 0.0f);
+            float4 r3 = load_state4_cs_sc<STATE_FMT>(src_state, st_head_base + size_t(dv0 + 3u) * size_t(dk) + d_lane, 0.0f);
             for (uint s_i = 0u; s_i < steps; ++s_i) {
                 const float gt = s_gb[s_i][0u];
                 const float bt = s_gb[s_i][1u];
                 const float4 k4 = *reinterpret_cast<const float4*>(&s_k[s_i][d_lane]);
-#pragma unroll
-                for (uint r = 0u; r < 4u; ++r) {
-                    st[r][0] *= gt; st[r][1] *= gt; st[r][2] *= gt; st[r][3] *= gt;
-                    const float kv_part = fmaf(st[r][0], k4.x, fmaf(st[r][1], k4.y, fmaf(st[r][2], k4.z, st[r][3] * k4.w)));
-                    const float delta = (s_v[s_i][dv0 + r] - simd_sum(kv_part)) * bt;
-                    st[r][0] = fmaf(k4.x, delta, st[r][0]);
-                    st[r][1] = fmaf(k4.y, delta, st[r][1]);
-                    st[r][2] = fmaf(k4.z, delta, st[r][2]);
-                    st[r][3] = fmaf(k4.w, delta, st[r][3]);
-                }
+                auto step_row = [&](float4& rv, uint r_idx) {
+                    rv.x *= gt; rv.y *= gt; rv.z *= gt; rv.w *= gt;
+                    const float kv_p = fmaf(rv.x, k4.x, fmaf(rv.y, k4.y, fmaf(rv.z, k4.z, rv.w * k4.w)));
+                    const float delta = (s_v[s_i][dv0 + r_idx] - simd_sum(kv_p)) * bt;
+                    rv.x = fmaf(k4.x, delta, rv.x); rv.y = fmaf(k4.y, delta, rv.y);
+                    rv.z = fmaf(k4.z, delta, rv.z); rv.w = fmaf(k4.w, delta, rv.w);
+                };
+                step_row(r0, 0u); step_row(r1, 1u); step_row(r2, 2u); step_row(r3, 3u);
             }
-#pragma unroll
-            for (uint r = 0u; r < 4u; ++r) {
-                const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + d_lane;
-                store_state4_cs_sc<STATE_FMT>(dst_state, row_off, lane, st[r][0], st[r][1], st[r][2], st[r][3], &s_out_sc[dv0 + r]);
-            }
+            store_state4_cs_sc<STATE_FMT>(dst_state, st_head_base + size_t(dv0 + 0u) * size_t(dk) + d_lane, lane, r0.x, r0.y, r0.z, r0.w, &s_out_sc[dv0 + 0u]);
+            store_state4_cs_sc<STATE_FMT>(dst_state, st_head_base + size_t(dv0 + 1u) * size_t(dk) + d_lane, lane, r1.x, r1.y, r1.z, r1.w, &s_out_sc[dv0 + 1u]);
+            store_state4_cs_sc<STATE_FMT>(dst_state, st_head_base + size_t(dv0 + 2u) * size_t(dk) + d_lane, lane, r2.x, r2.y, r2.z, r2.w, &s_out_sc[dv0 + 2u]);
+            store_state4_cs_sc<STATE_FMT>(dst_state, st_head_base + size_t(dv0 + 3u) * size_t(dk) + d_lane, lane, r3.x, r3.y, r3.z, r3.w, &s_out_sc[dv0 + 3u]);
         }
     }
     threadgroup_barrier_all();

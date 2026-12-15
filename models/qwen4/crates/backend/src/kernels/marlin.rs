@@ -155,7 +155,6 @@ pub(crate) struct MarlinKernels<B: Backend> {
     gemm_bn32_32_8b: B::Kernel,
     gemm_bn16_k4_4b: B::Kernel,
     gemm_bn16_k4_8b: B::Kernel,
-    gemm_bn128_32_4b: B::Kernel,
     qmv_4b: B::Kernel,
     qmv_8b: B::Kernel,
     qmv_swiglu_4b: B::Kernel,
@@ -222,7 +221,6 @@ impl<B: Backend> MarlinKernels<B> {
             gemm_bn32_32_8b: lib.kernel("qmm_marlin_bn32_32_8b")?,
             gemm_bn16_k4_4b: lib.kernel("qmm_marlin_bn16_k4_4b")?,
             gemm_bn16_k4_8b: lib.kernel("qmm_marlin_bn16_k4_8b")?,
-            gemm_bn128_32_4b: lib.kernel("qmm_marlin_bn128_32_4b")?,
             qmv_4b: lib.kernel("qmv_marlin_4b")?,
             qmv_8b: lib.kernel("qmv_marlin_8b")?,
             qmv_swiglu_4b: lib.kernel("qmv_marlin_swiglu_4b")?,
@@ -501,14 +499,14 @@ impl<B: Backend> MarlinKernels<B> {
 
         if w.out_dim <= 512 {
             // Zero-Split-K narrow-N path (`clade:RFC-132` P2): for `M >= 48` (e.g. `hc.down`
-            // `N=260, K=8192` at `M=64/96/128`), `BN=16, BM=16` spawns 68/102/136 CTAs with 4
-            // warps splitting `K` inside SMEM — eliminating global `partial` writes,
-            // `__threadfence()`, `atomicAdd(done)`, and K-loop CTA barriers!
+            // `N=260, K=8192` at `M=64/96/128`), `BN=16, BM=16` spawns 68/102/136 CTAs with 8
+            // warps (4-bit) / 4 warps (8-bit) splitting `K` inside SMEM — eliminating global
+            // `partial` writes, `__threadfence()`, `atomicAdd(done)`, and K-loop CTA barriers!
             if m >= 48 && k_tiles >= 4 && matches!(w.bits, 4 | 8) {
-                let kernel = if w.bits == 4 {
-                    &self.gemm_bn16_k4_4b
+                let (kernel, warps) = if w.bits == 4 {
+                    (&self.gemm_bn16_k4_4b, 8_usize)
                 } else {
-                    &self.gemm_bn16_k4_8b
+                    (&self.gemm_bn16_k4_8b, 4_usize)
                 };
                 let tg_x = (w.out_dim as usize).div_ceil(16);
                 let tg_y = (m as usize).div_ceil(16);
@@ -526,7 +524,7 @@ impl<B: Backend> MarlinKernels<B> {
                 batch.set_buffer(4, self.partial.view())?;
                 batch.set_buffer(5, self.done.view())?;
                 batch.set_bytes(6, &params)?;
-                return batch.dispatch_threadgroups((tg_x, tg_y, 1), (32, 4, 1));
+                return batch.dispatch_threadgroups((tg_x, tg_y, 1), (32, warps, 1));
             }
             // Keep BM=16 up to M<=32 (`clade:RFC-131` M1): for narrow-N projections such as
             // `hc.down` (`N=260, K=8192`) at `M=32`, BM=16 doubles `tg_y` (1->2) so `split_k`
@@ -563,29 +561,6 @@ impl<B: Backend> MarlinKernels<B> {
             batch.set_buffer(5, self.done.view())?;
             batch.set_bytes(6, &params)?;
             return batch.dispatch_threadgroups((tg_x, tg_y, split_k as usize), (32, 2, 1));
-        }
-
-        // Wide-N 4-bit path (`clade:RFC-132` P2): `BN=128, BM=32` (4 warps x 2 N-tiles) halves
-        // `ldmatrix` and L2 activation loads on `gdn.in_proj` (`N=12352`), `qsa.in_proj`
-        // (`N=9216`), and 4-bit `lm_head` (`N=248320`) whenever grid >= 128 CTAs (zero Split-K).
-        if w.bits == 4 && w.out_dim >= 8192 && m >= 48 {
-            let tg_x = (w.out_dim as usize).div_ceil(128);
-            let tg_y = (m as usize).div_ceil(32);
-            let params = MarlinGemmParams {
-                m,
-                n: w.out_dim,
-                k: w.in_dim,
-                split_k: 1,
-            };
-            batch.set_kernel(&self.gemm_bn128_32_4b)?;
-            batch.set_buffer(0, x)?;
-            batch.set_buffer(1, w.w_marlin)?;
-            batch.set_buffer(2, w.sb_marlin)?;
-            batch.set_buffer(3, y)?;
-            batch.set_buffer(4, self.partial.view())?;
-            batch.set_buffer(5, self.done.view())?;
-            batch.set_bytes(6, &params)?;
-            return batch.dispatch_threadgroups((tg_x, tg_y, 1), (32, 4, 1));
         }
 
         let tg_x = (w.out_dim as usize).div_ceil(64);
