@@ -87,7 +87,7 @@ fn median_ms(times: &mut [f64]) -> f64 {
 #[cfg(feature = "cuda")]
 fn open_backend() -> (Arc<tensa_cuda::CudaContext>, &'static str) {
     (
-        Arc::new(tensa_cuda::CudaContext::new(0).expect("CudaContext")),
+        Arc::new(tensa_cuda::CudaContext::with_ordinal(0).expect("CudaContext")),
         "CUDA SM80+",
     )
 }
