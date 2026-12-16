@@ -184,7 +184,7 @@ impl<B: Backend> AtdCache<B> {
             attn_out: dev.alloc_buffer(s * d * 2, Placement::Device)?,
             final_norm_last: dev.alloc_buffer(d * 2, Placement::Device)?,
             turn_logits_bf16: dev.alloc_buffer(8 * 2, Placement::Host)?,
-            ids_buf: dev.alloc_buffer(s * 4, Placement::Host)?,
+            ids_buf: dev.alloc_buffer(s * 4, Placement::Device)?,
         })
     }
 
@@ -416,8 +416,8 @@ impl<B: FishAudioBackend> FishAtdModel<B> {
         let audio_slots = frame_hi - frame_lo;
         let dst_rows: Vec<u32> = (0..audio_slots).map(|i| (2 + i) as u32).collect();
         let src_rows: Vec<u32> = (frame_lo..frame_hi).map(|i| i as u32).collect();
-        let audio_dst_rows = dev.buffer_from_slice(&dst_rows)?;
-        let audio_src_rows = dev.buffer_from_slice(&src_rows)?;
+        let audio_dst_rows = dev.device_buffer_from_slice(&dst_rows)?;
+        let audio_src_rows = dev.device_buffer_from_slice(&src_rows)?;
 
         let mut memory_bytes = audio_encoder.memory_bytes()
             + embed_tokens.memory_bytes()
@@ -635,7 +635,7 @@ impl<B: FishAudioBackend> FishAtdModel<B> {
         };
         let inter = tc.intermediate_size as u32;
 
-        cache.ids_buf.write_slice(&input_ids)?;
+        self.dev.write_device_slice(&mut cache.ids_buf, &input_ids)?;
         let mut batch = self.dev.begin_batch()?;
 
         // 2. Embed 8 chunk tokens and splice the 4 encoded audio frames [35..39] into slots 2..6.

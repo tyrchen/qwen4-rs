@@ -395,7 +395,7 @@ pub struct FishAudioKernels<B: Backend> {
     conv2d_permute_pack_bf16: B::Kernel,
     bf16_linear_bias: B::Kernel,
     bf16_gemm_bias_sg: B::Kernel,
-    bf16_gemm_m16n64_tc: Option<B::Kernel>,
+    bf16_gemm_m16n16_splitk_tc: Option<B::Kernel>,
     layernorm_bf16: B::Kernel,
     audio_rope_interleaved_bf16: B::Kernel,
     audio_window_sdpa_bf16: B::Kernel,
@@ -423,7 +423,7 @@ impl<B: FishAudioBackend> FishAudioKernels<B> {
             conv2d_permute_pack_bf16: lib.kernel("conv2d_permute_pack_bf16")?,
             bf16_linear_bias: lib.kernel("bf16_linear_bias")?,
             bf16_gemm_bias_sg: lib.kernel("bf16_gemm_bias_sg")?,
-            bf16_gemm_m16n64_tc: lib.kernel("bf16_gemm_m16n64_tc").ok(),
+            bf16_gemm_m16n16_splitk_tc: lib.kernel("bf16_gemm_m16n16_splitk_tc").ok(),
             layernorm_bf16: lib.kernel("layernorm_bf16")?,
             audio_rope_interleaved_bf16: lib.kernel("audio_rope_interleaved_bf16")?,
             audio_window_sdpa_bf16: lib.kernel("audio_window_sdpa_bf16")?,
@@ -614,11 +614,11 @@ impl<B: FishAudioBackend> FishAudioKernels<B> {
         out: B::View<'_>,
         params: LinearParams,
     ) -> CoreResult<()> {
-        if params.m <= 16
+        if params.m <= 64
             && params.m >= 2
             && params.n >= 32
             && params.k >= 32
-            && let Some(tc) = &self.bf16_gemm_m16n64_tc
+            && let Some(tc) = &self.bf16_gemm_m16n16_splitk_tc
         {
             batch.set_kernel(tc)?;
             batch.set_buffer(0, x)?;
@@ -626,7 +626,7 @@ impl<B: FishAudioBackend> FishAudioKernels<B> {
             batch.set_buffer(2, bias)?;
             batch.set_buffer(3, out)?;
             batch.set_bytes(4, &params)?;
-            let tg_x = (params.n as usize).div_ceil(64);
+            let tg_x = (params.n as usize).div_ceil(16);
             let tg_y = (params.m as usize).div_ceil(16);
             return batch.dispatch_threadgroups((tg_x, tg_y, 1), (128, 1, 1));
         }

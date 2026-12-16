@@ -246,7 +246,7 @@ impl<B: Backend> ThinkerCache<B> {
             final_norm_last: dev.alloc_buffer(d * 2, Placement::Device)?,
             logits_last: dev.alloc_buffer(tc.vocab_size * 2, Placement::Device)?,
             argmax_out: dev.alloc_buffer(4, Placement::Host)?,
-            token_ids_buf: dev.alloc_buffer(s * 4, Placement::Host)?,
+            token_ids_buf: dev.alloc_buffer(s * 4, Placement::Device)?,
         })
     }
 
@@ -924,14 +924,15 @@ impl<B: FishAudioBackend> FishThinkerModel<B> {
         };
         let sh_i = tc.shared_expert_intermediate_size as u32;
 
-        cache.token_ids_buf.write_slice(token_ids)?;
+        self.dev
+            .write_device_slice(&mut cache.token_ids_buf, token_ids)?;
         let splice_bufs = match audio_splice {
             Some((audio_buf, dst_rows, src_rows)) => {
                 let count = dst_rows.len() as u32;
                 Some((
                     audio_buf,
-                    self.dev.buffer_from_slice(&dst_rows)?,
-                    self.dev.buffer_from_slice(&src_rows)?,
+                    self.dev.device_buffer_from_slice(&dst_rows)?,
+                    self.dev.device_buffer_from_slice(&src_rows)?,
                     count,
                 ))
             }

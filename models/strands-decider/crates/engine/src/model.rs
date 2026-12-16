@@ -865,12 +865,12 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         let last_pos = [(total_s - 1) as u32];
 
         let dev = self.dev.as_ref();
-        let ids_buf = dev.buffer_from_slice(&llm_ids)?;
-        let pos_buf = dev.buffer_from_slice(&pos_all)?;
-        let last_row_buf = dev.buffer_from_slice(&last_pos)?;
+        let ids_buf = dev.device_buffer_from_slice(&llm_ids)?;
+        let pos_buf = dev.device_buffer_from_slice(&pos_all)?;
+        let last_row_buf = dev.device_buffer_from_slice(&last_pos)?;
         let patch_bufs: Vec<B::Buffer> = images
             .iter()
-            .map(|im| dev.buffer_from_slice(&im.patches_bf16))
+            .map(|im| dev.device_buffer_from_slice(&im.patches_bf16))
             .collect::<std::result::Result<_, _>>()?;
 
         let mut rt = self.scratch.lock().map_err(|_| {
@@ -1202,19 +1202,19 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         let max_seq = s_state.max(total_q);
 
         let dev = self.dev.as_ref();
-        let state_ids_buf = dev.buffer_from_slice(&llm_state_ids)?;
-        let state_pos_buf = dev.buffer_from_slice(&state_pos)?;
-        let q_ids_buf = dev.buffer_from_slice(&q_all_ids)?;
-        let q_pos_buf = dev.buffer_from_slice(&q_pos_ids)?;
-        let q_owner_buf = dev.buffer_from_slice(&q_owner)?;
-        let q_starts_buf = dev.buffer_from_slice(&q_starts)?;
-        let q_lens_buf = dev.buffer_from_slice(&q_lens)?;
-        let last_row_buf = dev.buffer_from_slice(&last_row_indices)?;
-        let last_pos_buf = dev.buffer_from_slice(&last_pos_ids)?;
-        let last_owner_buf = dev.buffer_from_slice(&last_owner)?;
+        let state_ids_buf = dev.device_buffer_from_slice(&llm_state_ids)?;
+        let state_pos_buf = dev.device_buffer_from_slice(&state_pos)?;
+        let q_ids_buf = dev.device_buffer_from_slice(&q_all_ids)?;
+        let q_pos_buf = dev.device_buffer_from_slice(&q_pos_ids)?;
+        let q_owner_buf = dev.device_buffer_from_slice(&q_owner)?;
+        let q_starts_buf = dev.device_buffer_from_slice(&q_starts)?;
+        let q_lens_buf = dev.device_buffer_from_slice(&q_lens)?;
+        let last_row_buf = dev.device_buffer_from_slice(&last_row_indices)?;
+        let last_pos_buf = dev.device_buffer_from_slice(&last_pos_ids)?;
+        let last_owner_buf = dev.device_buffer_from_slice(&last_owner)?;
         let patch_bufs: Vec<B::Buffer> = images
             .iter()
-            .map(|im| dev.buffer_from_slice(&im.patches_bf16))
+            .map(|im| dev.device_buffer_from_slice(&im.patches_bf16))
             .collect::<std::result::Result<_, _>>()?;
 
         let mut rt = self.scratch.lock().map_err(|_| {

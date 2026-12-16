@@ -367,11 +367,11 @@ impl<B: FishAudioBackend> FishAudioEncoder<B> {
         }
 
         // Upload host inputs.
-        let d_in = dev.buffer_from_slice(&padded_host)?;
-        let d_block_out_lens = dev.buffer_from_slice(&block_out_lens)?;
-        let d_block_out_offs = dev.buffer_from_slice(&block_out_offs)?;
-        let d_pos_ids = dev.buffer_from_slice(&pos_ids)?;
-        let d_seg_bounds = dev.buffer_from_slice(&seg_bounds)?;
+        let d_in = dev.device_buffer_from_slice(&padded_host)?;
+        let d_block_out_lens = dev.device_buffer_from_slice(&block_out_lens)?;
+        let d_block_out_offs = dev.device_buffer_from_slice(&block_out_offs)?;
+        let d_pos_ids = dev.device_buffer_from_slice(&pos_ids)?;
+        let d_seg_bounds = dev.device_buffer_from_slice(&seg_bounds)?;
 
         // Compute Conv2d intermediate shapes.
         let ds = self.config.downsample_hidden_size;
