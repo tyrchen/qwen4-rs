@@ -56,7 +56,7 @@ mod cuda_impl {
     pub const FISH_AUDIO_CUDA_BUNDLE: CudaSourceBundle = CudaSourceBundle {
         name: "fish_audio_kernels.cu",
         prelude_name: "common.cuh",
-        prelude: include_str!("../../../qwen4/crates/backend/kernels/common.cuh"),
+        prelude: include_str!("../../../../qwen4/crates/backend/kernels/common.cuh"),
         sources: &[("fish_audio.cu", include_str!("../kernels/fish_audio.cu"))],
     };
 
