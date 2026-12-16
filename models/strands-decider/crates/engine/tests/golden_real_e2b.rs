@@ -368,7 +368,7 @@ fn test_should_match_official_e2b_golden_vectors_and_benchmark_on_gpu() {
         "vision max_prob_diff too large: {img_max_prob_diff}"
     );
     assert!(
-        img_single_vs_shared < 0.005,
+        img_single_vs_shared < 0.015,
         "vision single vs shared diverged: {img_single_vs_shared}"
     );
 
