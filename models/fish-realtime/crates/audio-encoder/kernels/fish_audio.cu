@@ -739,16 +739,39 @@ Q4_KERNEL_BOUNDS(128, 4) bf16_gemm_m16n16_splitk_tc(
     float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-    // Fast path when K is a multiple of 16 (true for every Transformer / Conv2d im2col layer):
-    // 32-bit aligned packed bf16x2 __ldg loads directly into MMA fragments with ZERO K-loop barriers!
+    // Per-warp 1 KiB weight SMEM (4 KiB total) so each warp streams W via 128-bit coalesced
+    // `uint4` loads (2 loads/lane = full 16x32 tile) with ZERO cross-warp `__syncthreads()`!
+    __shared__ bfloat sW[4][BN * BK];
+    bfloat* my_sW = sW[warp_id];
+
     if ((p.k & 15u) == 0u) {
+        uint w_r0 = lane >> 2;         // 0..7
+        uint w_r1 = w_r0 + 8u;         // 8..15
+        uint w_c8 = (lane & 3u) << 3;  // 0, 8, 16, 24
+        uint gc_a = col0 + w_r0;
+        uint gc_b = col0 + w_r1;
+        const bfloat* wa_ptr = (gc_a < p.n) ? (w + size_t(gc_a) * size_t(p.k)) : nullptr;
+        const bfloat* wb_ptr = (gc_b < p.n) ? (w + size_t(gc_b) * size_t(p.k)) : nullptr;
+
         for (uint k0 = warp_id * BK; k0 < p.k; k0 += 4u * BK) {
+            uint4 va = (wa_ptr != nullptr && (k0 + w_c8 + 8u <= p.k))
+                ? __ldg(reinterpret_cast<const uint4*>(wa_ptr + k0 + w_c8))
+                : make_uint4(0u, 0u, 0u, 0u);
+            uint4 vb = (wb_ptr != nullptr && (k0 + w_c8 + 8u <= p.k))
+                ? __ldg(reinterpret_cast<const uint4*>(wb_ptr + k0 + w_c8))
+                : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(my_sW + w_r0 * BK + w_c8) = va;
+            *reinterpret_cast<uint4*>(my_sW + w_r1 * BK + w_c8) = vb;
+            __syncwarp();
+
             #pragma unroll
             for (uint kt = 0u; kt < 2u; ++kt) {
                 uint kk = k0 + kt * 16u;
                 if (kk >= p.k) break;
                 uint k_lo = kk + tid4 * 2u;
                 uint k_hi = k_lo + 8u;
+                uint sk_lo = kt * 16u + tid4 * 2u;
+                uint sk_hi = sk_lo + 8u;
 
                 uint a_frag[4];
                 if (x0 != nullptr) {
@@ -767,25 +790,16 @@ Q4_KERNEL_BOUNDS(128, 4) bf16_gemm_m16n16_splitk_tc(
                 }
 
                 uint b0[2];
-                if (w0 != nullptr) {
-                    b0[0] = __ldg(reinterpret_cast<const uint*>(w0 + k_lo));
-                    b0[1] = __ldg(reinterpret_cast<const uint*>(w0 + k_hi));
-                } else {
-                    b0[0] = 0u;
-                    b0[1] = 0u;
-                }
+                b0[0] = *reinterpret_cast<const uint*>(my_sW + gid * BK + sk_lo);
+                b0[1] = *reinterpret_cast<const uint*>(my_sW + gid * BK + sk_hi);
                 fish_audio_detail::mma_m16n8k16_bf16(acc0, a_frag, b0, acc0);
 
                 uint b1[2];
-                if (w1 != nullptr) {
-                    b1[0] = __ldg(reinterpret_cast<const uint*>(w1 + k_lo));
-                    b1[1] = __ldg(reinterpret_cast<const uint*>(w1 + k_hi));
-                } else {
-                    b1[0] = 0u;
-                    b1[1] = 0u;
-                }
+                b1[0] = *reinterpret_cast<const uint*>(my_sW + (gid + 8u) * BK + sk_lo);
+                b1[1] = *reinterpret_cast<const uint*>(my_sW + (gid + 8u) * BK + sk_hi);
                 fish_audio_detail::mma_m16n8k16_bf16(acc1, a_frag, b1, acc1);
             }
+            __syncwarp();
         }
     } else {
         auto load_pair = [&](const bfloat* ptr, uint off) -> uint {
