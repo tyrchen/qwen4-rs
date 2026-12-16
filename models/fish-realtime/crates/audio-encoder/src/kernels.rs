@@ -292,6 +292,26 @@ impl<B: Backend> FishLinear<B> {
             }
         }
     }
+
+    /// Appends all GPU weight buffers owned by this projection for `Backend::wire_buffers`.
+    pub fn collect_buffers<'a>(&'a self, out: &mut Vec<&'a B::Buffer>) {
+        match self {
+            Self::Bf16 { weight, bias, .. } => {
+                out.push(weight);
+                if let Some(b) = bias {
+                    out.push(b);
+                }
+            }
+            Self::Quant { weight, bias } => {
+                out.push(&weight.w_q);
+                out.push(&weight.scales);
+                out.push(&weight.biases);
+                if let Some(b) = bias {
+                    out.push(b);
+                }
+            }
+        }
+    }
 }
 
 /// Loads any BF16 or F32 safetensors tensor into a GPU BF16 buffer (converting F32 -> BF16 on host
