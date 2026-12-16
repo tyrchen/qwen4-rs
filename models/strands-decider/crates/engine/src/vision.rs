@@ -205,29 +205,25 @@ fn pillow_bicubic_resize_rgb(img: &RgbImage, dst_w: usize, dst_h: usize) -> Vec<
         out
     };
 
-    // Pass 2: vertical (dst_w x src_h -> dst_w x dst_h)
+    // Pass 2: vertical (dst_w x src_h -> dst_w x dst_h), outer-k linear sweep for L1/SIMD.
     if src_h == dst_h {
         return horiz;
     }
     let taps = build_pillow_bicubic_taps(src_h, dst_h);
     let mut out = vec![0_u8; dst_h * dst_w * 3];
     let row_stride = dst_w * 3;
+    let mut acc = vec![0.0_f32; row_stride];
     for (y, tap) in taps.iter().enumerate() {
-        let dst_row = &mut out[y * row_stride..(y + 1) * row_stride];
-        for x in 0..dst_w {
-            let mut r = 0.0_f32;
-            let mut g = 0.0_f32;
-            let mut b = 0.0_f32;
-            let x3 = x * 3;
-            for (k, &w) in tap.weights.iter().enumerate() {
-                let off = (tap.start + k) * row_stride + x3;
-                r += f32::from(horiz[off]) * w;
-                g += f32::from(horiz[off + 1]) * w;
-                b += f32::from(horiz[off + 2]) * w;
+        acc.fill(0.0);
+        for (k, &w) in tap.weights.iter().enumerate() {
+            let src_row = &horiz[(tap.start + k) * row_stride..(tap.start + k + 1) * row_stride];
+            for (dst_v, &src_px) in acc.iter_mut().zip(src_row.iter()) {
+                *dst_v += f32::from(src_px) * w;
             }
-            dst_row[x3] = clamp_round_u8(r);
-            dst_row[x3 + 1] = clamp_round_u8(g);
-            dst_row[x3 + 2] = clamp_round_u8(b);
+        }
+        let dst_row = &mut out[y * row_stride..(y + 1) * row_stride];
+        for (dst_px, &v) in dst_row.iter_mut().zip(acc.iter()) {
+            *dst_px = clamp_round_u8(v);
         }
     }
     out
@@ -338,21 +334,19 @@ pub fn decode_and_prepare_image(
     let num_soft_tokens = (patch_w / pooling_kernel_size) * (patch_h / pooling_kernel_size);
 
     // Gemma 4 patch layout: `[num_patches, patch_size, patch_size, 3]` scaled by `2*(p/255 - 0.5)`.
-    let mut patches_bf16 = Vec::with_capacity(num_patches * patch_elems);
     let scale = 2.0_f32 / 255.0_f32;
+    let lut: [bf16; 256] = std::array::from_fn(|p| bf16::from_f32((p as f32) * scale - 1.0_f32));
+    let mut patches_bf16 = Vec::with_capacity(num_patches * patch_elems);
+    let patch_row_bytes = patch_size * 3;
+    let img_row_bytes = target_w * 3;
     for py in 0..patch_h {
         let y0 = py * patch_size;
         for px in 0..patch_w {
-            let x0 = px * patch_size;
+            let x0_bytes = px * patch_row_bytes;
             for dy in 0..patch_size {
-                let row_off = ((y0 + dy) * target_w + x0) * 3;
-                for dx in 0..patch_size {
-                    let off = row_off + dx * 3;
-                    for c in 0..3 {
-                        // Match PyTorch: `pixel = u8 * (1/255)` -> `2 * (pixel - 0.5)` -> `bf16`
-                        let v = f32::from(resized[off + c]) * scale - 1.0_f32;
-                        patches_bf16.push(bf16::from_f32(v));
-                    }
+                let row_off = (y0 + dy) * img_row_bytes + x0_bytes;
+                for &px_byte in &resized[row_off..row_off + patch_row_bytes] {
+                    patches_bf16.push(lut[usize::from(px_byte)]);
                 }
             }
         }
