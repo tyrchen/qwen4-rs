@@ -151,8 +151,6 @@ impl<B: Backend> RopeCache<B> {
 struct TextScratch<B: Backend> {
     cap_seq: usize,
     cap_q: usize,
-    cap_state: usize,
-    cap_non_shared: usize,
     // Primary working buffers
     hidden: B::Buffer,
     hidden_sliced: B::Buffer,
@@ -170,9 +168,6 @@ struct TextScratch<B: Backend> {
     shared_sl_v: B::Buffer,
     shared_fl_k: B::Buffer,
     shared_fl_v: B::Buffer,
-    // Per-layer state KV caches for multi-question shared-prefix mode
-    state_k: Vec<B::Buffer>,
-    state_v: Vec<B::Buffer>,
     // Optional PLE scratch buffers
     ple_tok: Option<B::Buffer>,
     ple_ctx: Option<B::Buffer>,
@@ -192,7 +187,6 @@ impl<B: Backend> TextScratch<B> {
         has_vision: bool,
         cap_seq: usize,
         cap_q: usize,
-        cap_state: usize,
     ) -> Result<Self> {
         let d = tc.hidden_size;
         let num_layers = tc.num_hidden_layers;
@@ -218,15 +212,6 @@ impl<B: Backend> TextScratch<B> {
             .unwrap_or(tc.intermediate_size);
         let mlp_elems = (cap_seq * max_inter_non_shared).max(cap_q * max_inter_shared);
 
-        let mut state_k = Vec::with_capacity(first_shared);
-        let mut state_v = Vec::with_capacity(first_shared);
-        for l in 0..first_shared {
-            let (hd, kvh, _) = tc.layer_attn_dims(l);
-            let bytes = (cap_state * kvh * hd * 2).max(64);
-            state_k.push(dev.alloc_buffer(bytes, Placement::Device)?);
-            state_v.push(dev.alloc_buffer(bytes, Placement::Device)?);
-        }
-
         let (ple_tok, ple_ctx, ple_layer_major, ple_sliced, ple_gate) = if ple_dim > 0 {
             let ple_total = cap_seq * num_layers * ple_dim;
             (
@@ -250,8 +235,6 @@ impl<B: Backend> TextScratch<B> {
         Ok(Self {
             cap_seq,
             cap_q,
-            cap_state,
-            cap_non_shared: first_shared,
             hidden: dev.alloc_buffer(cap_seq * d * 2, Placement::Device)?,
             hidden_sliced: dev.alloc_buffer(cap_q * d * 2, Placement::Device)?,
             norm: dev.alloc_buffer(cap_seq * d * 2, Placement::Device)?,
@@ -279,8 +262,6 @@ impl<B: Backend> TextScratch<B> {
                 cap_seq * fl_kv_h * tc.global_head_dim * 2,
                 Placement::Device,
             )?,
-            state_k,
-            state_v,
             ple_tok,
             ple_ctx,
             ple_layer_major,
@@ -298,26 +279,20 @@ impl<B: Backend> TextScratch<B> {
         has_vision: bool,
         need_seq: usize,
         need_q: usize,
-        need_state: usize,
     ) -> Result<()> {
-        if need_seq <= self.cap_seq
-            && need_q <= self.cap_q
-            && need_state <= self.cap_state
-            && self.cap_non_shared == tc.first_kv_shared_layer()
-        {
+        if need_seq <= self.cap_seq && need_q <= self.cap_q {
             return Ok(());
         }
         let next_seq = need_seq.max(self.cap_seq).next_power_of_two().max(512);
         let next_q = need_q.max(self.cap_q).next_power_of_two().max(32);
-        let next_state = need_state.max(self.cap_state).next_power_of_two().max(512);
-        *self = Self::allocate(dev, tc, has_vision, next_seq, next_q, next_state)?;
+        *self = Self::allocate(dev, tc, has_vision, next_seq, next_q)?;
         Ok(())
     }
 }
 
 struct RuntimeScratch<B: Backend> {
     rope: RopeCache<B>,
-    text: Option<TextScratch<B>>,
+    text: TextScratch<B>,
     vision: Option<VisionScratch<B>>,
 }
 
@@ -575,13 +550,15 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         }
 
         let rope = RopeCache::build(dev.as_ref(), tc, INITIAL_ROPE_CACHE_POS)?;
+        let text = TextScratch::allocate(dev.as_ref(), tc, vision.is_some(), 512, 32)?;
         let scratch = Mutex::new(RuntimeScratch {
             rope,
-            text: None,
+            text,
             vision: None,
         });
 
-        Ok(Self {
+        let pad_tok = tc.pad_token_id;
+        let model = Self {
             dev,
             config,
             kernels,
@@ -594,7 +571,11 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             readout_weight,
             memory_bytes,
             scratch,
-        })
+        };
+        // Touch every layer's GPU weight pages and warm Metal/CUDA pipeline caches during load so
+        // the very first user request avoids a cold GPU page-fault spike.
+        let _ = model.forward_single(&[pad_tok], &[], &[pad_tok]);
+        Ok(model)
     }
 
     /// Returns the loaded checkpoint configuration.
@@ -827,19 +808,8 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             StrandsDeciderError::Config("internal scratch lock poisoned".to_owned())
         })?;
         rt.rope.ensure_capacity(dev, tc, total_s)?;
-        if rt.text.is_none() {
-            rt.text = Some(TextScratch::allocate(
-                dev,
-                tc,
-                self.vision.is_some(),
-                total_s.next_power_of_two().max(512),
-                32,
-                s_state.next_power_of_two().max(512),
-            )?);
-        }
-        if let Some(ts) = rt.text.as_mut() {
-            ts.ensure_capacity(dev, tc, self.vision.is_some(), total_s, 1, s_state)?;
-        }
+        rt.text
+            .ensure_capacity(dev, tc, self.vision.is_some(), total_s, 1)?;
         if !images.is_empty()
             && let Some(vis) = &self.vision
         {
@@ -858,12 +828,9 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
 
         let RuntimeScratch {
             rope,
-            text: Some(ts),
+            text: ts,
             vision: vis_scratch,
-        } = &mut *rt
-        else {
-            unreachable!();
-        };
+        } = &mut *rt;
 
         let mut batch = dev.begin_batch()?;
 
@@ -1076,13 +1043,14 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             .collect())
     }
 
-    /// Multi-question zero-copy shared-prefix fast path:
-    /// 1. State pass (`0..first_shared`): encodes shared state (+ any images ONCE!) into per-layer
-    ///    `state_k[l] / state_v[l]`. Completely skips KV-shared layers (`first_shared..`)!
-    /// 2. Batched question pass (`0..first_shared`): packs all `Q` questions into `total_q` tokens
-    ///    and attends over `state_k[l]/v[l]` + each question's own KV with ZERO state KV copy.
-    /// 3. Exact last-token slice (`total_q -> Q` rows) before `first_shared`.
-    /// 4. Batched KV-shared layers (`first_shared..num_layers`) on ONLY `Q` rows!
+    /// Multi-question single-pass fused shared-prefix fast path:
+    /// 1. Fused pass (`0..first_shared`): packs `[state || q0 || q1 || ...]` into `total_s` tokens
+    ///    and evaluates all linear projections (`qkv`, `o`, `gate_up`, `down`, PLE) ONCE per layer
+    ///    while `shared_prefix_sdpa` isolates state tokens (`owner = 0` -> state-only bidir) and
+    ///    each question (`owner = r + 1` -> shared state + own question tokens) with zero state KV
+    ///    copy and no separate state pass.
+    /// 2. Exact last-token slice (`total_s -> Q` rows) before `first_shared`.
+    /// 3. Batched KV-shared layers (`first_shared..num_layers`) on ONLY `Q` rows!
     #[allow(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
@@ -1111,52 +1079,57 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         let img_tok = self.config.image_token_id;
         let pad_tok = tc.pad_token_id;
 
-        let mut llm_state_ids = Vec::with_capacity(s_state);
-        for &id in state_ids {
-            llm_state_ids.push(if !images.is_empty() && id == img_tok {
+        let total_q: usize = questions.iter().map(|q| q.len()).sum();
+        let total_s = s_state + total_q;
+
+        let mut all_ids = Vec::with_capacity(total_s);
+        let mut all_pos_ids = Vec::with_capacity(total_s);
+        let mut all_owner = Vec::with_capacity(total_s);
+        // Owner 0 represents state tokens (`q_lens[0] == 0` -> attends only to `[0..s_state)`).
+        // Owners `1..=num_q` represent each question (`[start_r .. start_r + qlen)`).
+        let mut q_starts = Vec::with_capacity(num_q + 1);
+        let mut q_lens = Vec::with_capacity(num_q + 1);
+        q_starts.push(0_u32);
+        q_lens.push(0_u32);
+
+        for (pos, &id) in state_ids.iter().enumerate() {
+            all_ids.push(if !images.is_empty() && id == img_tok {
                 pad_tok
             } else {
                 id
             });
+            all_pos_ids.push(pos as u32);
+            all_owner.push(0_u32);
         }
 
-        let mut q_all_ids = Vec::new();
-        let mut q_pos_ids = Vec::new();
-        let mut q_owner = Vec::new();
-        let mut q_starts = Vec::with_capacity(num_q);
-        let mut q_lens = Vec::with_capacity(num_q);
         let mut last_row_indices = Vec::with_capacity(num_q);
         let mut last_pos_ids = Vec::with_capacity(num_q);
         let mut last_owner = Vec::with_capacity(num_q);
         let mut max_q_len = 0_usize;
 
         for (r, q) in questions.iter().enumerate() {
-            let start = q_all_ids.len();
+            let start = all_ids.len();
             let qlen = q.len();
+            let owner = (r + 1) as u32;
             max_q_len = max_q_len.max(qlen);
             q_starts.push(start as u32);
             q_lens.push(qlen as u32);
-            q_all_ids.extend_from_slice(q);
+            all_ids.extend_from_slice(q);
             for offset in 0..qlen {
-                q_pos_ids.push((s_state + offset) as u32);
-                q_owner.push(r as u32);
+                all_pos_ids.push((s_state + offset) as u32);
+                all_owner.push(owner);
             }
             last_row_indices.push((start + qlen - 1) as u32);
             last_pos_ids.push((s_state + qlen - 1) as u32);
-            last_owner.push(r as u32);
+            last_owner.push(owner);
         }
 
-        let total_q = q_all_ids.len();
         let max_pos = s_state + max_q_len;
-        let state_pos: Vec<u32> = (0..s_state as u32).collect();
-        let max_seq = s_state.max(total_q);
 
         let dev = self.dev.as_ref();
-        let state_ids_buf = dev.buffer_from_slice(&llm_state_ids)?;
-        let state_pos_buf = dev.buffer_from_slice(&state_pos)?;
-        let q_ids_buf = dev.buffer_from_slice(&q_all_ids)?;
-        let q_pos_buf = dev.buffer_from_slice(&q_pos_ids)?;
-        let q_owner_buf = dev.buffer_from_slice(&q_owner)?;
+        let all_ids_buf = dev.buffer_from_slice(&all_ids)?;
+        let all_pos_buf = dev.buffer_from_slice(&all_pos_ids)?;
+        let all_owner_buf = dev.buffer_from_slice(&all_owner)?;
         let q_starts_buf = dev.buffer_from_slice(&q_starts)?;
         let q_lens_buf = dev.buffer_from_slice(&q_lens)?;
         let last_row_buf = dev.buffer_from_slice(&last_row_indices)?;
@@ -1171,19 +1144,8 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             StrandsDeciderError::Config("internal scratch lock poisoned".to_owned())
         })?;
         rt.rope.ensure_capacity(dev, tc, max_pos)?;
-        if rt.text.is_none() {
-            rt.text = Some(TextScratch::allocate(
-                dev,
-                tc,
-                self.vision.is_some(),
-                max_seq.next_power_of_two().max(512),
-                num_q.next_power_of_two().max(32),
-                s_state.next_power_of_two().max(512),
-            )?);
-        }
-        if let Some(ts) = rt.text.as_mut() {
-            ts.ensure_capacity(dev, tc, self.vision.is_some(), max_seq, num_q, s_state)?;
-        }
+        rt.text
+            .ensure_capacity(dev, tc, self.vision.is_some(), total_s, num_q)?;
         if !images.is_empty()
             && let Some(vis) = &self.vision
         {
@@ -1202,24 +1164,21 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
 
         let RuntimeScratch {
             rope,
-            text: Some(ts),
+            text: ts,
             vision: vis_scratch,
-        } = &mut *rt
-        else {
-            unreachable!();
-        };
+        } = &mut *rt;
 
         let mut batch = dev.begin_batch()?;
 
         // ===================================================================
-        // PASS 1: Shared State Prefix (`0..first_shared`)
+        // PASS 1: Fused Shared State + Batched Questions (`0..first_shared`)
         // ===================================================================
         self.kernels.embed_gather_scaled(
             &mut batch,
-            state_ids_buf.view(),
+            all_ids_buf.view(),
             self.embed_tokens.view(),
             ts.hidden.view(),
-            s_state as u32,
+            total_s as u32,
             d as u32,
             tc.vocab_size as u32,
             (d as f32).sqrt(),
@@ -1247,10 +1206,10 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         ) {
             self.kernels.embed_gather_scaled(
                 &mut batch,
-                state_ids_buf.view(),
+                all_ids_buf.view(),
                 ple_w.embed_tokens_per_layer.view(),
                 tok_ple.view(),
-                s_state as u32,
+                total_s as u32,
                 (num_layers * ple_dim) as u32,
                 tc.vocab_size_per_layer_input as u32,
                 (ple_dim as f32).sqrt(),
@@ -1260,7 +1219,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 ts.hidden.view(),
                 ple_w.per_layer_model_projection.view(),
                 ctx_ple.view(),
-                s_state as u32,
+                total_s as u32,
                 (num_layers * ple_dim) as u32,
                 d as u32,
             )?;
@@ -1271,7 +1230,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 tok_ple.view(),
                 ple_w.per_layer_projection_norm.view(),
                 layer_ple.view(),
-                s_state as u32,
+                total_s as u32,
                 num_layers as u32,
                 ple_dim as u32,
                 eps,
@@ -1280,123 +1239,22 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             batch.barrier()?;
         }
 
-        let mut sl_state_src: usize = 0;
-        let mut fl_state_src: usize = 0;
-        for (l, layer) in self.layers.iter().enumerate().take(first_shared) {
-            if layer.stores_shared_kv {
-                match layer.attn_type {
-                    LayerAttentionType::SlidingAttention => sl_state_src = l,
-                    LayerAttentionType::FullAttention => fl_state_src = l,
-                }
-            }
-            let (cos_v, sin_v) = match layer.attn_type {
-                LayerAttentionType::SlidingAttention => (rope.sl_cos.view(), rope.sl_sin.view()),
-                LayerAttentionType::FullAttention => (rope.fl_cos.view(), rope.fl_sin.view()),
-            };
-            let ple_view = match (ts.ple_layer_major.as_ref(), ts.ple_gate.as_ref()) {
-                (Some(layer_ple), Some(ple_gate)) => Some((
-                    layer_ple.slice(l * s_state * ple_dim * 2, s_state * ple_dim * 2)?,
-                    ple_gate.view(),
-                )),
-                _ => None,
-            };
-            self.encode_non_shared_layer_single(
-                &mut batch,
-                layer,
-                ts.hidden.view(),
-                ts.norm.view(),
-                ts.qkv.view(),
-                ts.q.view(),
-                ts.state_k[l].view(),
-                ts.state_v[l].view(),
-                ts.attn_out.view(),
-                ts.o_out.view(),
-                ts.gate_up.view(),
-                ts.ff_mid.view(),
-                state_pos_buf.view(),
-                cos_v,
-                sin_v,
-                ple_view,
-                s_state as u32,
-                0, // full bidirectional over state
-            )?;
-        }
-
-        // ===================================================================
-        // PASS 2: Batched Questions (`0..first_shared`) over Frozen State KV
-        // ===================================================================
-        self.kernels.embed_gather_scaled(
-            &mut batch,
-            q_ids_buf.view(),
-            self.embed_tokens.view(),
-            ts.hidden.view(),
-            total_q as u32,
-            d as u32,
-            tc.vocab_size as u32,
-            (d as f32).sqrt(),
-        )?;
-        if let (Some(ple_w), Some(tok_ple), Some(ctx_ple), Some(layer_ple)) = (
-            &self.ple,
-            ts.ple_tok.as_ref(),
-            ts.ple_ctx.as_ref(),
-            ts.ple_layer_major.as_ref(),
-        ) {
-            self.kernels.embed_gather_scaled(
-                &mut batch,
-                q_ids_buf.view(),
-                ple_w.embed_tokens_per_layer.view(),
-                tok_ple.view(),
-                total_q as u32,
-                (num_layers * ple_dim) as u32,
-                tc.vocab_size_per_layer_input as u32,
-                (ple_dim as f32).sqrt(),
-            )?;
-            batch.barrier()?;
-            self.kernels.linear_bf16(
-                &mut batch,
-                ts.hidden.view(),
-                ple_w.per_layer_model_projection.view(),
-                ctx_ple.view(),
-                total_q as u32,
-                (num_layers * ple_dim) as u32,
-                d as u32,
-            )?;
-            batch.barrier()?;
-            self.kernels.ple_combine(
-                &mut batch,
-                ctx_ple.view(),
-                tok_ple.view(),
-                ple_w.per_layer_projection_norm.view(),
-                layer_ple.view(),
-                total_q as u32,
-                num_layers as u32,
-                ple_dim as u32,
-                eps,
-                (d as f32).powf(-0.5),
-            )?;
-        }
-        batch.barrier()?;
-
         for (l, layer) in self.layers.iter().enumerate().take(first_shared) {
             let (cos_v, sin_v) = match layer.attn_type {
                 LayerAttentionType::SlidingAttention => (rope.sl_cos.view(), rope.sl_sin.view()),
                 LayerAttentionType::FullAttention => (rope.fl_cos.view(), rope.fl_sin.view()),
             };
-            let (kq_dst, vq_dst) = if layer.stores_shared_kv {
+            let (kv_k, kv_v) = if layer.stores_shared_kv {
                 match layer.attn_type {
-                    LayerAttentionType::SlidingAttention => {
-                        (ts.shared_sl_k.view(), ts.shared_sl_v.view())
-                    }
-                    LayerAttentionType::FullAttention => {
-                        (ts.shared_fl_k.view(), ts.shared_fl_v.view())
-                    }
+                    LayerAttentionType::SlidingAttention => (&ts.shared_sl_k, &ts.shared_sl_v),
+                    LayerAttentionType::FullAttention => (&ts.shared_fl_k, &ts.shared_fl_v),
                 }
             } else {
-                (ts.k.view(), ts.v.view())
+                (&ts.k, &ts.v)
             };
             let ple_view = match (ts.ple_layer_major.as_ref(), ts.ple_gate.as_ref()) {
                 (Some(layer_ple), Some(ple_gate)) => Some((
-                    layer_ple.slice(l * total_q * ple_dim * 2, total_q * ple_dim * 2)?,
+                    layer_ple.slice(l * total_s * ple_dim * 2, total_s * ple_dim * 2)?,
                     ple_gate.view(),
                 )),
                 _ => None,
@@ -1408,28 +1266,28 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 ts.norm.view(),
                 ts.qkv.view(),
                 ts.q.view(),
-                ts.state_k[l].view(),
-                ts.state_v[l].view(),
-                kq_dst,
-                vq_dst,
+                kv_k.view(),
+                kv_v.view(),
+                kv_k.view(),
+                kv_v.view(),
                 ts.attn_out.view(),
                 ts.o_out.view(),
                 ts.gate_up.view(),
                 ts.ff_mid.view(),
-                q_pos_buf.view(),
-                q_owner_buf.view(),
+                all_pos_buf.view(),
+                all_owner_buf.view(),
                 q_starts_buf.view(),
                 q_lens_buf.view(),
                 cos_v,
                 sin_v,
                 ple_view,
                 s_state as u32,
-                total_q as u32,
+                total_s as u32,
             )?;
         }
 
         // ===================================================================
-        // PASS 3: Exact Last-Token Slice (`total_q -> Q`) + KV-Shared Layers
+        // PASS 2: Exact Last-Token Slice (`total_s -> Q`) + KV-Shared Layers
         // ===================================================================
         self.kernels.gather_rows(
             &mut batch,
@@ -1439,7 +1297,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             num_q as u32,
             d as u32,
             1,
-            (total_q * d) as u32,
+            (total_s * d) as u32,
             (num_q * d) as u32,
         )?;
         if let (Some(layer_ple), Some(sliced_ple)) =
@@ -1453,29 +1311,25 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 num_q as u32,
                 ple_dim as u32,
                 num_layers as u32,
-                (total_q * ple_dim) as u32,
+                (total_s * ple_dim) as u32,
                 (num_q * ple_dim) as u32,
             )?;
         }
         batch.barrier()?;
 
         for (l, layer) in self.layers.iter().enumerate().skip(first_shared) {
-            let (cos_v, sin_v, ks_src, vs_src, kq_src, vq_src) = match layer.attn_type {
+            let (cos_v, sin_v, kv_k, kv_v) = match layer.attn_type {
                 LayerAttentionType::SlidingAttention => (
                     rope.sl_cos.view(),
                     rope.sl_sin.view(),
-                    ts.state_k[sl_state_src].view(),
-                    ts.state_v[sl_state_src].view(),
-                    ts.shared_sl_k.view(),
-                    ts.shared_sl_v.view(),
+                    &ts.shared_sl_k,
+                    &ts.shared_sl_v,
                 ),
                 LayerAttentionType::FullAttention => (
                     rope.fl_cos.view(),
                     rope.fl_sin.view(),
-                    ts.state_k[fl_state_src].view(),
-                    ts.state_v[fl_state_src].view(),
-                    ts.shared_fl_k.view(),
-                    ts.shared_fl_v.view(),
+                    &ts.shared_fl_k,
+                    &ts.shared_fl_v,
                 ),
             };
             let ple_view = match (ts.ple_sliced.as_ref(), ts.ple_gate.as_ref()) {
@@ -1491,10 +1345,10 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 ts.hidden_sliced.view(),
                 ts.norm.view(),
                 ts.q.view(),
-                ks_src,
-                vs_src,
-                kq_src,
-                vq_src,
+                kv_k.view(),
+                kv_v.view(),
+                kv_k.view(),
+                kv_v.view(),
                 ts.attn_out.view(),
                 ts.o_out.view(),
                 ts.gate_up.view(),
