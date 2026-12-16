@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use tensa_kids::{
-    ContentCategory, EpisodeStoryboard, MixConfig, RenderOptions, StereoAudio, StoryboardPrompt,
-    TARGET_SAMPLE_RATE, TensaClient, mix_with_ducking, read_wav_48k_stereo, render_episode_offline,
-    write_wav_16bit,
+    ContentCategory, DEFAULT_GEMINI_BASE_URL, DEFAULT_NANOBANANA_MODEL, EpisodeStoryboard,
+    MixConfig, NanoBananaConfig, RenderOptions, StereoAudio, StoryboardPrompt, TARGET_SAMPLE_RATE,
+    TensaClient, generate_storyboard_frames, mix_with_ducking, read_wav_48k_stereo,
+    render_episode_offline, write_wav_16bit,
 };
 
 /// Subcommands under `tensa kids`.
@@ -79,6 +80,26 @@ pub enum KidsCommand {
         /// Output mastered 48 kHz stereo WAV path.
         #[arg(long, short, default_value = "mastered.wav")]
         output: PathBuf,
+    },
+    /// Generate consistent 16:9 keyframes for every scene in a storyboard via Nano Banana 3.
+    Frames {
+        /// Input storyboard JSON path (updated in-place with generated `keyframePath`s).
+        storyboard: PathBuf,
+        /// Directory where scene PNG keyframes will be saved.
+        #[arg(long, short, default_value = "frames")]
+        output_dir: PathBuf,
+        /// Google Gemini API key (defaults to `GEMINI_API_KEY` env var).
+        #[arg(long, env = "GEMINI_API_KEY")]
+        api_key: String,
+        /// Gemini image model ID (default `gemini-3-pro-image-preview`, i.e. Nano Banana 3).
+        #[arg(long, default_value = DEFAULT_NANOBANANA_MODEL)]
+        model: String,
+        /// Gemini API base URL (default `https://generativelanguage.googleapis.com`).
+        #[arg(long, default_value = DEFAULT_GEMINI_BASE_URL)]
+        base_url: String,
+        /// Aspect ratio (default `16:9`).
+        #[arg(long, default_value = "16:9")]
+        aspect_ratio: String,
     },
 }
 
@@ -198,6 +219,36 @@ pub async fn run_kids(base_url: String, cmd: KidsCommand) -> Result<()> {
                 duration_secs = mixed.duration_secs(),
                 rms_dbfs = mixed.rms_dbfs(),
                 "mixed audio"
+            );
+            Ok(())
+        }
+        KidsCommand::Frames {
+            storyboard,
+            output_dir,
+            api_key,
+            model,
+            base_url,
+            aspect_ratio,
+        } => {
+            let raw = tokio::fs::read_to_string(&storyboard)
+                .await
+                .with_context(|| format!("failed reading {}", storyboard.display()))?;
+            let mut sb: EpisodeStoryboard = serde_json::from_str(&raw)
+                .with_context(|| format!("invalid storyboard JSON in {}", storyboard.display()))?;
+            let mut cfg = NanoBananaConfig::new(api_key)?;
+            cfg.model = model;
+            cfg.base_url = base_url;
+            cfg.aspect_ratio = aspect_ratio;
+            let generated = generate_storyboard_frames(&mut sb, &output_dir, &cfg).await?;
+            let updated_json = serde_json::to_string_pretty(&sb)?;
+            tokio::fs::write(&storyboard, updated_json)
+                .await
+                .with_context(|| format!("failed updating {}", storyboard.display()))?;
+            tracing::info!(
+                count = generated.len(),
+                output_dir = %output_dir.display(),
+                storyboard = %storyboard.display(),
+                "generated consistent keyframes via Nano Banana"
             );
             Ok(())
         }

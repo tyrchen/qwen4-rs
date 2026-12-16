@@ -8,6 +8,7 @@
 
 pub mod audio;
 pub mod error;
+pub mod nanobanana;
 pub mod orchestrator;
 pub mod schema;
 pub mod video;
@@ -17,6 +18,10 @@ pub use audio::{
     decode_wav_bytes_48k_stereo, mix_with_ducking, read_wav_48k_stereo, write_wav_16bit,
 };
 pub use error::{KidsPipelineError, Result};
+pub use nanobanana::{
+    DEFAULT_GEMINI_BASE_URL, DEFAULT_NANOBANANA_MODEL, NanoBananaConfig, generate_nanobanana_frame,
+    generate_storyboard_frames,
+};
 pub use orchestrator::{
     RenderOptions, RenderSummary, StoryboardPrompt, TensaClient, render_episode_offline,
     render_episode_with_clips,
