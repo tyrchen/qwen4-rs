@@ -12,6 +12,7 @@
 //!   large allocations in steady state)
 
 use std::{
+    collections::HashMap,
     path::Path,
     sync::{Arc, Mutex},
     time::Instant,
@@ -35,6 +36,10 @@ use crate::{
 };
 
 const INITIAL_ROPE_CACHE_POS: usize = 4096;
+/// Default GPU VRAM budget for the cross-request state prefix KV cache (256 MiB).
+const DEFAULT_STATE_KV_CACHE_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum number of cached state prefix KV entries kept in LRU order.
+const DEFAULT_STATE_KV_CACHE_MAX_ENTRIES: usize = 32;
 
 struct PleWeights<B: Backend> {
     embed_tokens_per_layer: B::Buffer,
@@ -290,10 +295,175 @@ impl<B: Backend> TextScratch<B> {
     }
 }
 
+/// Collision-resistant key identifying an exact tokenized state + prepared image batch.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct StateCacheKey {
+    digest: [u8; 32],
+    state_len: usize,
+    num_images: usize,
+}
+
+impl StateCacheKey {
+    fn compute(state_ids: &[u32], images: &[PreparedImage]) -> Self {
+        let mut h = blake3::Hasher::new();
+        h.update(b"strands-decider-state-kv-v1");
+        h.update(&(state_ids.len() as u64).to_le_bytes());
+        for &id in state_ids {
+            h.update(&id.to_le_bytes());
+        }
+        h.update(&(images.len() as u64).to_le_bytes());
+        for im in images {
+            h.update(&(im.span_start as u64).to_le_bytes());
+            h.update(&(im.num_soft_tokens as u64).to_le_bytes());
+            h.update(&(im.patch_w as u64).to_le_bytes());
+            h.update(&(im.patch_h as u64).to_le_bytes());
+            h.update(&(im.patches_bf16.len() as u64).to_le_bytes());
+            for &v in &im.patches_bf16 {
+                h.update(&v.to_bits().to_le_bytes());
+            }
+        }
+        Self {
+            digest: *h.finalize().as_bytes(),
+            state_len: state_ids.len(),
+            num_images: images.len(),
+        }
+    }
+}
+
+/// GPU-resident state prefix KV snapshot across layers `0..first_kv_shared_layer`.
+struct CachedStateKv<Buf> {
+    k: Vec<Buf>,
+    v: Vec<Buf>,
+    sl_state_src: usize,
+    fl_state_src: usize,
+    bytes: usize,
+    last_used: u64,
+}
+
+impl<Buf> CachedStateKv<Buf> {
+    fn estimate_bytes(tc: &Gemma4DeciderTextConfig, state_len: usize) -> usize {
+        if state_len == 0 {
+            return 0;
+        }
+        let first_shared = tc.first_kv_shared_layer();
+        (0..first_shared)
+            .map(|l| {
+                let (hd, kvh, _) = tc.layer_attn_dims(l);
+                state_len
+                    .saturating_mul(kvh)
+                    .saturating_mul(hd)
+                    .saturating_mul(4)
+            })
+            .fold(0_usize, usize::saturating_add)
+    }
+
+    fn allocate<B: Backend<Buffer = Buf>>(
+        dev: &B,
+        tc: &Gemma4DeciderTextConfig,
+        state_len: usize,
+    ) -> Result<Self> {
+        let first_shared = tc.first_kv_shared_layer();
+        let mut k = Vec::with_capacity(first_shared);
+        let mut v = Vec::with_capacity(first_shared);
+        let mut sl_state_src = 0_usize;
+        let mut fl_state_src = 0_usize;
+        let mut bytes = 0_usize;
+        for l in 0..first_shared {
+            if tc.stores_shared_kv(l) {
+                match tc.layer_types[l] {
+                    LayerAttentionType::SlidingAttention => sl_state_src = l,
+                    LayerAttentionType::FullAttention => fl_state_src = l,
+                }
+            }
+            let (hd, kvh, _) = tc.layer_attn_dims(l);
+            let buf_bytes = (state_len * kvh * hd * 2).max(64);
+            k.push(dev.alloc_buffer(buf_bytes, Placement::Device)?);
+            v.push(dev.alloc_buffer(buf_bytes, Placement::Device)?);
+            bytes = bytes.saturating_add(buf_bytes * 2);
+        }
+        Ok(Self {
+            k,
+            v,
+            sl_state_src,
+            fl_state_src,
+            bytes,
+            last_used: 0,
+        })
+    }
+}
+
+/// Bounded LRU cache of GPU-resident state prefix KV tensors.
+struct StateKvCache<Buf> {
+    entries: HashMap<StateCacheKey, CachedStateKv<Buf>>,
+    total_bytes: usize,
+    max_bytes: usize,
+    max_entries: usize,
+    clock: u64,
+}
+
+impl<Buf> StateKvCache<Buf> {
+    fn new(max_bytes: usize, max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            max_bytes,
+            max_entries,
+            clock: 0,
+        }
+    }
+
+    const fn can_cache(&self, entry_bytes: usize) -> bool {
+        entry_bytes > 0 && entry_bytes <= self.max_bytes && self.max_entries > 0
+    }
+
+    fn get(&mut self, key: &StateCacheKey) -> Option<&CachedStateKv<Buf>> {
+        if !self.entries.contains_key(key) {
+            return None;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.last_used = tick;
+        }
+        self.entries.get(key)
+    }
+
+    fn insert(&mut self, key: StateCacheKey, mut entry: CachedStateKv<Buf>) {
+        if !self.can_cache(entry.bytes) {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        while (self.total_bytes.saturating_add(entry.bytes) > self.max_bytes
+            || self.entries.len() >= self.max_entries)
+            && let Some(victim_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            if let Some(victim) = self.entries.remove(&victim_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(victim.bytes);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        self.total_bytes = self.total_bytes.saturating_add(entry.bytes);
+        self.entries.insert(key, entry);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+}
+
 struct RuntimeScratch<B: Backend> {
     rope: RopeCache<B>,
     text: TextScratch<B>,
     vision: Option<VisionScratch<B>>,
+    state_kv: StateKvCache<B::Buffer>,
 }
 
 /// GPU-resident Gemma 4 Strands Decider v2 model (`E2B` / `E4B` / `12B` / `31B`, text + vision).
@@ -555,6 +725,10 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             rope,
             text,
             vision: None,
+            state_kv: StateKvCache::new(
+                DEFAULT_STATE_KV_CACHE_BYTES,
+                DEFAULT_STATE_KV_CACHE_MAX_ENTRIES,
+            ),
         });
 
         let pad_tok = tc.pad_token_id;
@@ -574,7 +748,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         };
         // Touch every layer's GPU weight pages and warm Metal/CUDA pipeline caches during load so
         // the very first user request avoids a cold GPU page-fault spike.
-        let _ = model.forward_single(&[pad_tok], &[], &[pad_tok]);
+        let _ = model.forward_single(&[pad_tok], &[], &[pad_tok], false);
         Ok(model)
     }
 
@@ -602,6 +776,22 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         self.memory_bytes
     }
 
+    /// Clears all entries from the cross-request state prefix KV cache, freeing their GPU buffers.
+    pub fn clear_state_kv_cache(&self) {
+        if let Ok(mut rt) = self.scratch.lock() {
+            rt.state_kv.clear();
+        }
+    }
+
+    /// Returns `(cached_entries, cached_bytes)` currently held in the cross-request state prefix
+    /// KV cache.
+    #[must_use]
+    pub fn state_kv_cache_stats(&self) -> (usize, usize) {
+        self.scratch.lock().map_or((0, 0), |rt| {
+            (rt.state_kv.entries.len(), rt.state_kv.total_bytes)
+        })
+    }
+
     /// Evaluates a System-One [`DecideRequest`] end-to-end and returns calibrated probabilities,
     /// answers, confidences, and latency metrics.
     ///
@@ -616,7 +806,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             &self.tokenizer,
             self.config.decision.max_length_validated,
         )?;
-        let final_hidden = self.forward_rendered(&rendered)?;
+        let (final_hidden, state_cache_hit) = self.forward_rendered(&rendered)?;
         let d = self.config.text.hidden_size;
 
         let mut answers = OrderedMap::new();
@@ -647,6 +837,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 question_tokens,
                 total_tokens: state_tokens + question_tokens,
                 latency_ms,
+                state_cache_hit,
             },
         })
     }
@@ -678,11 +869,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         question_ids: &[&[u32]],
         option_counts: &[usize],
     ) -> Result<Vec<Vec<f64>>> {
-        let final_hidden = if question_ids.len() == 1 {
-            self.forward_single(state_ids, images, question_ids[0])?
-        } else {
-            self.forward_shared_prefix(state_ids, images, question_ids)?
-        };
+        let (final_hidden, _) = self.forward_with_cache(state_ids, images, question_ids)?;
         let d = self.config.text.hidden_size;
         let mut out = Vec::with_capacity(question_ids.len());
         for (idx, &n_opts) in option_counts.iter().enumerate() {
@@ -697,21 +884,40 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         Ok(out)
     }
 
-    fn forward_rendered(&self, rendered: &RenderedRequest) -> Result<Vec<bf16>> {
-        if rendered.questions.len() == 1 {
-            self.forward_single(
-                &rendered.state_ids,
-                &rendered.images,
-                &rendered.questions[0].question_ids,
-            )
-        } else {
-            let q_slices: Vec<&[u32]> = rendered
-                .questions
-                .iter()
-                .map(|q| q.question_ids.as_slice())
-                .collect();
-            self.forward_shared_prefix(&rendered.state_ids, &rendered.images, &q_slices)
+    fn forward_rendered(&self, rendered: &RenderedRequest) -> Result<(Vec<bf16>, bool)> {
+        let q_slices: Vec<&[u32]> = rendered
+            .questions
+            .iter()
+            .map(|q| q.question_ids.as_slice())
+            .collect();
+        self.forward_with_cache(&rendered.state_ids, &rendered.images, &q_slices)
+    }
+
+    fn forward_with_cache(
+        &self,
+        state_ids: &[u32],
+        images: &[PreparedImage],
+        questions: &[&[u32]],
+    ) -> Result<(Vec<bf16>, bool)> {
+        if !images.is_empty() && self.vision.is_none() {
+            return Err(StrandsDeciderError::InvalidRequest(
+                "this checkpoint does not include a Gemma 4 vision_tower".to_owned(),
+            ));
         }
+
+        let cache_key = StateCacheKey::compute(state_ids, images);
+        if let Some(hidden) =
+            self.try_forward_from_cached_state(&cache_key, state_ids.len(), questions)?
+        {
+            return Ok((hidden, true));
+        }
+
+        let hidden = if questions.len() == 1 {
+            self.forward_single(state_ids, images, questions[0], true)?
+        } else {
+            self.forward_shared_prefix(state_ids, images, questions, true)?
+        };
+        Ok((hidden, false))
     }
 
     /// Encodes `images` via `vision_tower` + `embed_vision` and scatters them into `hidden` at
@@ -755,6 +961,301 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         Ok(())
     }
 
+    /// Fast path when the state prefix KV (`0..first_shared`) is already cached on GPU:
+    /// skips Vision Tower encoding and ALL state tokens, running ONLY the `total_q` question
+    /// tokens across `0..first_shared` (attending directly over cached `K_state/V_state` with zero
+    /// copy) and `num_q` last tokens across `first_shared..num_layers`.
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::too_many_lines
+    )]
+    fn try_forward_from_cached_state(
+        &self,
+        cache_key: &StateCacheKey,
+        s_state: usize,
+        questions: &[&[u32]],
+    ) -> Result<Option<Vec<bf16>>> {
+        let num_q = questions.len();
+        let total_q: usize = questions.iter().map(|q| q.len()).sum();
+        if num_q == 0 || total_q == 0 {
+            return Ok(None);
+        }
+
+        let tc = &self.config.text;
+        let d = tc.hidden_size;
+        let num_layers = tc.num_hidden_layers;
+        let first_shared = tc.first_kv_shared_layer();
+        let ple_dim = tc.hidden_size_per_layer_input;
+        let eps = tc.rms_norm_eps;
+
+        let mut rt = self.scratch.lock().map_err(|_| {
+            StrandsDeciderError::Config("internal scratch lock poisoned".to_owned())
+        })?;
+        if !rt.state_kv.entries.contains_key(cache_key) {
+            return Ok(None);
+        }
+
+        let mut q_all_ids = Vec::with_capacity(total_q);
+        let mut q_pos_ids = Vec::with_capacity(total_q);
+        let mut q_owner = Vec::with_capacity(total_q);
+        let mut q_starts = Vec::with_capacity(num_q);
+        let mut q_lens = Vec::with_capacity(num_q);
+        let mut last_row_indices = Vec::with_capacity(num_q);
+        let mut last_pos_ids = Vec::with_capacity(num_q);
+        let mut last_owner = Vec::with_capacity(num_q);
+        let mut max_q_len = 0_usize;
+
+        for (r, q) in questions.iter().enumerate() {
+            let start = q_all_ids.len();
+            let qlen = q.len();
+            max_q_len = max_q_len.max(qlen);
+            q_starts.push(start as u32);
+            q_lens.push(qlen as u32);
+            q_all_ids.extend_from_slice(q);
+            for offset in 0..qlen {
+                q_pos_ids.push((s_state + offset) as u32);
+                q_owner.push(r as u32);
+            }
+            last_row_indices.push((start + qlen - 1) as u32);
+            last_pos_ids.push((s_state + qlen - 1) as u32);
+            last_owner.push(r as u32);
+        }
+
+        let max_pos = s_state + max_q_len;
+        let dev = self.dev.as_ref();
+        let q_ids_buf = dev.buffer_from_slice(&q_all_ids)?;
+        let q_pos_buf = dev.buffer_from_slice(&q_pos_ids)?;
+        let q_owner_buf = dev.buffer_from_slice(&q_owner)?;
+        let q_starts_buf = dev.buffer_from_slice(&q_starts)?;
+        let q_lens_buf = dev.buffer_from_slice(&q_lens)?;
+        let last_row_buf = dev.buffer_from_slice(&last_row_indices)?;
+        let last_pos_buf = dev.buffer_from_slice(&last_pos_ids)?;
+        let last_owner_buf = dev.buffer_from_slice(&last_owner)?;
+
+        rt.rope.ensure_capacity(dev, tc, max_pos)?;
+        rt.text
+            .ensure_capacity(dev, tc, self.vision.is_some(), total_q, num_q)?;
+
+        let RuntimeScratch {
+            rope,
+            text: ts,
+            state_kv,
+            ..
+        } = &mut *rt;
+        let Some(cached) = state_kv.get(cache_key) else {
+            return Ok(None);
+        };
+
+        let mut batch = dev.begin_batch()?;
+
+        self.kernels.embed_gather_scaled(
+            &mut batch,
+            q_ids_buf.view(),
+            self.embed_tokens.view(),
+            ts.hidden.view(),
+            total_q as u32,
+            d as u32,
+            tc.vocab_size as u32,
+            (d as f32).sqrt(),
+        )?;
+        if let (Some(ple_w), Some(tok_ple), Some(ctx_ple), Some(layer_ple)) = (
+            &self.ple,
+            ts.ple_tok.as_ref(),
+            ts.ple_ctx.as_ref(),
+            ts.ple_layer_major.as_ref(),
+        ) {
+            self.kernels.embed_gather_scaled(
+                &mut batch,
+                q_ids_buf.view(),
+                ple_w.embed_tokens_per_layer.view(),
+                tok_ple.view(),
+                total_q as u32,
+                (num_layers * ple_dim) as u32,
+                tc.vocab_size_per_layer_input as u32,
+                (ple_dim as f32).sqrt(),
+            )?;
+            batch.barrier()?;
+            self.kernels.linear_bf16(
+                &mut batch,
+                ts.hidden.view(),
+                ple_w.per_layer_model_projection.view(),
+                ctx_ple.view(),
+                total_q as u32,
+                (num_layers * ple_dim) as u32,
+                d as u32,
+            )?;
+            batch.barrier()?;
+            self.kernels.ple_combine(
+                &mut batch,
+                ctx_ple.view(),
+                tok_ple.view(),
+                ple_w.per_layer_projection_norm.view(),
+                layer_ple.view(),
+                total_q as u32,
+                num_layers as u32,
+                ple_dim as u32,
+                eps,
+                (d as f32).powf(-0.5),
+            )?;
+        }
+        batch.barrier()?;
+
+        for (l, layer) in self.layers.iter().enumerate().take(first_shared) {
+            let (cos_v, sin_v) = match layer.attn_type {
+                LayerAttentionType::SlidingAttention => (rope.sl_cos.view(), rope.sl_sin.view()),
+                LayerAttentionType::FullAttention => (rope.fl_cos.view(), rope.fl_sin.view()),
+            };
+            let (kq_dst, vq_dst) = if layer.stores_shared_kv {
+                match layer.attn_type {
+                    LayerAttentionType::SlidingAttention => {
+                        (ts.shared_sl_k.view(), ts.shared_sl_v.view())
+                    }
+                    LayerAttentionType::FullAttention => {
+                        (ts.shared_fl_k.view(), ts.shared_fl_v.view())
+                    }
+                }
+            } else {
+                (ts.k.view(), ts.v.view())
+            };
+            let ple_view = match (ts.ple_layer_major.as_ref(), ts.ple_gate.as_ref()) {
+                (Some(layer_ple), Some(ple_gate)) => Some((
+                    layer_ple.slice(l * total_q * ple_dim * 2, total_q * ple_dim * 2)?,
+                    ple_gate.view(),
+                )),
+                _ => None,
+            };
+            self.encode_non_shared_layer_batched(
+                &mut batch,
+                layer,
+                ts.hidden.view(),
+                ts.norm.view(),
+                ts.qkv.view(),
+                ts.q.view(),
+                cached.k[l].view(),
+                cached.v[l].view(),
+                kq_dst,
+                vq_dst,
+                None,
+                ts.attn_out.view(),
+                ts.o_out.view(),
+                ts.gate_up.view(),
+                ts.ff_mid.view(),
+                q_pos_buf.view(),
+                q_owner_buf.view(),
+                q_starts_buf.view(),
+                q_lens_buf.view(),
+                cos_v,
+                sin_v,
+                ple_view,
+                s_state as u32,
+                total_q as u32,
+            )?;
+        }
+
+        // Exact last-token slice (`total_q -> Q`) + KV-shared layers (`first_shared..num_layers`)
+        self.kernels.gather_rows(
+            &mut batch,
+            ts.hidden.view(),
+            last_row_buf.view(),
+            ts.hidden_sliced.view(),
+            num_q as u32,
+            d as u32,
+            1,
+            (total_q * d) as u32,
+            (num_q * d) as u32,
+        )?;
+        if let (Some(layer_ple), Some(sliced_ple)) =
+            (ts.ple_layer_major.as_ref(), ts.ple_sliced.as_ref())
+        {
+            self.kernels.gather_rows(
+                &mut batch,
+                layer_ple.view(),
+                last_row_buf.view(),
+                sliced_ple.view(),
+                num_q as u32,
+                ple_dim as u32,
+                num_layers as u32,
+                (total_q * ple_dim) as u32,
+                (num_q * ple_dim) as u32,
+            )?;
+        }
+        batch.barrier()?;
+
+        for (l, layer) in self.layers.iter().enumerate().skip(first_shared) {
+            let (cos_v, sin_v, ks_src, vs_src, kq_src, vq_src) = match layer.attn_type {
+                LayerAttentionType::SlidingAttention => (
+                    rope.sl_cos.view(),
+                    rope.sl_sin.view(),
+                    cached.k[cached.sl_state_src].view(),
+                    cached.v[cached.sl_state_src].view(),
+                    ts.shared_sl_k.view(),
+                    ts.shared_sl_v.view(),
+                ),
+                LayerAttentionType::FullAttention => (
+                    rope.fl_cos.view(),
+                    rope.fl_sin.view(),
+                    cached.k[cached.fl_state_src].view(),
+                    cached.v[cached.fl_state_src].view(),
+                    ts.shared_fl_k.view(),
+                    ts.shared_fl_v.view(),
+                ),
+            };
+            let ple_view = match (ts.ple_sliced.as_ref(), ts.ple_gate.as_ref()) {
+                (Some(sliced_ple), Some(ple_gate)) => Some((
+                    sliced_ple.slice(l * num_q * ple_dim * 2, num_q * ple_dim * 2)?,
+                    ple_gate.view(),
+                )),
+                _ => None,
+            };
+            self.encode_shared_layer_batched(
+                &mut batch,
+                layer,
+                ts.hidden_sliced.view(),
+                ts.norm.view(),
+                ts.q.view(),
+                ks_src,
+                vs_src,
+                kq_src,
+                vq_src,
+                ts.attn_out.view(),
+                ts.o_out.view(),
+                ts.gate_up.view(),
+                ts.ff_mid.view(),
+                last_pos_buf.view(),
+                last_owner_buf.view(),
+                q_starts_buf.view(),
+                q_lens_buf.view(),
+                cos_v,
+                sin_v,
+                ple_view,
+                s_state as u32,
+                num_q as u32,
+            )?;
+        }
+
+        self.kernels.rmsnorm(
+            &mut batch,
+            ts.hidden_sliced.view(),
+            Some(self.final_norm.view()),
+            ts.out_host.view(),
+            num_q as u32,
+            d as u32,
+            eps,
+        )?;
+        batch.commit_and_wait()?;
+
+        let bytes = &ts.out_host.as_bytes()?[..num_q * d * 2];
+        Ok(Some(
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| bf16::from_le_bytes(b))
+                .collect(),
+        ))
+    }
+
     /// Single-question fast path: one `StateSplit` pass over layers `0..first_kv_shared`, then
     /// exact slice to `S = 1` (last token only!) across all `num_kv_shared_layers` layers.
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
@@ -763,6 +1264,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         state_ids: &[u32],
         images: &[PreparedImage],
         question_ids: &[u32],
+        store_state_kv: bool,
     ) -> Result<Vec<bf16>> {
         if !images.is_empty() && self.vision.is_none() {
             return Err(StrandsDeciderError::InvalidRequest(
@@ -830,7 +1332,20 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             rope,
             text: ts,
             vision: vis_scratch,
+            state_kv,
         } = &mut *rt;
+
+        let pending_cache = if store_state_kv
+            && s_state > 0
+            && state_kv.can_cache(CachedStateKv::<B::Buffer>::estimate_bytes(tc, s_state))
+        {
+            Some((
+                StateCacheKey::compute(state_ids, images),
+                CachedStateKv::allocate(dev, tc, s_state)?,
+            ))
+        } else {
+            None
+        };
 
         let mut batch = dev.begin_batch()?;
 
@@ -928,6 +1443,9 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 )),
                 _ => None,
             };
+            let cache_dst = pending_cache
+                .as_ref()
+                .map(|(_, c)| (c.k[l].view(), c.v[l].view(), s_state as u32));
             self.encode_non_shared_layer_single(
                 &mut batch,
                 layer,
@@ -937,6 +1455,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 ts.q.view(),
                 k_dst,
                 v_dst,
+                cache_dst,
                 ts.attn_out.view(),
                 ts.o_out.view(),
                 ts.gate_up.view(),
@@ -1034,6 +1553,10 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         )?;
         batch.commit_and_wait()?;
 
+        if let Some((key, entry)) = pending_cache {
+            state_kv.insert(key, entry);
+        }
+
         let bytes = &ts.out_host.as_bytes()?[..d * 2];
         Ok(bytes
             .as_chunks::<2>()
@@ -1061,6 +1584,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         state_ids: &[u32],
         images: &[PreparedImage],
         questions: &[&[u32]],
+        store_state_kv: bool,
     ) -> Result<Vec<bf16>> {
         if !images.is_empty() && self.vision.is_none() {
             return Err(StrandsDeciderError::InvalidRequest(
@@ -1166,7 +1690,20 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             rope,
             text: ts,
             vision: vis_scratch,
+            state_kv,
         } = &mut *rt;
+
+        let pending_cache = if store_state_kv
+            && s_state > 0
+            && state_kv.can_cache(CachedStateKv::<B::Buffer>::estimate_bytes(tc, s_state))
+        {
+            Some((
+                StateCacheKey::compute(state_ids, images),
+                CachedStateKv::allocate(dev, tc, s_state)?,
+            ))
+        } else {
+            None
+        };
 
         let mut batch = dev.begin_batch()?;
 
@@ -1259,6 +1796,9 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 )),
                 _ => None,
             };
+            let cache_dst = pending_cache
+                .as_ref()
+                .map(|(_, c)| (c.k[l].view(), c.v[l].view(), s_state as u32));
             self.encode_non_shared_layer_batched(
                 &mut batch,
                 layer,
@@ -1270,6 +1810,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 kv_v.view(),
                 kv_k.view(),
                 kv_v.view(),
+                cache_dst,
                 ts.attn_out.view(),
                 ts.o_out.view(),
                 ts.gate_up.view(),
@@ -1377,6 +1918,10 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         )?;
         batch.commit_and_wait()?;
 
+        if let Some((key, entry)) = pending_cache {
+            state_kv.insert(key, entry);
+        }
+
         let bytes = &ts.out_host.as_bytes()?[..num_q * d * 2];
         Ok(bytes
             .as_chunks::<2>()
@@ -1397,6 +1942,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         q_buf: B::View<'_>,
         k_dst: B::View<'_>,
         v_dst: B::View<'_>,
+        cache_kv_dst: Option<(B::View<'_>, B::View<'_>, u32)>,
         attn_out: B::View<'_>,
         o_out: B::View<'_>,
         gate_up: B::View<'_>,
@@ -1472,6 +2018,14 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             },
         )?;
         batch.barrier()?;
+
+        if let Some((ck_dst, cv_dst, n_state_rows)) = cache_kv_dst {
+            let width = kv_heads * hd;
+            self.kernels
+                .scatter_rows(batch, B::reborrow(k_dst), ck_dst, n_state_rows, width, 0)?;
+            self.kernels
+                .scatter_rows(batch, B::reborrow(v_dst), cv_dst, n_state_rows, width, 0)?;
+        }
 
         self.kernels.prefix_bidir_sdpa(
             batch,
@@ -1610,6 +2164,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         v_state: B::View<'_>,
         kq_dst: B::View<'_>,
         vq_dst: B::View<'_>,
+        cache_kv_dst: Option<(B::View<'_>, B::View<'_>, u32)>,
         attn_out: B::View<'_>,
         o_out: B::View<'_>,
         gate_up: B::View<'_>,
@@ -1688,6 +2243,26 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             },
         )?;
         batch.barrier()?;
+
+        if let Some((ck_dst, cv_dst, n_state_rows)) = cache_kv_dst {
+            let width = kv_heads * hd;
+            self.kernels.scatter_rows(
+                batch,
+                B::reborrow(kq_dst),
+                ck_dst,
+                n_state_rows,
+                width,
+                0,
+            )?;
+            self.kernels.scatter_rows(
+                batch,
+                B::reborrow(vq_dst),
+                cv_dst,
+                n_state_rows,
+                width,
+                0,
+            )?;
+        }
 
         self.kernels.shared_prefix_sdpa(
             batch,
@@ -2062,5 +2637,86 @@ fn load_bf16_vec(repo: &SafetensorsRepo, name: &str) -> Result<Vec<bf16>> {
             name: name.to_owned(),
             reason: format!("unsupported tensor dtype {other:?} (expected BF16 or F32)"),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use half::bf16;
+
+    use super::{CachedStateKv, StateCacheKey, StateKvCache};
+    use crate::vision::PreparedImage;
+
+    fn dummy_entry(bytes: usize) -> CachedStateKv<()> {
+        CachedStateKv {
+            k: Vec::new(),
+            v: Vec::new(),
+            sl_state_src: 0,
+            fl_state_src: 0,
+            bytes,
+            last_used: 0,
+        }
+    }
+
+    #[test]
+    fn test_should_distinguish_state_cache_keys_by_tokens_and_images() {
+        let k1 = StateCacheKey::compute(&[1, 2, 3], &[]);
+        let k1_dup = StateCacheKey::compute(&[1, 2, 3], &[]);
+        let k2 = StateCacheKey::compute(&[1, 2, 4], &[]);
+        assert_eq!(k1, k1_dup);
+        assert_ne!(k1, k2);
+
+        let img_a = PreparedImage {
+            patches_bf16: vec![bf16::from_f32(0.5); 4],
+            patch_w: 2,
+            patch_h: 2,
+            num_soft_tokens: 1,
+            span_start: 1,
+        };
+        let mut img_b = img_a.clone();
+        img_b.patches_bf16[3] = bf16::from_f32(-0.5);
+        assert_ne!(
+            StateCacheKey::compute(&[1, 2, 3], std::slice::from_ref(&img_a)),
+            StateCacheKey::compute(&[1, 2, 3], std::slice::from_ref(&img_b))
+        );
+        assert_ne!(
+            StateCacheKey::compute(&[1, 2, 3], std::slice::from_ref(&img_a)),
+            StateCacheKey::compute(&[1, 2, 3], &[])
+        );
+    }
+
+    #[test]
+    fn test_should_evict_lru_entries_within_byte_and_count_budgets() {
+        let mut cache = StateKvCache::<()>::new(200, 2);
+        let ka = StateCacheKey::compute(&[1], &[]);
+        let kb = StateCacheKey::compute(&[2], &[]);
+        let kc = StateCacheKey::compute(&[3], &[]);
+        let k_big = StateCacheKey::compute(&[4], &[]);
+
+        // Oversized entry is rejected cleanly without disturbing existing entries.
+        cache.insert(k_big.clone(), dummy_entry(500));
+        assert_eq!(cache.entries.len(), 0);
+        assert_eq!(cache.total_bytes, 0);
+
+        cache.insert(ka.clone(), dummy_entry(80));
+        cache.insert(kb.clone(), dummy_entry(80));
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.total_bytes, 160);
+
+        // Touch `ka` so `kb` becomes the LRU victim.
+        assert!(cache.get(&ka).is_some());
+
+        // Inserting `kc` exceeds both byte (160 + 80 > 200) and count (max 2) limits -> evicts
+        // `kb`.
+        cache.insert(kc.clone(), dummy_entry(80));
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.total_bytes, 160);
+        assert!(cache.get(&ka).is_some());
+        assert!(cache.get(&kb).is_none());
+        assert!(cache.get(&kc).is_some());
+
+        cache.clear();
+        assert_eq!(cache.entries.len(), 0);
+        assert_eq!(cache.total_bytes, 0);
     }
 }
