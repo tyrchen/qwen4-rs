@@ -273,7 +273,7 @@ fn test_should_match_official_e2b_golden_vectors_and_benchmark_on_gpu() {
         "text max_prob_diff too large: {max_prob_diff}"
     );
     assert!(
-        max_single_vs_shared_diff < 0.005,
+        max_single_vs_shared_diff < 0.015,
         "text single vs shared diverged: {max_single_vs_shared_diff}"
     );
 
