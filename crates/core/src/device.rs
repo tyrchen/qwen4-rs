@@ -257,7 +257,8 @@ pub trait Backend: fmt::Debug + Sized + Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::BackendError::Allocation`] or [`crate::BackendError::Execution`] on failure.
+    /// Returns [`crate::BackendError::Allocation`] or [`crate::BackendError::Execution`] on
+    /// failure.
     fn device_buffer_from_slice<T: Copy>(&self, data: &[T]) -> Result<Self::Buffer> {
         self.buffer_from_slice(data)
     }

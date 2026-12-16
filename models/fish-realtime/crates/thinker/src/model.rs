@@ -246,7 +246,7 @@ impl<B: Backend> ThinkerCache<B> {
             final_norm_last: dev.alloc_buffer(d * 2, Placement::Device)?,
             logits_last: dev.alloc_buffer(tc.vocab_size * 2, Placement::Device)?,
             argmax_out: dev.alloc_buffer(4, Placement::Host)?,
-            token_ids_buf: dev.alloc_buffer(s * 4, Placement::Device)?,
+            token_ids_buf: dev.device_buffer_from_slice(&vec![0u32; s])?,
         })
     }
 
