@@ -31,7 +31,7 @@ pub use mtp::{
 };
 pub use paged_kv::{
     EvictedPage, MIN_HOT_PAGES, PAGE_MASK, PAGE_SHIFT, PAGE_TOKENS, PageAllocOutcome, PageFault,
-    PageTable, PagedKvConfig, QsaKvMode, RemapOutcome,
+    PageTable, PagedKvConfig, Q4_GROUP_SIZE, QsaKvMode, RemapOutcome, q4_page_bytes,
 };
 pub use session::{BatchedSlotPrep, StreamSession, StreamStepOutcome, slot_sampling_views};
 pub use vocab::{ModelLoadOptions, VocabProjectionMap, build_zh_en_vocab_keep_ids};

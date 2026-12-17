@@ -20,6 +20,38 @@ pub const PAGE_MASK: u32 = PAGE_TOKENS - 1;
 /// active write tail) can always fit simultaneously when every token lies in a distinct page.
 pub const MIN_HOT_PAGES: u32 = 36;
 
+/// Quantization group size along `head_dim` for Group-32 affine Q4 KV pages (`D = 256 -> 8
+/// groups`).
+pub const Q4_GROUP_SIZE: u32 = 32;
+
+/// Returns the exact byte size of one physical [`PAGE_TOKENS`]-token Group-32 Q4 KV page
+/// (`[K_data, K_meta, V_data, V_meta]`), or `None` if `head_dim` is not a multiple of
+/// [`Q4_GROUP_SIZE`] or arithmetic overflows.
+///
+/// For Qwen4 (`hk = 2, head_dim = 256`): `2 * 2 * 64 * (128 + 32) = 40,960` bytes (`40 KiB`,
+/// exact 10 × 4 KiB NVMe sector alignment).
+#[must_use]
+pub const fn q4_page_bytes(hk: u32, head_dim: u32) -> Option<usize> {
+    if head_dim == 0 || !head_dim.is_multiple_of(Q4_GROUP_SIZE) {
+        return None;
+    }
+    let data_per_tok = (head_dim / 2) as usize;
+    let groups = (head_dim / Q4_GROUP_SIZE) as usize;
+    let Some(meta_per_tok) = groups.checked_mul(4) else {
+        return None;
+    };
+    let Some(bytes_per_tok) = data_per_tok.checked_add(meta_per_tok) else {
+        return None;
+    };
+    let Some(kv_heads) = (hk as usize).checked_mul(2) else {
+        return None;
+    };
+    let Some(per_tok_all) = kv_heads.checked_mul(bytes_per_tok) else {
+        return None;
+    };
+    per_tok_all.checked_mul(PAGE_TOKENS as usize)
+}
+
 /// Storage mode for QSA KV layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QsaKvMode {
@@ -29,6 +61,8 @@ pub enum QsaKvMode {
     ContiguousBf16,
     /// Paged BF16 GPU hot pool with page-table virtual->physical slot remapping (Phase 1).
     PagedBf16,
+    /// Paged Group-32 Q4 GPU hot pool (`40 KiB/page`) + INT8 split `block_keys` (Phase 2).
+    PagedQ4,
 }
 
 /// Configuration for a paged QSA KV cache.

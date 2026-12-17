@@ -12,7 +12,7 @@ use qwen4_rs_backend::{
 use crate::{
     config::TextConfig,
     error::{EngineError, Result},
-    paged_kv::{PageTable, PagedKvConfig, QsaKvMode},
+    paged_kv::{PageTable, PagedKvConfig, QsaKvMode, q4_page_bytes},
 };
 
 /// Maximum tokens written in a single paged QSA step (`4096 * 4 B = 16 KiB` per layer).
@@ -671,14 +671,40 @@ pub enum LayerCache<B: Backend> {
         /// Number of valid logical KV tokens currently stored.
         offset: u32,
     },
+    /// Paged Group-32 Q4 QSA KV hot pool (`40 KiB/page` for `HK=2, D=256`) + INT8 split
+    /// `IndexerCache` (`block_keys_i8` + `block_scales`) (`specs/qwen4-1m-paged-qsa-kv-design.md`,
+    /// Phase 2).
+    QsaPagedQ4 {
+        /// Contiguous Q4 physical page pool (`[hot_pages, page_bytes]`).
+        kv_pool: B::Buffer,
+        /// Exact byte size of one physical 64-token Q4 page (`40,960` for `HK=2, D=256`).
+        page_bytes: usize,
+        /// Sparse indexer trailing partial keys `[r, idx_head_dim]` (BF16).
+        pending_k: B::Buffer,
+        /// Sparse indexer INT8 compressed block keys `[max_blocks, idx_head_dim]` (`i8`).
+        block_keys_i8: B::Buffer,
+        /// Sparse indexer per-block symmetric scales `[max_blocks]` (`bf16`).
+        block_scales: B::Buffer,
+        /// Reusable host-visible write-slot buffer `[MAX_PAGED_WRITE_SLOTS]` (`u32`).
+        dst_slots_buf: B::Buffer,
+        /// Reusable host-visible logical->physical page map `[num_logical_pages]` (`i32`).
+        page_table_buf: B::Buffer,
+        /// Host-side page table, clock-LRU eviction, dirty tracking, and per-step pinning.
+        page_table: PageTable,
+        /// Number of valid logical KV tokens currently stored.
+        offset: u32,
+    },
 }
 
 impl<B: Backend> LayerCache<B> {
-    /// Returns the valid logical KV token count if this is a QSA layer (`Qsa` or `QsaPaged`).
+    /// Returns the valid logical KV token count if this is a QSA layer (`Qsa`, `QsaPaged`, or
+    /// `QsaPagedQ4`).
     #[must_use]
     pub const fn qsa_offset(&self) -> Option<u32> {
         match self {
-            Self::Qsa { offset, .. } | Self::QsaPaged { offset, .. } => Some(*offset),
+            Self::Qsa { offset, .. }
+            | Self::QsaPaged { offset, .. }
+            | Self::QsaPagedQ4 { offset, .. } => Some(*offset),
             Self::DeltaNet { .. } => None,
         }
     }
@@ -687,7 +713,9 @@ impl<B: Backend> LayerCache<B> {
     #[must_use]
     pub const fn qsa_offset_mut(&mut self) -> Option<&mut u32> {
         match self {
-            Self::Qsa { offset, .. } | Self::QsaPaged { offset, .. } => Some(offset),
+            Self::Qsa { offset, .. }
+            | Self::QsaPaged { offset, .. }
+            | Self::QsaPagedQ4 { offset, .. } => Some(offset),
             Self::DeltaNet { .. } => None,
         }
     }
@@ -768,8 +796,8 @@ impl<B: Backend> ModelCache<B> {
         })
     }
 
-    /// Allocates a single paged BF16 QSA layer cache slot (`specs/qwen4-1m-paged-qsa-kv-design.md`,
-    /// Phase 1).
+    /// Allocates a single paged QSA layer cache slot (`PagedBf16` or `PagedQ4`,
+    /// `specs/qwen4-1m-paged-qsa-kv-design.md`, Phases 1–2).
     ///
     /// # Errors
     ///
@@ -783,12 +811,6 @@ impl<B: Backend> ModelCache<B> {
             || EngineError::InvalidConfig("Paged QSA layer cache buffer size overflow".to_owned());
         let align256 = |n: usize| n.checked_add(255).map(|v| v & !255).ok_or_else(overflow);
         let page_table = PageTable::new(paged_cfg.max_ctx, paged_cfg.hot_pages)?;
-        let hot_tokens = page_table.hot_tokens() as usize;
-        let kv_bytes = (cfg.num_key_value_heads as usize)
-            .checked_mul(hot_tokens)
-            .and_then(|v| v.checked_mul(cfg.head_dim as usize))
-            .and_then(|v| v.checked_mul(2))
-            .ok_or_else(overflow)?;
         let r = cfg.indexer_compress_ratio.max(1);
         let idx_d = cfg.indexer_head_dim as usize;
         let max_blocks = ((paged_cfg.max_ctx / r) as usize)
@@ -798,22 +820,6 @@ impl<B: Backend> ModelCache<B> {
             .checked_mul(idx_d)
             .and_then(|v| v.checked_mul(2))
             .ok_or_else(overflow)?;
-        let block_keys_bytes = max_blocks
-            .checked_mul(idx_d)
-            .and_then(|v| v.checked_mul(2))
-            .ok_or_else(overflow)?;
-        let off_k = 0_usize;
-        let off_v = align256(kv_bytes)?;
-        let off_pk = off_v
-            .checked_add(align256(kv_bytes)?)
-            .ok_or_else(overflow)?;
-        let off_bk = off_pk
-            .checked_add(align256(pending_bytes)?)
-            .ok_or_else(overflow)?;
-        let total = off_bk
-            .checked_add(align256(block_keys_bytes)?)
-            .ok_or_else(overflow)?;
-        let arena = ctx.alloc_buffer(total, Placement::DeviceUntracked)?;
         let dst_slots_buf = ctx.alloc_zeroed_buffer(
             MAX_PAGED_WRITE_SLOTS.checked_mul(4).ok_or_else(overflow)?,
             Placement::Host,
@@ -824,16 +830,81 @@ impl<B: Backend> ModelCache<B> {
             .ok_or_else(overflow)?;
         let mut page_table_buf = ctx.alloc_buffer(pt_bytes, Placement::Host)?;
         page_table_buf.write_slice(page_table.logical_to_phys_slice())?;
-        Ok(LayerCache::QsaPaged {
-            k_pool: arena.slice_owned(off_k, kv_bytes)?,
-            v_pool: arena.slice_owned(off_v, kv_bytes)?,
-            pending_k: arena.slice_owned(off_pk, pending_bytes)?,
-            block_keys: arena.slice_owned(off_bk, block_keys_bytes)?,
-            dst_slots_buf,
-            page_table_buf,
-            page_table,
-            offset: 0,
-        })
+
+        match paged_cfg.mode {
+            QsaKvMode::PagedQ4 => {
+                if cfg.head_dim != 256 {
+                    return Err(EngineError::InvalidConfig(format!(
+                        "PagedQ4 QSA requires head_dim=256, got {}",
+                        cfg.head_dim
+                    )));
+                }
+                let page_bytes =
+                    q4_page_bytes(cfg.num_key_value_heads, cfg.head_dim).ok_or_else(overflow)?;
+                let pool_bytes = (paged_cfg.hot_pages as usize)
+                    .checked_mul(page_bytes)
+                    .ok_or_else(overflow)?;
+                let bk_i8_bytes = max_blocks.checked_mul(idx_d).ok_or_else(overflow)?;
+                let bk_scale_bytes = max_blocks.checked_mul(2).ok_or_else(overflow)?;
+
+                let off_pk = 0_usize;
+                let off_bk_i8 = align256(pending_bytes)?;
+                let off_bk_sc = off_bk_i8
+                    .checked_add(align256(bk_i8_bytes)?)
+                    .ok_or_else(overflow)?;
+                let idx_total = off_bk_sc
+                    .checked_add(align256(bk_scale_bytes)?)
+                    .ok_or_else(overflow)?;
+
+                let kv_pool = ctx.alloc_buffer(pool_bytes, Placement::DeviceUntracked)?;
+                let idx_arena = ctx.alloc_buffer(idx_total, Placement::DeviceUntracked)?;
+                Ok(LayerCache::QsaPagedQ4 {
+                    kv_pool,
+                    page_bytes,
+                    pending_k: idx_arena.slice_owned(off_pk, pending_bytes)?,
+                    block_keys_i8: idx_arena.slice_owned(off_bk_i8, bk_i8_bytes)?,
+                    block_scales: idx_arena.slice_owned(off_bk_sc, bk_scale_bytes)?,
+                    dst_slots_buf,
+                    page_table_buf,
+                    page_table,
+                    offset: 0,
+                })
+            }
+            QsaKvMode::PagedBf16 | QsaKvMode::ContiguousBf16 => {
+                let hot_tokens = page_table.hot_tokens() as usize;
+                let kv_bytes = (cfg.num_key_value_heads as usize)
+                    .checked_mul(hot_tokens)
+                    .and_then(|v| v.checked_mul(cfg.head_dim as usize))
+                    .and_then(|v| v.checked_mul(2))
+                    .ok_or_else(overflow)?;
+                let block_keys_bytes = max_blocks
+                    .checked_mul(idx_d)
+                    .and_then(|v| v.checked_mul(2))
+                    .ok_or_else(overflow)?;
+                let off_k = 0_usize;
+                let off_v = align256(kv_bytes)?;
+                let off_pk = off_v
+                    .checked_add(align256(kv_bytes)?)
+                    .ok_or_else(overflow)?;
+                let off_bk = off_pk
+                    .checked_add(align256(pending_bytes)?)
+                    .ok_or_else(overflow)?;
+                let total = off_bk
+                    .checked_add(align256(block_keys_bytes)?)
+                    .ok_or_else(overflow)?;
+                let arena = ctx.alloc_buffer(total, Placement::DeviceUntracked)?;
+                Ok(LayerCache::QsaPaged {
+                    k_pool: arena.slice_owned(off_k, kv_bytes)?,
+                    v_pool: arena.slice_owned(off_v, kv_bytes)?,
+                    pending_k: arena.slice_owned(off_pk, pending_bytes)?,
+                    block_keys: arena.slice_owned(off_bk, block_keys_bytes)?,
+                    dst_slots_buf,
+                    page_table_buf,
+                    page_table,
+                    offset: 0,
+                })
+            }
+        }
     }
 
     /// Allocates a fresh zero-initialized 40-layer GPU cache with paged BF16 QSA layers.
@@ -1096,6 +1167,9 @@ impl<B: Backend> ModelCache<B> {
                 }
                 LayerCache::QsaPaged {
                     page_table, offset, ..
+                }
+                | LayerCache::QsaPagedQ4 {
+                    page_table, offset, ..
                 } => {
                     *offset = 0;
                     page_table.reset();
@@ -1106,9 +1180,14 @@ impl<B: Backend> ModelCache<B> {
             Some(LayerCache::Qsa { offset, .. }) => {
                 *offset = 0;
             }
-            Some(LayerCache::QsaPaged {
-                page_table, offset, ..
-            }) => {
+            Some(
+                LayerCache::QsaPaged {
+                    page_table, offset, ..
+                }
+                | LayerCache::QsaPagedQ4 {
+                    page_table, offset, ..
+                },
+            ) => {
                 *offset = 0;
                 page_table.reset();
             }
@@ -1168,6 +1247,12 @@ impl<B: Backend> ModelCache<B> {
                     page_table,
                     offset,
                     ..
+                }
+                | LayerCache::QsaPagedQ4 {
+                    pending_k,
+                    page_table,
+                    offset,
+                    ..
                 } => {
                     *offset = 0;
                     page_table.reset();
@@ -1182,12 +1267,20 @@ impl<B: Backend> ModelCache<B> {
                 *offset = 0;
                 ctx.zero_buffer(pending_k)?;
             }
-            Some(LayerCache::QsaPaged {
-                pending_k,
-                page_table,
-                offset,
-                ..
-            }) => {
+            Some(
+                LayerCache::QsaPaged {
+                    pending_k,
+                    page_table,
+                    offset,
+                    ..
+                }
+                | LayerCache::QsaPagedQ4 {
+                    pending_k,
+                    page_table,
+                    offset,
+                    ..
+                },
+            ) => {
                 *offset = 0;
                 page_table.reset();
                 ctx.zero_buffer(pending_k)?;
@@ -1353,6 +1446,59 @@ impl<B: Backend> ModelCache<B> {
                         old_keepalive.push(std::mem::replace(page_table_buf, new_pt_buf));
                     }
                 }
+                LayerCache::QsaPagedQ4 {
+                    block_keys_i8,
+                    block_scales,
+                    page_table_buf,
+                    page_table,
+                    offset,
+                    ..
+                } => {
+                    let cur_off = *offset;
+                    let bk_i8_bytes = (new_max_blocks as usize)
+                        .checked_mul(idx_d as usize)
+                        .ok_or_else(overflow)?;
+                    let bk_sc_bytes = (new_max_blocks as usize)
+                        .checked_mul(2)
+                        .ok_or_else(overflow)?;
+                    let new_bk_i8 = ctx.alloc_buffer(bk_i8_bytes, Placement::DeviceUntracked)?;
+                    let new_bk_sc = ctx.alloc_buffer(bk_sc_bytes, Placement::DeviceUntracked)?;
+                    if cur_off > 0 {
+                        let cur_blocks = cur_off / r;
+                        if cur_blocks > 0 {
+                            let copy_i8_bf16 =
+                                cur_blocks.checked_mul(idx_d / 2).ok_or_else(overflow)?;
+                            pipes.copy_bf16_slice(
+                                b,
+                                block_keys_i8.view(),
+                                new_bk_i8.view(),
+                                0,
+                                0,
+                                copy_i8_bf16,
+                            )?;
+                            pipes.copy_bf16_slice(
+                                b,
+                                block_scales.view(),
+                                new_bk_sc.view(),
+                                0,
+                                0,
+                                cur_blocks,
+                            )?;
+                        }
+                    }
+                    old_keepalive.push(std::mem::replace(block_keys_i8, new_bk_i8));
+                    old_keepalive.push(std::mem::replace(block_scales, new_bk_sc));
+                    page_table.grow_max_ctx(new_max);
+                    let pt_bytes = (page_table.num_logical_pages() as usize)
+                        .max(1)
+                        .checked_mul(4)
+                        .ok_or_else(overflow)?;
+                    if pt_bytes > page_table_buf.len_bytes() {
+                        let mut new_pt_buf = ctx.alloc_buffer(pt_bytes, Placement::Host)?;
+                        new_pt_buf.write_slice(page_table.logical_to_phys_slice())?;
+                        old_keepalive.push(std::mem::replace(page_table_buf, new_pt_buf));
+                    }
+                }
                 LayerCache::DeltaNet { .. } => {}
             }
             Ok(())
@@ -1389,6 +1535,12 @@ impl<B: Backend> ModelCache<B> {
                 self.max_ctx.max(page_table.max_ctx()),
                 page_table.hot_pages(),
                 QsaKvMode::PagedBf16,
+            )
+            .ok(),
+            LayerCache::QsaPagedQ4 { page_table, .. } => PagedKvConfig::new(
+                self.max_ctx.max(page_table.max_ctx()),
+                page_table.hot_pages(),
+                QsaKvMode::PagedQ4,
             )
             .ok(),
             _ => None,
@@ -1551,6 +1703,56 @@ impl<B: Backend> ModelCache<B> {
                     dpt_buf.write_slice(dpt.logical_to_phys_slice())?;
                     *doff = *so;
                 }
+                (
+                    LayerCache::QsaPagedQ4 {
+                        kv_pool: skv,
+                        pending_k: spk,
+                        block_keys_i8: sbk_i8,
+                        block_scales: sbk_sc,
+                        page_table: spt,
+                        offset: so,
+                        ..
+                    },
+                    LayerCache::QsaPagedQ4 {
+                        kv_pool: dkv,
+                        pending_k: dpk,
+                        block_keys_i8: dbk_i8,
+                        block_scales: dbk_sc,
+                        page_table_buf: dpt_buf,
+                        page_table: dpt,
+                        offset: doff,
+                        ..
+                    },
+                ) => {
+                    copy_buf(&mut batch, skv, dkv)?;
+                    copy_buf(&mut batch, spk, dpk)?;
+                    let cur_blocks = *so / r;
+                    if cur_blocks > 0 {
+                        let copy_blocks = cur_blocks
+                            .next_multiple_of(4)
+                            .min(spt.max_ctx() / r)
+                            .min(dpt.max_ctx() / r);
+                        pipes.copy_bf16_slice(
+                            &mut batch,
+                            sbk_i8.view(),
+                            dbk_i8.view(),
+                            0,
+                            0,
+                            copy_blocks * (idx_d / 2),
+                        )?;
+                        pipes.copy_bf16_slice(
+                            &mut batch,
+                            sbk_sc.view(),
+                            dbk_sc.view(),
+                            0,
+                            0,
+                            copy_blocks,
+                        )?;
+                    }
+                    *dpt = spt.clone();
+                    dpt_buf.write_slice(dpt.logical_to_phys_slice())?;
+                    *doff = *so;
+                }
                 _ => {}
             }
         }
@@ -1636,6 +1838,20 @@ impl<B: Backend> ModelCache<B> {
                         + dst_slots_buf.len_bytes()
                         + page_table_buf.len_bytes();
                 }
+                LayerCache::QsaPagedQ4 {
+                    kv_pool,
+                    block_keys_i8,
+                    block_scales,
+                    dst_slots_buf,
+                    page_table_buf,
+                    ..
+                } => {
+                    total += kv_pool.len_bytes()
+                        + block_keys_i8.len_bytes()
+                        + block_scales.len_bytes()
+                        + dst_slots_buf.len_bytes()
+                        + page_table_buf.len_bytes();
+                }
             }
         }
         total
@@ -1681,5 +1897,34 @@ mod tests {
         assert!(GdnStateDtype::Int8PerRow.is_compact());
         assert!(GdnStateDtype::Fp16.is_compact());
         assert!(!GdnStateDtype::Fp32.is_compact());
+    }
+
+    #[test]
+    fn test_should_keep_1m_q4_paged_memory_budget_under_1_gib() {
+        use crate::paged_kv::{PAGE_TOKENS, q4_page_bytes};
+        // Qwen4-35B-A3B exact dimensions:
+        // 30 GDN layers + 10 QSA layers (HK=2, D=256, r=4, idx_d=128), max_ctx = 1,048,576,
+        // hot_pages = 256 (16,384 hot tokens per QSA layer).
+        let max_ctx: usize = 1_048_576;
+        let hot_pages: usize = 256;
+        let gdn_layers: usize = 30;
+        let qsa_layers: usize = 10;
+
+        let page_bytes = q4_page_bytes(2, 256).expect("valid page bytes");
+        assert_eq!(page_bytes, 40_960);
+        assert_eq!(page_bytes % 4096, 0);
+
+        let gdn_bytes = gdn_layers
+            * (GdnStateDtype::Fp16.state_bytes(32, 128, 128).expect("gdn") + 2 * 3 * 8192 * 2);
+        let q4_pool_bytes = qsa_layers * hot_pages * page_bytes;
+        let max_blocks = max_ctx / 4 + 2;
+        let idx_q8_bytes = qsa_layers * max_blocks * (128 + 2);
+        let page_table_bytes = qsa_layers * (max_ctx / PAGE_TOKENS as usize) * 4;
+        let total_cache_bytes = gdn_bytes + q4_pool_bytes + idx_q8_bytes + page_table_bytes;
+        // Must stay comfortably below 1 GiB (1,073,741,824 B), leaving > 500 MiB for scratch/MTP.
+        assert!(
+            total_cache_bytes < 550 * 1024 * 1024,
+            "1M Q4 paged cache bytes {total_cache_bytes} exceeded 550 MiB target"
+        );
     }
 }

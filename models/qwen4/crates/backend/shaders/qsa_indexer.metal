@@ -457,3 +457,160 @@ kernel void qsa_indexer_update_blocks_batched_native(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 5. INT8 Split Block Keys (`specs/qwen4-1m-paged-qsa-kv-design.md`, Phase 2)
+//    Halves 1M-context indexer memory from 640 MiB (BF16) -> 325 MiB (INT8 + BF16 scale)
+//    and doubles block-scoring memory bandwidth.
+//      - `block_keys_i8`:     [max_blocks, head_dim]  (int8_t, 128 B / block)
+//      - `block_scales_bf16`: [max_blocks]            (bfloat,   2 B / block)
+// ---------------------------------------------------------------------------
+
+kernel void qsa_indexer_update_blocks_q8_native(
+    const device bfloat* proj_all [[buffer(0)]],
+    const device bfloat* k_norm_w [[buffer(1)]],
+    device bfloat* pending_k [[buffer(2)]],        // [r, head_dim]
+    device int8_t* block_keys_i8 [[buffer(3)]],    // [max_blocks, head_dim]
+    device bfloat* block_scales [[buffer(4)]],     // [max_blocks]
+    constant IndexerParams& p [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint prev_blocks = p.prev_offset / p.r;
+    uint new_blocks = p.n_blocks - prev_blocks;
+    uint k_col_off = p.idx_off + p.n_heads * p.head_dim;
+    uint elems = p.head_dim >> 5; // 4 for head_dim=128
+
+    uint b_rel = gid.y;
+    if (b_rel < new_blocks) {
+        uint block_idx = prev_blocks + b_rel;
+        uint first_tok = block_idx * p.r;
+        float pooled[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float inv_r = 1.0f / float(p.r);
+
+        for (uint j = 0u; j < p.r; ++j) {
+            uint global_t = first_tok + j;
+            const device bfloat* src_ptr;
+            if (global_t < p.prev_offset) {
+                uint pend_slot = global_t - prev_blocks * p.r;
+                src_ptr = pending_k + size_t(pend_slot) * size_t(p.head_dim);
+            } else {
+                uint local_s = global_t - p.prev_offset;
+                src_ptr = proj_all + size_t(local_s) * size_t(p.in_stride) + k_col_off;
+            }
+            for (uint i = 0u; i < elems; ++i) {
+                pooled[i] += float(src_ptr[lane + i * 32u]) * inv_r;
+            }
+        }
+
+        float sq = 0.0f;
+        for (uint i = 0u; i < elems; ++i) {
+            sq = fma(pooled[i], pooled[i], sq);
+        }
+        float inv_rms = rsqrt(simd_sum(sq) / float(p.head_dim) + p.eps);
+
+        float n0 = pooled[0] * inv_rms * float(k_norm_w[lane]);
+        float n1 = pooled[1] * inv_rms * float(k_norm_w[lane + 32u]);
+        float n2 = pooled[2] * inv_rms * float(k_norm_w[lane + 64u]);
+        float n3 = pooled[3] * inv_rms * float(k_norm_w[lane + 96u]);
+
+        float pos = float(block_idx) * float(p.r);
+        float angle = pos * exp2(float(lane) * p.log_theta_inv);
+        float cv;
+        float sv = sincos(angle, cv);
+        float y0 = n0 * cv - n1 * sv;
+        float y1 = n0 * sv + n1 * cv;
+        float y2 = n2;
+        float y3 = n3;
+
+        float lmax = max(max(abs(y0), abs(y1)), max(abs(y2), abs(y3)));
+        float amax = simd_max(lmax);
+        float scale = amax * (1.0f / 127.0f);
+        float inv_scale = (amax > 1e-8f) ? (127.0f / amax) : 0.0f;
+
+        device int8_t* dst_i8 = block_keys_i8 + size_t(block_idx) * size_t(p.head_dim);
+        dst_i8[lane]        = int8_t(clamp(rint(y0 * inv_scale), -127.0f, 127.0f));
+        dst_i8[lane + 32u]  = int8_t(clamp(rint(y1 * inv_scale), -127.0f, 127.0f));
+        dst_i8[lane + 64u]  = int8_t(clamp(rint(y2 * inv_scale), -127.0f, 127.0f));
+        dst_i8[lane + 96u]  = int8_t(clamp(rint(y3 * inv_scale), -127.0f, 127.0f));
+        if (lane == 0u) {
+            block_scales[block_idx] = bfloat(scale);
+        }
+    }
+
+    if (b_rel == 0u) {
+        uint new_offset = p.prev_offset + p.S;
+        uint tail_start = p.n_blocks * p.r;
+        uint tail_len = new_offset - tail_start;
+        for (uint j = 0u; j < tail_len; ++j) {
+            uint global_t = tail_start + j;
+            if (global_t >= p.prev_offset) {
+                uint local_s = global_t - p.prev_offset;
+                const device bfloat* src_ptr =
+                    proj_all + size_t(local_s) * size_t(p.in_stride) + k_col_off;
+                device bfloat* dst_p = pending_k + size_t(j) * size_t(p.head_dim);
+                for (uint i = 0u; i < elems; ++i) {
+                    dst_p[lane + i * 32u] = src_ptr[lane + i * 32u];
+                }
+            }
+        }
+    }
+}
+
+kernel void qsa_indexer_score_blocks_q8_native(
+    const device bfloat* q_idx [[buffer(0)]],         // [S, n_heads, head_dim]
+    const device int8_t* block_keys_i8 [[buffer(1)]], // [max_blocks, head_dim]
+    const device bfloat* block_scales [[buffer(2)]],  // [max_blocks]
+    device float* block_scores [[buffer(3)]],         // [S, n_blocks]
+    constant IndexerParams& p [[buffer(4)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    constexpr uint BLOCKS_PER_SG = 16u;
+    uint b_start = gid.y * BLOCKS_PER_SG;
+    uint s = gid.z;
+    if (b_start >= p.n_blocks || s >= p.S) {
+        return;
+    }
+    uint b_end = min(b_start + BLOCKS_PER_SG, p.n_blocks);
+
+    uint q_pos = p.prev_offset + s;
+    uint n_complete = (q_pos + 1u) / p.r;
+    device float* score_row = block_scores + size_t(s) * size_t(p.n_blocks);
+
+    if (b_start >= n_complete) {
+        if (lane == 0u) {
+            for (uint b = b_start; b < b_end; ++b) {
+                score_row[b] = -INFINITY;
+            }
+        }
+        return;
+    }
+
+    const device bfloat* q_base =
+        q_idx + size_t(s) * size_t(p.n_heads) * size_t(p.head_dim);
+    float4 q0 = float4(reinterpret_cast<const device bfloat4*>(q_base)[lane]);
+    float4 q1 = float4(reinterpret_cast<const device bfloat4*>(q_base + size_t(p.head_dim))[lane]);
+    float4 q2 = float4(reinterpret_cast<const device bfloat4*>(q_base + size_t(2u * p.head_dim))[lane]);
+    float4 q3 = float4(reinterpret_cast<const device bfloat4*>(q_base + size_t(3u * p.head_dim))[lane]);
+
+    uint valid_end = min(b_end, n_complete);
+    for (uint b = b_start; b < valid_end; ++b) {
+        const device char4* kb4 =
+            reinterpret_cast<const device char4*>(block_keys_i8 + size_t(b) * size_t(p.head_dim));
+        float4 kv = float4(kb4[lane]);
+        float d0 = simd_sum(fma(q0.x, kv.x, fma(q0.y, kv.y, fma(q0.z, kv.z, q0.w * kv.w))));
+        float d1 = simd_sum(fma(q1.x, kv.x, fma(q1.y, kv.y, fma(q1.z, kv.z, q1.w * kv.w))));
+        float d2 = simd_sum(fma(q2.x, kv.x, fma(q2.y, kv.y, fma(q2.z, kv.z, q2.w * kv.w))));
+        float d3 = simd_sum(fma(q3.x, kv.x, fma(q3.y, kv.y, fma(q3.z, kv.z, q3.w * kv.w))));
+        if (lane == 0u) {
+            float sc = float(block_scales[b]);
+            score_row[b] = (max(d0, 0.0f) + max(d1, 0.0f) + max(d2, 0.0f) + max(d3, 0.0f)) * sc;
+        }
+    }
+    if (lane == 0u) {
+        for (uint b = valid_end; b < b_end; ++b) {
+            score_row[b] = -INFINITY;
+        }
+    }
+}
