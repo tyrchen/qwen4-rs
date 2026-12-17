@@ -1222,3 +1222,182 @@ Q4_KERNEL qsa_indexed_sdpa_prefill_gqa8_q4_native(Q4_GRID_PARAM, const bfloat* _
     out_p[6] = bfloat((o6 * inv_l) / (1.0f + expf(-float(gp[6]))));
     out_p[7] = bfloat((o7 * inv_l) / (1.0f + expf(-float(gp[7]))));
 }
+
+struct QsaQ4AccumParams {
+    qsa_ops_detail::QsaParams base;
+    uint sel_k;
+    uint pass_flags;
+};
+
+// 9d. Multi-pass online-softmax Group-32 Q4 indexed SDPA accumulator (handles arbitrary spill ratios).
+Q4_KERNEL qsa_indexed_sdpa_q4_accum_native(Q4_GRID_PARAM, const bfloat* __restrict__ q_in,
+                                           const uint* __restrict__ kv_pool_q4,
+                                           const bfloat* __restrict__ proj_all,
+                                           const int* __restrict__ tok_indices,
+                                           float* __restrict__ accum,
+                                           bfloat* __restrict__ out,
+                                           const QsaQ4AccumParams sp) {
+    using namespace qsa_ops_detail;
+    using namespace qsa_q4_detail;
+    constexpr uint NSG = 8u;
+    (void)q4_threads_per_grid;
+
+    const QsaParams& p = sp.base;
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint hq = tgid.y;
+    const uint s = tgid.z;
+    if (hq >= p.HQ || s >= p.S || p.D != 256u) {
+        return;
+    }
+
+    const uint lane = thread_index_in_simdgroup();
+    const uint sg_id = simdgroup_index_in_threadgroup();
+    const uint hk = hq / (p.HQ / p.HK);
+    const uint d_off = lane * 8u;
+    const uint g_idx = lane >> 2u;
+
+    const bfloat* qp = q_in + (usize(s) * usize(p.HQ) + usize(hq)) * 256u + d_off;
+    float qv0 = float(qp[0]) * p.scale, qv1 = float(qp[1]) * p.scale;
+    float qv2 = float(qp[2]) * p.scale, qv3 = float(qp[3]) * p.scale;
+    float qv4 = float(qp[4]) * p.scale, qv5 = float(qp[5]) * p.scale;
+    float qv6 = float(qp[6]) * p.scale, qv7 = float(qp[7]) * p.scale;
+    const float q_sum = (qv0 + qv1) + (qv2 + qv3) + (qv4 + qv5) + (qv6 + qv7);
+
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    const usize hk_toks = usize(p.HK) * 64u;
+    const usize k_data_words = hk_toks * 32u;
+    const usize k_meta_words = hk_toks * 8u;
+    const usize v_data_rel = k_data_words + k_meta_words;
+    const usize v_meta_rel = 2u * k_data_words + k_meta_words;
+    const usize page_words = 2u * (k_data_words + k_meta_words);
+
+    const int* idx_row = tok_indices + usize(s) * usize(sp.sel_k);
+    for (uint j = sg_id; j < sp.sel_k; j += NSG) {
+        const int t = idx_row[j];
+        if (t < 0) {
+            continue;
+        }
+        const uint phys_page = static_cast<uint>(t) >> 6u;
+        const uint tok_in_page = static_cast<uint>(t) & 63u;
+        const usize page_base = usize(phys_page) * page_words;
+        const usize slot_idx = usize(hk) * 64u + usize(tok_in_page);
+
+        const uint kw = kv_pool_q4[page_base + slot_idx * 32u + usize(lane)];
+        const uint km = kv_pool_q4[page_base + k_data_words + slot_idx * 8u + usize(g_idx)];
+        float k_sc, k_zr;
+        unpack_bf16_pair(km, k_sc, k_zr);
+
+        const float kd = fmaf(qv0, float(kw & 0xFu),
+                         fmaf(qv1, float((kw >> 4u) & 0xFu),
+                         fmaf(qv2, float((kw >> 8u) & 0xFu),
+                         fmaf(qv3, float((kw >> 12u) & 0xFu),
+                         fmaf(qv4, float((kw >> 16u) & 0xFu),
+                         fmaf(qv5, float((kw >> 20u) & 0xFu),
+                         fmaf(qv6, float((kw >> 24u) & 0xFu),
+                              qv7 * float((kw >> 28u) & 0xFu))))))));
+        const float score = simd_sum(fmaf(k_sc, kd, k_zr * q_sum));
+
+        const float new_m = fmaxf(m_max, score);
+        const float alpha = (l_sum > 0.0f) ? expf(m_max - new_m) : 0.0f;
+        const float w = expf(score - new_m);
+        l_sum = fmaf(l_sum, alpha, w);
+        m_max = new_m;
+
+        const uint vw = kv_pool_q4[page_base + v_data_rel + slot_idx * 32u + usize(lane)];
+        const uint vm = kv_pool_q4[page_base + v_meta_rel + slot_idx * 8u + usize(g_idx)];
+        float v_sc, v_zr;
+        unpack_bf16_pair(vm, v_sc, v_zr);
+        const float w_sc = w * v_sc;
+        const float w_zr = w * v_zr;
+
+        o0 = fmaf(o0, alpha, fmaf(w_sc, float(vw & 0xFu), w_zr));
+        o1 = fmaf(o1, alpha, fmaf(w_sc, float((vw >> 4u) & 0xFu), w_zr));
+        o2 = fmaf(o2, alpha, fmaf(w_sc, float((vw >> 8u) & 0xFu), w_zr));
+        o3 = fmaf(o3, alpha, fmaf(w_sc, float((vw >> 12u) & 0xFu), w_zr));
+        o4 = fmaf(o4, alpha, fmaf(w_sc, float((vw >> 16u) & 0xFu), w_zr));
+        o5 = fmaf(o5, alpha, fmaf(w_sc, float((vw >> 20u) & 0xFu), w_zr));
+        o6 = fmaf(o6, alpha, fmaf(w_sc, float((vw >> 24u) & 0xFu), w_zr));
+        o7 = fmaf(o7, alpha, fmaf(w_sc, float((vw >> 28u) & 0xFu), w_zr));
+    }
+
+    __shared__ float tg_m[NSG];
+    __shared__ float tg_l[NSG];
+    __shared__ float tg_o[NSG][256];
+
+    if (lane == 0u) {
+        tg_m[sg_id] = m_max;
+        tg_l[sg_id] = l_sum;
+    }
+    tg_o[sg_id][d_off + 0u] = o0; tg_o[sg_id][d_off + 1u] = o1;
+    tg_o[sg_id][d_off + 2u] = o2; tg_o[sg_id][d_off + 3u] = o3;
+    tg_o[sg_id][d_off + 4u] = o4; tg_o[sg_id][d_off + 5u] = o5;
+    tg_o[sg_id][d_off + 6u] = o6; tg_o[sg_id][d_off + 7u] = o7;
+    __syncthreads();
+
+    if (sg_id == 0u) {
+        float g_max = -INFINITY;
+#pragma unroll
+        for (uint k = 0u; k < NSG; ++k) {
+            if (tg_l[k] > 0.0f) {
+                g_max = fmaxf(g_max, tg_m[k]);
+            }
+        }
+        float g_l = 0.0f;
+        float scales[NSG];
+#pragma unroll
+        for (uint k = 0u; k < NSG; ++k) {
+            const float sc = (tg_l[k] > 0.0f) ? expf(tg_m[k] - g_max) : 0.0f;
+            scales[k] = sc;
+            g_l = fmaf(tg_l[k], sc, g_l);
+        }
+
+        float* acc_row = accum + (usize(s) * usize(p.HQ) + usize(hq)) * 258u;
+        const bool is_first = (sp.pass_flags & 1u) != 0u;
+        const bool is_last = (sp.pass_flags & 2u) != 0u;
+
+        const float prev_m = is_first ? -INFINITY : acc_row[256];
+        const float prev_l = is_first ? 0.0f : acc_row[257];
+        const float comb_m = fmaxf(prev_m, g_max);
+        const float a_prev = (prev_l > 0.0f) ? expf(prev_m - comb_m) : 0.0f;
+        const float a_cur = (g_l > 0.0f) ? expf(g_max - comb_m) : 0.0f;
+        const float comb_l = fmaf(prev_l, a_prev, g_l * a_cur);
+
+        if (is_last) {
+            const float inv_l = (comb_l > 0.0f) ? (1.0f / comb_l) : 0.0f;
+            const bfloat* gate_ptr =
+                proj_all + usize(s) * usize(p.in_stride) + usize(hq) * 512u + 256u + d_off;
+            bfloat* out_ptr = out + (usize(s) * usize(p.HQ) + usize(hq)) * 256u + d_off;
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                float cur_o = 0.0f;
+#pragma unroll
+                for (uint k = 0u; k < NSG; ++k) {
+                    cur_o = fmaf(tg_o[k][d_off + i], scales[k], cur_o);
+                }
+                const float prev_o = is_first ? 0.0f : acc_row[d_off + i];
+                const float comb_o = fmaf(prev_o, a_prev, cur_o * a_cur);
+                const float sig = 1.0f / (1.0f + expf(-float(gate_ptr[i])));
+                out_ptr[i] = bfloat(comb_o * inv_l * sig);
+            }
+        } else {
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                float cur_o = 0.0f;
+#pragma unroll
+                for (uint k = 0u; k < NSG; ++k) {
+                    cur_o = fmaf(tg_o[k][d_off + i], scales[k], cur_o);
+                }
+                const float prev_o = is_first ? 0.0f : acc_row[d_off + i];
+                acc_row[d_off + i] = fmaf(prev_o, a_prev, cur_o * a_cur);
+            }
+            if (lane == 0u) {
+                acc_row[256] = comb_m;
+                acc_row[257] = comb_l;
+            }
+        }
+    }
+}

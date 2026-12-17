@@ -49,6 +49,9 @@ pub struct ModelServeOptions {
     pub tokenizer: Option<PathBuf>,
     pub qwen4_model_id: String,
     pub dense_bits: Option<String>,
+    pub qwen4_paged_kv: bool,
+    pub qwen4_kv_hot_tokens: Option<u32>,
+    pub qwen4_kv_spill_dir: Option<PathBuf>,
     pub asr_model_dir: Option<PathBuf>,
     pub asr_model_id: String,
     pub tts_model: Option<String>,
@@ -89,6 +92,9 @@ pub async fn build_default_registry(
             config_path: opts.config,
             model_id: opts.qwen4_model_id,
             dense_bits: opts.dense_bits,
+            qwen4_paged_kv: opts.qwen4_paged_kv,
+            qwen4_kv_hot_tokens: opts.qwen4_kv_hot_tokens,
+            qwen4_kv_spill_dir: opts.qwen4_kv_spill_dir,
             resolved,
         }));
     }
@@ -192,6 +198,9 @@ struct Qwen4Plugin {
     config_path: Option<PathBuf>,
     model_id: String,
     dense_bits: Option<String>,
+    qwen4_paged_kv: bool,
+    qwen4_kv_hot_tokens: Option<u32>,
+    qwen4_kv_spill_dir: Option<PathBuf>,
     resolved: Option<(PathBuf, PathBuf, Option<PathBuf>)>,
 }
 
@@ -221,6 +230,15 @@ impl CapabilityPlugin for Qwen4Plugin {
                 .parse()
                 .map_err(|err| format!("invalid --dense-bits `{raw_bits}`: {err}"))?;
             server_cfg.dense_bits = parsed;
+        }
+        if self.qwen4_paged_kv {
+            server_cfg.qwen4_paged_kv = true;
+        }
+        if let Some(hot_tokens) = self.qwen4_kv_hot_tokens {
+            server_cfg.qwen4_kv_hot_tokens = hot_tokens;
+        }
+        if let Some(ref spill_dir) = self.qwen4_kv_spill_dir {
+            server_cfg.qwen4_kv_spill_dir = Some(spill_dir.clone());
         }
 
         let tokenizer = qwen4_rs_tokenizer::Qwen4Tokenizer::from_files(

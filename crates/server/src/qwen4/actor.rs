@@ -997,6 +997,13 @@ fn run_gpu_thread(
         ple_resident: cfg.ple_resident,
         tokenizer_path: cfg.tokenizer_path.clone(),
         include_mtp: cfg.mtp_enabled,
+        paged_kv_mode: if cfg.qwen4_paged_kv {
+            qwen4_rs_engine::QsaKvMode::PagedQ4Nvme
+        } else {
+            qwen4_rs_engine::QsaKvMode::ContiguousBf16
+        },
+        paged_kv_hot_tokens: cfg.qwen4_kv_hot_tokens,
+        paged_kv_spill_dir: cfg.qwen4_kv_spill_dir.clone(),
         ..ModelLoadOptions::default()
     };
     let model = match shared_backend {

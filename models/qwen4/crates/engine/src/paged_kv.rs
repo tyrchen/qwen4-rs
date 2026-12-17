@@ -7,6 +7,8 @@
 //! clock-LRU eviction while keeping active step pages pinned.
 #![forbid(unsafe_code)]
 
+use std::path::PathBuf;
+
 use crate::error::{EngineError, Result};
 
 /// Number of consecutive tokens stored per logical QSA KV page (`64` = `16 * r` for `r = 4`).
@@ -63,17 +65,26 @@ pub enum QsaKvMode {
     PagedBf16,
     /// Paged Group-32 Q4 GPU hot pool (`40 KiB/page`) + INT8 split `block_keys` (Phase 2).
     PagedQ4,
+    /// Paged Group-32 Q4 GPU hot pool + INT8 split `block_keys` + on-demand NVMe cold page store
+    /// (`< 1 GiB` RAM/VRAM at 1M tokens, Phase 3).
+    PagedQ4Nvme,
 }
 
 /// Configuration for a paged QSA KV cache.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PagedKvConfig {
     /// Maximum logical context length in tokens (up to `1_048_576`).
     pub max_ctx: u32,
     /// Number of physical [`PAGE_TOKENS`]-token pages resident in the GPU hot pool.
     pub hot_pages: u32,
-    /// Storage mode (`PagedBf16`, etc.).
+    /// Storage mode (`PagedBf16`, `PagedQ4`, `PagedQ4Nvme`).
     pub mode: QsaKvMode,
+    /// Optional spill directory for [`QsaKvMode::PagedQ4Nvme`] (defaults to
+    /// [`crate::nvme_store::default_spill_dir`] when `None`).
+    pub spill_dir: Option<PathBuf>,
+    /// Maximum cold spill file size in bytes (defaults to
+    /// [`crate::nvme_store::DEFAULT_MAX_SPILL_BYTES`]).
+    pub max_spill_bytes: u64,
 }
 
 impl PagedKvConfig {
@@ -97,7 +108,23 @@ impl PagedKvConfig {
             max_ctx,
             hot_pages,
             mode,
+            spill_dir: None,
+            max_spill_bytes: crate::nvme_store::DEFAULT_MAX_SPILL_BYTES,
         })
+    }
+
+    /// Sets an explicit NVMe spill directory for [`QsaKvMode::PagedQ4Nvme`].
+    #[must_use]
+    pub fn with_spill_dir(mut self, dir: PathBuf) -> Self {
+        self.spill_dir = Some(dir);
+        self
+    }
+
+    /// Sets the maximum NVMe spill file capacity in bytes.
+    #[must_use]
+    pub const fn with_max_spill_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_spill_bytes = max_bytes;
+        self
     }
 
     /// Number of logical pages required to cover `max_ctx`.
@@ -172,6 +199,7 @@ pub struct PageTable {
     dirty: Vec<bool>,
     pinned: Vec<bool>,
     clock: u64,
+    has_spilled: bool,
 }
 
 impl PageTable {
@@ -198,6 +226,7 @@ impl PageTable {
             dirty: vec![false; hp],
             pinned: vec![false; hp],
             clock: 0,
+            has_spilled: false,
         })
     }
 
@@ -259,6 +288,30 @@ impl PageTable {
         }
     }
 
+    /// Returns `true` if at least one logical page has been evicted to the cold store since the
+    /// last [`Self::reset`]. While `false`, every written token is guaranteed resident in the GPU
+    /// hot pool and QSA runs in a single zero-sync GPU command list.
+    #[must_use]
+    pub const fn has_spilled(&self) -> bool {
+        self.has_spilled
+    }
+
+    /// Lists all currently resident dirty `(logical_page, phys_page)` pairs.
+    #[must_use]
+    pub fn dirty_resident_pages(&self) -> Vec<(u32, u32)> {
+        self.phys_to_logical
+            .iter()
+            .enumerate()
+            .filter_map(|(pp, &lp)| {
+                if lp >= 0 && self.dirty[pp] {
+                    Some((lp as u32, pp as u32))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     /// Resets all page mappings, dirty bits, and pins without reallocating host vectors.
     pub fn reset(&mut self) {
         self.logical_to_phys.fill(-1);
@@ -267,6 +320,7 @@ impl PageTable {
         self.dirty.fill(false);
         self.pinned.fill(false);
         self.clock = 0;
+        self.has_spilled = false;
     }
 
     /// Grows `max_ctx` (and `logical_to_phys`) without disturbing existing physical hot-pool
@@ -341,6 +395,7 @@ impl PageTable {
         let old_lp = self.phys_to_logical[victim_pp] as u32;
         let was_dirty = self.dirty[victim_pp];
         self.logical_to_phys[old_lp as usize] = -1;
+        self.has_spilled = true;
 
         self.logical_to_phys[lp_idx] = victim_pp as i32;
         self.phys_to_logical[victim_pp] = logical_page as i32;
@@ -445,6 +500,49 @@ impl PageTable {
         }
         Ok(RemapOutcome { faulted, evicted })
     }
+}
+
+/// Partitions `logical_indices` into the minimum number of sub-passes such that each pass touches
+/// at most `max_pages_per_pass` distinct logical pages (masking out-of-partition entries to `-1`).
+///
+/// When all referenced pages already fit in `max_pages_per_pass` (the common case), returns a
+/// single pass equal to `logical_indices`.
+#[must_use]
+pub fn partition_indices_by_hot_pages(
+    logical_indices: &[i32],
+    max_pages_per_pass: usize,
+) -> Vec<Vec<i32>> {
+    let cap = max_pages_per_pass.max(1);
+    let mut seen = std::collections::HashSet::new();
+    let mut unique_pages = Vec::new();
+    for &t in logical_indices {
+        if t >= 0 {
+            let lp = (t as u32) >> PAGE_SHIFT;
+            if seen.insert(lp) {
+                unique_pages.push(lp);
+            }
+        }
+    }
+    if unique_pages.len() <= cap {
+        return vec![logical_indices.to_vec()];
+    }
+    unique_pages.sort_unstable();
+    let mut passes = Vec::with_capacity(unique_pages.len().div_ceil(cap));
+    for chunk in unique_pages.chunks(cap) {
+        let allowed: std::collections::HashSet<u32> = chunk.iter().copied().collect();
+        let masked: Vec<i32> = logical_indices
+            .iter()
+            .map(|&t| {
+                if t >= 0 && allowed.contains(&((t as u32) >> PAGE_SHIFT)) {
+                    t
+                } else {
+                    -1
+                }
+            })
+            .collect();
+        passes.push(masked);
+    }
+    passes
 }
 
 #[cfg(test)]

@@ -18,6 +18,7 @@ use serde_json::Value;
 use crate::{
     cache::GdnStateDtype,
     error::{EngineError, Result},
+    paged_kv::QsaKvMode,
 };
 
 /// Complete load-time optimization and pruning configuration for [`crate::Qwen4Model`]
@@ -41,6 +42,14 @@ pub struct ModelLoadOptions {
     /// Storage precision for Gated DeltaNet recurrent states (`Fp32` lossless default; `Fp16`
     /// opt-in half-bandwidth mode on CUDA SM80+).
     pub gdn_state_dtype: GdnStateDtype,
+    /// QSA KV storage mode (`ContiguousBf16` default for zero short-context overhead; opt-in
+    /// `PagedQ4Nvme` for `< 1 GiB` 1M-token contexts).
+    pub paged_kv_mode: QsaKvMode,
+    /// Hot-pool token capacity per QSA layer when `paged_kv_mode != ContiguousBf16` (default:
+    /// `16_384`).
+    pub paged_kv_hot_tokens: u32,
+    /// Optional NVMe cold-page spill directory for `QsaKvMode::PagedQ4Nvme`.
+    pub paged_kv_spill_dir: Option<PathBuf>,
 }
 
 impl Default for ModelLoadOptions {
@@ -54,6 +63,9 @@ impl Default for ModelLoadOptions {
             tokenizer_path: None,
             include_mtp: true,
             gdn_state_dtype: GdnStateDtype::Fp32,
+            paged_kv_mode: QsaKvMode::ContiguousBf16,
+            paged_kv_hot_tokens: 16_384,
+            paged_kv_spill_dir: None,
         }
     }
 }

@@ -143,6 +143,8 @@ pub struct Qwen4Kernels<B: Backend> {
     pub qsa_indexed_sdpa_gated_q4: B::Kernel,
     /// Group-32 Q4 prefill GQA-8 shared-KV sparse indexed SDPA + output gate (`S >= 8`).
     pub qsa_indexed_sdpa_prefill_gqa8_q4: B::Kernel,
+    /// Multi-pass online-softmax Group-32 Q4 indexed SDPA accumulator for arbitrary spill ratios.
+    pub qsa_indexed_sdpa_q4_accum: B::Kernel,
     /// Fused PLE 64-bit n-gram hash + 16-head 4-bit lookup + rolling tail update.
     pub ple_hash_lookup: B::Kernel,
     /// Fused PLE key/query RMSNorm + signed-sqrt gate + conv RMSNorm.
@@ -556,6 +558,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             qsa_indexed_sdpa_gated_q4: lib.kernel("qsa_indexed_sdpa_gated_q4_native")?,
             qsa_indexed_sdpa_prefill_gqa8_q4: lib
                 .kernel("qsa_indexed_sdpa_prefill_gqa8_q4_native")?,
+            qsa_indexed_sdpa_q4_accum: lib.kernel("qsa_indexed_sdpa_q4_accum_native")?,
             ple_hash_lookup: lib.kernel("ple_ngram_hash_lookup_native")?,
             ple_gate_norm: lib.kernel("ple_gate_norm_native")?,
             ple_short_conv_add: lib.kernel("ple_short_conv_add_native")?,
@@ -3979,6 +3982,60 @@ impl<B: Backend> Qwen4Kernels<B> {
             gated_out,
             qsa_params,
             sel_k,
+        )
+    }
+
+    /// Encodes one pass of multi-pass online-softmax Group-32 Q4 indexed SDPA (`pass_flags`:
+    /// bit 0 = `IS_FIRST`, bit 1 = `IS_LAST`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_indexed_sdpa_q4_accum(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        kv_pool_q4: B::View<'_>,
+        proj_all: B::View<'_>,
+        tok_indices: B::View<'_>,
+        accum_buf: B::View<'_>,
+        gated_out: B::View<'_>,
+        qsa_params: QsaParams,
+        sel_k: u32,
+        pass_flags: u32,
+    ) -> Result<()> {
+        if qsa_params.d != 256 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "encode_qsa_indexed_sdpa_q4_accum",
+                reason: format!("Q4 paged QSA requires head_dim=256, got {}", qsa_params.d),
+            });
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct QsaQ4AccumParams {
+            base: QsaParams,
+            sel_k: u32,
+            pass_flags: u32,
+        }
+        batch.set_kernel(&self.qsa_indexed_sdpa_q4_accum)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, kv_pool_q4)?;
+        batch.set_buffer(2, proj_all)?;
+        batch.set_buffer(3, tok_indices)?;
+        batch.set_buffer(4, accum_buf)?;
+        batch.set_buffer(5, gated_out)?;
+        batch.set_bytes(
+            6,
+            &QsaQ4AccumParams {
+                base: qsa_params,
+                sel_k,
+                pass_flags,
+            },
+        )?;
+        batch.dispatch_threadgroups(
+            (1, qsa_params.hq as usize, qsa_params.s as usize),
+            (256, 1, 1),
         )
     }
 

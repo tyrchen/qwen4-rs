@@ -12,6 +12,7 @@ use qwen4_rs_backend::{
 use crate::{
     config::TextConfig,
     error::{EngineError, Result},
+    nvme_store::{NvmeColdStore, default_spill_dir},
     paged_kv::{PageTable, PagedKvConfig, QsaKvMode, q4_page_bytes},
 };
 
@@ -691,6 +692,8 @@ pub enum LayerCache<B: Backend> {
         page_table_buf: B::Buffer,
         /// Host-side page table, clock-LRU eviction, dirty tracking, and per-step pinning.
         page_table: PageTable,
+        /// Optional NVMe cold page store for [`QsaKvMode::PagedQ4Nvme`] (`< 1 GiB` at 1M tokens).
+        cold_store: Option<NvmeColdStore>,
         /// Number of valid logical KV tokens currently stored.
         offset: u32,
     },
@@ -743,6 +746,12 @@ pub struct ModelCache<B: Backend> {
     /// `gdn_varlen_prefill_batched` or cleared via [`Self::flush_dirty_gdn`] before reading
     /// (`clade:RFC-132`).
     pub gdn_state_dirty: bool,
+    /// Shared host-visible `tok_indices` staging buffer for NVMe cold-page fault readback/upload
+    /// (`Some` only when `PagedQ4Nvme` is active, lazily grown as needed).
+    pub host_tok_idx_buf: Option<B::Buffer>,
+    /// Shared FP32 multi-pass online-softmax accumulator `[S, HQ, 258]` (lazily allocated only
+    /// when a query's selected pages exceed `hot_pages`).
+    pub q4_accum_buf: Option<B::Buffer>,
 }
 
 impl<B: Backend> ModelCache<B> {
@@ -796,8 +805,8 @@ impl<B: Backend> ModelCache<B> {
         })
     }
 
-    /// Allocates a single paged QSA layer cache slot (`PagedBf16` or `PagedQ4`,
-    /// `specs/qwen4-1m-paged-qsa-kv-design.md`, Phases 1–2).
+    /// Allocates a single paged QSA layer cache slot (`PagedBf16`, `PagedQ4`, or `PagedQ4Nvme`,
+    /// `specs/qwen4-1m-paged-qsa-kv-design.md`, Phases 1–3).
     ///
     /// # Errors
     ///
@@ -805,7 +814,40 @@ impl<B: Backend> ModelCache<B> {
     pub fn new_qsa_paged_layer(
         ctx: &B,
         cfg: &TextConfig,
-        paged_cfg: PagedKvConfig,
+        paged_cfg: &PagedKvConfig,
+    ) -> Result<LayerCache<B>> {
+        let cold_store = if paged_cfg.mode == QsaKvMode::PagedQ4Nvme {
+            let page_bytes =
+                q4_page_bytes(cfg.num_key_value_heads, cfg.head_dim).ok_or_else(|| {
+                    EngineError::InvalidConfig("PagedQ4Nvme page_bytes overflow".to_owned())
+                })?;
+            let dir = paged_cfg
+                .spill_dir
+                .clone()
+                .unwrap_or_else(default_spill_dir);
+            Some(NvmeColdStore::create_single(
+                &dir,
+                page_bytes,
+                paged_cfg.num_logical_pages(),
+                paged_cfg.max_spill_bytes,
+            )?)
+        } else {
+            None
+        };
+        Self::new_qsa_paged_layer_with_store(ctx, cfg, paged_cfg, cold_store)
+    }
+
+    /// Allocates a single paged QSA layer cache slot with an optional pre-created session
+    /// [`NvmeColdStore`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or GPU allocation errors.
+    pub fn new_qsa_paged_layer_with_store(
+        ctx: &B,
+        cfg: &TextConfig,
+        paged_cfg: &PagedKvConfig,
+        cold_store: Option<NvmeColdStore>,
     ) -> Result<LayerCache<B>> {
         let overflow =
             || EngineError::InvalidConfig("Paged QSA layer cache buffer size overflow".to_owned());
@@ -832,7 +874,7 @@ impl<B: Backend> ModelCache<B> {
         page_table_buf.write_slice(page_table.logical_to_phys_slice())?;
 
         match paged_cfg.mode {
-            QsaKvMode::PagedQ4 => {
+            QsaKvMode::PagedQ4 | QsaKvMode::PagedQ4Nvme => {
                 if cfg.head_dim != 256 {
                     return Err(EngineError::InvalidConfig(format!(
                         "PagedQ4 QSA requires head_dim=256, got {}",
@@ -856,7 +898,12 @@ impl<B: Backend> ModelCache<B> {
                     .checked_add(align256(bk_scale_bytes)?)
                     .ok_or_else(overflow)?;
 
-                let kv_pool = ctx.alloc_buffer(pool_bytes, Placement::DeviceUntracked)?;
+                let pool_placement = if cold_store.is_some() {
+                    Placement::Host
+                } else {
+                    Placement::DeviceUntracked
+                };
+                let kv_pool = ctx.alloc_buffer(pool_bytes, pool_placement)?;
                 let idx_arena = ctx.alloc_buffer(idx_total, Placement::DeviceUntracked)?;
                 Ok(LayerCache::QsaPagedQ4 {
                     kv_pool,
@@ -867,6 +914,7 @@ impl<B: Backend> ModelCache<B> {
                     dst_slots_buf,
                     page_table_buf,
                     page_table,
+                    cold_store,
                     offset: 0,
                 })
             }
@@ -907,7 +955,8 @@ impl<B: Backend> ModelCache<B> {
         }
     }
 
-    /// Allocates a fresh zero-initialized 40-layer GPU cache with paged BF16 QSA layers.
+    /// Allocates a fresh zero-initialized 40-layer GPU cache with paged QSA layers (`PagedBf16`,
+    /// `PagedQ4`, or `PagedQ4Nvme`).
     ///
     /// # Errors
     ///
@@ -915,7 +964,7 @@ impl<B: Backend> ModelCache<B> {
     pub fn new_paged(
         ctx: &B,
         cfg: &TextConfig,
-        paged_cfg: PagedKvConfig,
+        paged_cfg: &PagedKvConfig,
         eos_token_id: i32,
         gdn_state_dtype: GdnStateDtype,
     ) -> Result<Self> {
@@ -1006,7 +1055,7 @@ impl<B: Backend> ModelCache<B> {
         eos_token_id: i32,
         gdn_state_dtype: GdnStateDtype,
         lazy_gdn_zero: bool,
-        paged_cfg: Option<PagedKvConfig>,
+        paged_cfg: Option<&PagedKvConfig>,
     ) -> Result<Self> {
         let overflow = || EngineError::InvalidConfig("ModelCache buffer size overflow".to_owned());
         let conv_dim = (cfg.linear_num_key_heads as usize)
@@ -1038,11 +1087,36 @@ impl<B: Backend> ModelCache<B> {
             .ok_or_else(overflow)?;
         let ngram_keep = cfg.ngram_size.saturating_sub(1);
 
+        let qsa_count = (0..cfg.num_hidden_layers)
+            .filter(|&i| cfg.is_full_attention(i))
+            .count();
+        let mut session_cold_stores: Vec<NvmeColdStore> = match paged_cfg {
+            Some(pcfg) if pcfg.mode == QsaKvMode::PagedQ4Nvme => {
+                let page_bytes =
+                    q4_page_bytes(cfg.num_key_value_heads, cfg.head_dim).ok_or_else(overflow)?;
+                let dir = pcfg.spill_dir.clone().unwrap_or_else(default_spill_dir);
+                NvmeColdStore::create_session_stores(
+                    &dir,
+                    page_bytes,
+                    pcfg.num_logical_pages(),
+                    qsa_count,
+                    pcfg.max_spill_bytes,
+                )?
+            }
+            _ => Vec::new(),
+        };
+        let mut cold_iter = session_cold_stores.drain(..);
+
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
             if cfg.is_full_attention(i) {
                 if let Some(pcfg) = paged_cfg {
-                    layers.push(Self::new_qsa_paged_layer(ctx, cfg, pcfg)?);
+                    layers.push(Self::new_qsa_paged_layer_with_store(
+                        ctx,
+                        cfg,
+                        pcfg,
+                        cold_iter.next(),
+                    )?);
                 } else {
                     layers.push(Self::new_qsa_layer(ctx, cfg, max_ctx)?);
                 }
@@ -1097,6 +1171,8 @@ impl<B: Backend> ModelCache<B> {
             max_ctx,
             gdn_state_dtype,
             gdn_state_dirty: lazy_gdn_zero,
+            host_tok_idx_buf: None,
+            q4_accum_buf: None,
         })
     }
 
@@ -1167,12 +1243,21 @@ impl<B: Backend> ModelCache<B> {
                 }
                 LayerCache::QsaPaged {
                     page_table, offset, ..
-                }
-                | LayerCache::QsaPagedQ4 {
-                    page_table, offset, ..
                 } => {
                     *offset = 0;
                     page_table.reset();
+                }
+                LayerCache::QsaPagedQ4 {
+                    page_table,
+                    cold_store,
+                    offset,
+                    ..
+                } => {
+                    *offset = 0;
+                    page_table.reset();
+                    if let Some(cs) = cold_store.as_mut() {
+                        cs.reset();
+                    }
                 }
             }
         }
@@ -1180,16 +1265,23 @@ impl<B: Backend> ModelCache<B> {
             Some(LayerCache::Qsa { offset, .. }) => {
                 *offset = 0;
             }
-            Some(
-                LayerCache::QsaPaged {
-                    page_table, offset, ..
-                }
-                | LayerCache::QsaPagedQ4 {
-                    page_table, offset, ..
-                },
-            ) => {
+            Some(LayerCache::QsaPaged {
+                page_table, offset, ..
+            }) => {
                 *offset = 0;
                 page_table.reset();
+            }
+            Some(LayerCache::QsaPagedQ4 {
+                page_table,
+                cold_store,
+                offset,
+                ..
+            }) => {
+                *offset = 0;
+                page_table.reset();
+                if let Some(cs) = cold_store.as_mut() {
+                    cs.reset();
+                }
             }
             _ => {}
         }
@@ -1247,15 +1339,23 @@ impl<B: Backend> ModelCache<B> {
                     page_table,
                     offset,
                     ..
+                } => {
+                    *offset = 0;
+                    page_table.reset();
+                    ctx.zero_buffer(pending_k)?;
                 }
-                | LayerCache::QsaPagedQ4 {
+                LayerCache::QsaPagedQ4 {
                     pending_k,
                     page_table,
+                    cold_store,
                     offset,
                     ..
                 } => {
                     *offset = 0;
                     page_table.reset();
+                    if let Some(cs) = cold_store.as_mut() {
+                        cs.reset();
+                    }
                     ctx.zero_buffer(pending_k)?;
                 }
             }
@@ -1267,22 +1367,28 @@ impl<B: Backend> ModelCache<B> {
                 *offset = 0;
                 ctx.zero_buffer(pending_k)?;
             }
-            Some(
-                LayerCache::QsaPaged {
-                    pending_k,
-                    page_table,
-                    offset,
-                    ..
-                }
-                | LayerCache::QsaPagedQ4 {
-                    pending_k,
-                    page_table,
-                    offset,
-                    ..
-                },
-            ) => {
+            Some(LayerCache::QsaPaged {
+                pending_k,
+                page_table,
+                offset,
+                ..
+            }) => {
                 *offset = 0;
                 page_table.reset();
+                ctx.zero_buffer(pending_k)?;
+            }
+            Some(LayerCache::QsaPagedQ4 {
+                pending_k,
+                page_table,
+                cold_store,
+                offset,
+                ..
+            }) => {
+                *offset = 0;
+                page_table.reset();
+                if let Some(cs) = cold_store.as_mut() {
+                    cs.reset();
+                }
                 ctx.zero_buffer(pending_k)?;
             }
             _ => {}
@@ -1451,6 +1557,7 @@ impl<B: Backend> ModelCache<B> {
                     block_scales,
                     page_table_buf,
                     page_table,
+                    cold_store,
                     offset,
                     ..
                 } => {
@@ -1489,6 +1596,9 @@ impl<B: Backend> ModelCache<B> {
                     old_keepalive.push(std::mem::replace(block_keys_i8, new_bk_i8));
                     old_keepalive.push(std::mem::replace(block_scales, new_bk_sc));
                     page_table.grow_max_ctx(new_max);
+                    if let Some(cs) = cold_store.as_mut() {
+                        cs.grow_logical_pages(page_table.num_logical_pages());
+                    }
                     let pt_bytes = (page_table.num_logical_pages() as usize)
                         .max(1)
                         .checked_mul(4)
@@ -1537,10 +1647,18 @@ impl<B: Backend> ModelCache<B> {
                 QsaKvMode::PagedBf16,
             )
             .ok(),
-            LayerCache::QsaPagedQ4 { page_table, .. } => PagedKvConfig::new(
+            LayerCache::QsaPagedQ4 {
+                page_table,
+                cold_store,
+                ..
+            } => PagedKvConfig::new(
                 self.max_ctx.max(page_table.max_ctx()),
                 page_table.hot_pages(),
-                QsaKvMode::PagedQ4,
+                if cold_store.is_some() {
+                    QsaKvMode::PagedQ4Nvme
+                } else {
+                    QsaKvMode::PagedQ4
+                },
             )
             .ok(),
             _ => None,
@@ -1550,8 +1668,43 @@ impl<B: Backend> ModelCache<B> {
             .saturating_add(256)
             .next_power_of_two()
             .clamp(512, self.max_ctx.max(512));
-        let mut dst = if let Some(pcfg) = paged_cfg {
-            Self::new_paged(ctx, cfg, pcfg, eos_token_id, self.gdn_state_dtype)?
+        // For `PagedQ4Nvme`, avoid creating a redundant new spill file: allocate `PagedQ4`
+        // Host-placed pools and attach zero-copy CoW forks of `self`'s cold stores below!
+        let mut dst = if let Some(ref pcfg) = paged_cfg {
+            if pcfg.mode == QsaKvMode::PagedQ4Nvme {
+                let mut dst_q4 = Self::new_paged(
+                    ctx,
+                    cfg,
+                    &PagedKvConfig::new(pcfg.max_ctx, pcfg.hot_pages, QsaKvMode::PagedQ4)?,
+                    eos_token_id,
+                    self.gdn_state_dtype,
+                )?;
+                for (s_l, d_l) in self.layers.iter().zip(dst_q4.layers.iter_mut()) {
+                    if let (
+                        LayerCache::QsaPagedQ4 {
+                            cold_store: Some(scs),
+                            ..
+                        },
+                        LayerCache::QsaPagedQ4 {
+                            kv_pool: dkv,
+                            page_bytes,
+                            cold_store: dcs,
+                            page_table: dpt,
+                            ..
+                        },
+                    ) = (s_l, d_l)
+                    {
+                        *dkv = ctx.alloc_buffer(
+                            (dpt.hot_pages() as usize) * (*page_bytes),
+                            Placement::Host,
+                        )?;
+                        *dcs = Some(scs.fork_cow()?);
+                    }
+                }
+                dst_q4
+            } else {
+                Self::new_paged(ctx, cfg, pcfg, eos_token_id, self.gdn_state_dtype)?
+            }
         } else {
             Self::new_with_gdn_dtype(ctx, cfg, dst_max_ctx, eos_token_id, self.gdn_state_dtype)?
         };
@@ -1854,7 +2007,55 @@ impl<B: Backend> ModelCache<B> {
                 }
             }
         }
+        if let Some(ref b) = self.host_tok_idx_buf {
+            total += b.len_bytes();
+        }
+        if let Some(ref b) = self.q4_accum_buf {
+            total += b.len_bytes();
+        }
         total
+    }
+
+    /// Returns the effective paged KV configuration if this cache uses paged QSA layers.
+    #[must_use]
+    pub fn paged_kv_config(&self) -> Option<PagedKvConfig> {
+        self.layers.iter().find_map(|l| match l {
+            LayerCache::QsaPaged { page_table, .. } => PagedKvConfig::new(
+                self.max_ctx.max(page_table.max_ctx()),
+                page_table.hot_pages(),
+                QsaKvMode::PagedBf16,
+            )
+            .ok(),
+            LayerCache::QsaPagedQ4 {
+                page_table,
+                cold_store,
+                ..
+            } => PagedKvConfig::new(
+                self.max_ctx.max(page_table.max_ctx()),
+                page_table.hot_pages(),
+                if cold_store.is_some() {
+                    QsaKvMode::PagedQ4Nvme
+                } else {
+                    QsaKvMode::PagedQ4
+                },
+            )
+            .ok(),
+            _ => None,
+        })
+    }
+
+    /// Returns a safe prefill chunk size capped so a single chunk never touches more logical pages
+    /// than fit simultaneously in the GPU hot pool.
+    #[must_use]
+    pub fn max_prefill_chunk(&self, default_chunk: usize) -> usize {
+        match self.paged_kv_config() {
+            Some(cfg) => {
+                let max_toks = (cfg.hot_pages.saturating_sub(1).max(1) as usize)
+                    .saturating_mul(crate::paged_kv::PAGE_TOKENS as usize);
+                default_chunk.min(max_toks).max(1)
+            }
+            None => default_chunk,
+        }
     }
 }
 

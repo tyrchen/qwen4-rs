@@ -434,6 +434,17 @@ pub struct ServerConfig {
     /// P7).
     #[serde(default = "default_max_context_tokens")]
     pub max_context_tokens: usize,
+    /// Enable 1M-context paged Group-32 Q4 + INT8 indexer + NVMe cold-page KV caching
+    /// (`specs/qwen4-1m-paged-qsa-kv-design.md`, default: `false`).
+    #[serde(default)]
+    pub qwen4_paged_kv: bool,
+    /// Physical hot-pool token capacity per QSA layer when `qwen4_paged_kv` is enabled
+    /// (default: `16384` tokens = `256` pages = `102.4 MiB` across 10 QSA layers).
+    #[serde(default = "default_qwen4_kv_hot_tokens")]
+    pub qwen4_kv_hot_tokens: u32,
+    /// Optional directory for temporary NVMe cold KV page spill files (default: OS temp dir).
+    #[serde(default)]
+    pub qwen4_kv_spill_dir: Option<PathBuf>,
     /// Optional sustained API rate limit in requests per minute (`None` disables rate limiting).
     #[serde(default)]
     pub rate_limit_rpm: Option<u32>,
@@ -484,6 +495,9 @@ impl fmt::Debug for ServerConfig {
             .field("max_prefix_cache", &self.max_prefix_cache)
             .field("max_prefix_cache_tokens", &self.max_prefix_cache_tokens)
             .field("max_context_tokens", &self.max_context_tokens)
+            .field("qwen4_paged_kv", &self.qwen4_paged_kv)
+            .field("qwen4_kv_hot_tokens", &self.qwen4_kv_hot_tokens)
+            .field("qwen4_kv_spill_dir", &self.qwen4_kv_spill_dir)
             .field("rate_limit_rpm", &self.rate_limit_rpm)
             .field("rate_limit_burst", &self.rate_limit_burst)
             .field("cors_allowed_origins", &self.cors_allowed_origins)
@@ -504,6 +518,10 @@ fn default_listen_addr() -> SocketAddr {
 
 const fn default_wired_limit_gib() -> usize {
     48
+}
+
+const fn default_qwen4_kv_hot_tokens() -> u32 {
+    16_384
 }
 
 /// Default MTP draft depth (`K=3` verifies `K+1=4` tokens per step, aligned with Metal 4-row
@@ -600,6 +618,9 @@ impl Default for ServerConfig {
             max_prefix_cache: default_max_prefix_cache(),
             max_prefix_cache_tokens: None,
             max_context_tokens: default_max_context_tokens(),
+            qwen4_paged_kv: false,
+            qwen4_kv_hot_tokens: default_qwen4_kv_hot_tokens(),
+            qwen4_kv_spill_dir: None,
             rate_limit_rpm: None,
             rate_limit_burst: None,
             cors_allowed_origins: Vec::new(),
