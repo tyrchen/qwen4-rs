@@ -480,6 +480,123 @@ impl NvmeColdStore {
         };
         self.backing.read_slot(file_slot, dst)
     }
+
+    /// Persists a batch of `(logical_page, data)` pages, using scoped multi-threaded positional
+    /// `pwrite` on Unix when `pages.len() >= 8` to saturate NVMe queue depth.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidInput`] on size mismatch, capacity exhaustion, or IO error.
+    pub fn write_pages_batch(&mut self, pages: &[(u32, &[u8])]) -> Result<()> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        if pages.len() < 8 {
+            for &(lp, data) in pages {
+                self.write_page(lp, data)?;
+            }
+            return Ok(());
+        }
+        let mut resolved: Vec<(u64, &[u8])> = Vec::with_capacity(pages.len());
+        {
+            let mut guard = self.slots.lock().map_err(|_| {
+                EngineError::InvalidInput("NVMe cold store slot mutex poisoned".to_owned())
+            })?;
+            for &(logical_page, data) in pages {
+                let lp = logical_page as usize;
+                if lp >= guard.len() {
+                    guard.resize(lp + 1, None);
+                }
+                let file_slot = match guard[lp] {
+                    Some(existing) if !existing.shared => existing.file_slot,
+                    _ => {
+                        let fresh = self.backing.alloc_slot()?;
+                        guard[lp] = Some(ColdSlot {
+                            file_slot: fresh,
+                            shared: false,
+                        });
+                        fresh
+                    }
+                };
+                resolved.push((file_slot, data));
+            }
+        }
+        // Lazily create/open the backing file once before spawning parallel writers.
+        let _ = self.backing.ensure_file()?;
+        let n_threads = pages.len().div_ceil(4).clamp(2, 8);
+        let chunk_len = resolved.len().div_ceil(n_threads);
+        let backing = &self.backing;
+        std::thread::scope(|scope| -> Result<()> {
+            let mut handles = Vec::with_capacity(n_threads);
+            for chunk in resolved.chunks(chunk_len) {
+                handles.push(scope.spawn(move || -> Result<()> {
+                    for &(slot, data) in chunk {
+                        backing.write_slot(slot, data)?;
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join().map_err(|_| {
+                    EngineError::InvalidInput("NVMe parallel write worker panicked".to_owned())
+                })??;
+            }
+            Ok(())
+        })
+    }
+
+    /// Loads a batch of `(logical_page, dst)` pages, using scoped multi-threaded positional
+    /// `pread` on Unix when `pages.len() >= 8` to saturate NVMe queue depth.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidInput`] if any page was never written, size mismatches, or
+    /// IO fails.
+    pub fn read_pages_batch(&self, pages: &mut [(u32, &mut [u8])]) -> Result<()> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        if pages.len() < 8 {
+            for (lp, dst) in pages.iter_mut() {
+                self.read_page(*lp, dst)?;
+            }
+            return Ok(());
+        }
+        let mut resolved: Vec<(u64, &mut [u8])> = Vec::with_capacity(pages.len());
+        {
+            let guard = self.slots.lock().map_err(|_| {
+                EngineError::InvalidInput("NVMe cold store slot mutex poisoned".to_owned())
+            })?;
+            for (logical_page, dst) in pages.iter_mut() {
+                let Some(Some(slot)) = guard.get(*logical_page as usize) else {
+                    return Err(EngineError::InvalidInput(format!(
+                        "NVMe cold store page fault for unwritten logical page {logical_page}"
+                    )));
+                };
+                resolved.push((slot.file_slot, dst));
+            }
+        }
+        let n_threads = resolved.len().div_ceil(4).clamp(2, 8);
+        let chunk_len = resolved.len().div_ceil(n_threads);
+        let backing = &self.backing;
+        std::thread::scope(|scope| -> Result<()> {
+            let mut handles = Vec::with_capacity(n_threads);
+            for chunk in resolved.chunks_mut(chunk_len) {
+                handles.push(scope.spawn(move || -> Result<()> {
+                    for (slot, dst) in chunk.iter_mut() {
+                        backing.read_slot(*slot, dst)?;
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join().map_err(|_| {
+                    EngineError::InvalidInput("NVMe parallel read worker panicked".to_owned())
+                })??;
+            }
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]

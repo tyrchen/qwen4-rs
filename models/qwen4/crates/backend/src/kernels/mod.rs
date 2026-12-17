@@ -145,6 +145,9 @@ pub struct Qwen4Kernels<B: Backend> {
     pub qsa_indexed_sdpa_prefill_gqa8_q4: B::Kernel,
     /// Multi-pass online-softmax Group-32 Q4 indexed SDPA accumulator for arbitrary spill ratios.
     pub qsa_indexed_sdpa_q4_accum: B::Kernel,
+    /// GQA-8 multi-pass online-softmax Group-32 Q4 indexed SDPA accumulator (`S >= 8`, `HQ =
+    /// 8*HK`).
+    pub qsa_indexed_sdpa_q4_accum_gqa8: Option<B::Kernel>,
     /// Fused PLE 64-bit n-gram hash + 16-head 4-bit lookup + rolling tail update.
     pub ple_hash_lookup: B::Kernel,
     /// Fused PLE key/query RMSNorm + signed-sqrt gate + conv RMSNorm.
@@ -189,6 +192,9 @@ pub struct Qwen4Kernels<B: Backend> {
     pub qsa_indexer_update_q8: B::Kernel,
     /// QSA sparse indexer INT8 split block-key scoring.
     pub qsa_indexer_score_q8: B::Kernel,
+    /// Tiled `simdgroup_bfloat8x8` prefill INT8 indexer scoring (`S >= 8`, `n_heads=4,
+    /// head_dim=128`).
+    pub qsa_indexer_score_q8_gemm: Option<B::Kernel>,
     /// QSA sparse indexer 256-bin Top-512 block selection + token index expansion.
     pub qsa_indexer_topk: B::Kernel,
     /// Affine re-quantization `(bits, g) -> (3|4|6, 64)` for load-time dense compression.
@@ -559,6 +565,9 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             qsa_indexed_sdpa_prefill_gqa8_q4: lib
                 .kernel("qsa_indexed_sdpa_prefill_gqa8_q4_native")?,
             qsa_indexed_sdpa_q4_accum: lib.kernel("qsa_indexed_sdpa_q4_accum_native")?,
+            qsa_indexed_sdpa_q4_accum_gqa8: lib
+                .kernel("qsa_indexed_sdpa_q4_accum_gqa8_native")
+                .ok(),
             ple_hash_lookup: lib.kernel("ple_ngram_hash_lookup_native")?,
             ple_gate_norm: lib.kernel("ple_gate_norm_native")?,
             ple_short_conv_add: lib.kernel("ple_short_conv_add_native")?,
@@ -580,6 +589,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             qsa_indexer_score: lib.kernel("qsa_indexer_score_blocks_native")?,
             qsa_indexer_update_q8: lib.kernel("qsa_indexer_update_blocks_q8_native")?,
             qsa_indexer_score_q8: lib.kernel("qsa_indexer_score_blocks_q8_native")?,
+            qsa_indexer_score_q8_gemm: lib.kernel("qsa_indexer_score_blocks_q8_gemm_native").ok(),
             qsa_indexer_topk: lib.kernel("qsa_indexer_select_topk_native")?,
             requantize: lib.kernel("requantize_affine_g64")?,
             hc_inject_norm_down,
@@ -3755,6 +3765,21 @@ impl<B: Backend> Qwen4Kernels<B> {
         block_scores: B::View<'_>,
         idx_params: IndexerParams,
     ) -> Result<()> {
+        if idx_params.s >= 8
+            && idx_params.n_heads == 4
+            && idx_params.head_dim == 128
+            && let Some(gemm) = &self.qsa_indexer_score_q8_gemm
+        {
+            let tg_x = (idx_params.n_blocks as usize).div_ceil(64);
+            let tg_y = (idx_params.s as usize).div_ceil(32);
+            batch.set_kernel(gemm)?;
+            batch.set_buffer(0, q_idx_buf)?;
+            batch.set_buffer(1, block_keys_i8)?;
+            batch.set_buffer(2, block_scales)?;
+            batch.set_buffer(3, block_scores)?;
+            batch.set_bytes(4, &idx_params)?;
+            return batch.dispatch_threadgroups((tg_x, tg_y, 1), (32, 4, 1));
+        }
         let block_groups = (idx_params.n_blocks as usize).div_ceil(16);
         let score_grid_y =
             block_groups
@@ -4018,7 +4043,18 @@ impl<B: Backend> Qwen4Kernels<B> {
             sel_k: u32,
             pass_flags: u32,
         }
-        batch.set_kernel(&self.qsa_indexed_sdpa_q4_accum)?;
+        let use_gqa8 = qsa_params.s >= 8
+            && qsa_params.hk.checked_mul(8) == Some(qsa_params.hq)
+            && self.qsa_indexed_sdpa_q4_accum_gqa8.is_some();
+        if let Some(gqa8) = self
+            .qsa_indexed_sdpa_q4_accum_gqa8
+            .as_ref()
+            .filter(|_| use_gqa8)
+        {
+            batch.set_kernel(gqa8)?;
+        } else {
+            batch.set_kernel(&self.qsa_indexed_sdpa_q4_accum)?;
+        }
         batch.set_buffer(0, q_buf)?;
         batch.set_buffer(1, kv_pool_q4)?;
         batch.set_buffer(2, proj_all)?;
@@ -4033,10 +4069,12 @@ impl<B: Backend> Qwen4Kernels<B> {
                 pass_flags,
             },
         )?;
-        batch.dispatch_threadgroups(
-            (1, qsa_params.hq as usize, qsa_params.s as usize),
-            (256, 1, 1),
-        )
+        let grid_y = if use_gqa8 {
+            qsa_params.hk as usize
+        } else {
+            qsa_params.hq as usize
+        };
+        batch.dispatch_threadgroups((1, grid_y, qsa_params.s as usize), (256, 1, 1))
     }
 
     /// Encodes QSA sparse indexer block scoring + Top-512 selection + zero-copy Flash-Decoding

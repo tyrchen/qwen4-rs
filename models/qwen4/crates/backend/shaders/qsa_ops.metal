@@ -1805,3 +1805,199 @@ kernel void qsa_indexed_sdpa_q4_accum_native(
         }
     }
 }
+
+// 9e. GQA-8 Multi-Pass Online-Softmax Group-32 Q4 Indexed SDPA Accumulator (`S >= 8`, `HQ = 8*HK`)
+//     Shares every 40 KiB Q4 KV page read across all 8 query heads in the GQA group (8x lower
+//     bandwidth during multi-pass NVMe prefill) and skips empty `-1` 8-token tiles in 1 instruction.
+//     `accum` uses base-2 log max `m_max` consistently across all passes of the same `S >= 8` call.
+kernel void qsa_indexed_sdpa_q4_accum_gqa8_native(
+    const device bfloat* q_in [[buffer(0)]],
+    const device uint* kv_pool_q4 [[buffer(1)]],
+    const device bfloat* proj_all [[buffer(2)]],
+    const device int* tok_indices [[buffer(3)]],
+    device float* accum [[buffer(4)]],
+    device bfloat* out [[buffer(5)]],
+    constant QsaQ4AccumParams& sp [[buffer(6)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    constant QsaParams& p = sp.base;
+    uint hk = tgid.y;
+    uint s = tgid.z;
+    if (hk >= p.HK || s >= p.S || p.D != 256u) {
+        return;
+    }
+
+    uint hq = hk * 8u + sg_id;
+    uint d_off = lane * 8u;
+    uint g_idx = lane >> 2u;
+
+    constexpr float LOG2E = 1.4426950408889634f;
+    float q_scale2 = p.scale * LOG2E;
+    const device bfloat4* q4 = reinterpret_cast<const device bfloat4*>(
+        q_in + (size_t(s) * size_t(p.HQ) + size_t(hq)) * 256u + d_off
+    );
+    bfloat4 qa = q4[0];
+    bfloat4 qb = q4[1];
+    float qv0 = float(qa.x) * q_scale2, qv1 = float(qa.y) * q_scale2;
+    float qv2 = float(qa.z) * q_scale2, qv3 = float(qa.w) * q_scale2;
+    float qv4 = float(qb.x) * q_scale2, qv5 = float(qb.y) * q_scale2;
+    float qv6 = float(qb.z) * q_scale2, qv7 = float(qb.w) * q_scale2;
+    float q_sum = (qv0 + qv1) + (qv2 + qv3) + (qv4 + qv5) + (qv6 + qv7);
+
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    size_t hk_toks = size_t(p.HK) * 64u;
+    size_t k_data_words = hk_toks * 32u;
+    size_t k_meta_words = hk_toks * 8u;
+    size_t v_data_rel = k_data_words + k_meta_words;
+    size_t v_meta_rel = 2u * k_data_words + k_meta_words;
+    size_t page_words = 2u * (k_data_words + k_meta_words);
+
+    const device int* idx_row = tok_indices + size_t(s) * size_t(sp.sel_k);
+
+    threadgroup uint K_data_tile[8][32];
+    threadgroup uint K_meta_tile[8][8];
+    threadgroup uint V_data_tile[8][32];
+    threadgroup uint V_meta_tile[8][8];
+    threadgroup int T_tile[8];
+
+    for (uint j0 = 0u; j0 < sp.sel_k; j0 += 8u) {
+        int t = ((j0 + sg_id) < sp.sel_k) ? idx_row[j0 + sg_id] : -1;
+        if (lane == 0u) {
+            T_tile[sg_id] = t;
+        }
+        if (t >= 0) {
+            uint phys_page = uint(t) >> 6u;
+            uint tok_in_page = uint(t) & 63u;
+            size_t page_base = size_t(phys_page) * page_words;
+            size_t slot_idx = size_t(hk) * 64u + size_t(tok_in_page);
+            K_data_tile[sg_id][lane] = kv_pool_q4[page_base + slot_idx * 32u + size_t(lane)];
+            V_data_tile[sg_id][lane] = kv_pool_q4[page_base + v_data_rel + slot_idx * 32u + size_t(lane)];
+            if (lane < 8u) {
+                K_meta_tile[sg_id][lane] =
+                    kv_pool_q4[page_base + k_data_words + slot_idx * 8u + size_t(lane)];
+                V_meta_tile[sg_id][lane] =
+                    kv_pool_q4[page_base + v_meta_rel + slot_idx * 8u + size_t(lane)];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Fast skip when all 8 token slots in this tile belong to other passes (all `-1`).
+        int all_neg = T_tile[0] & T_tile[1] & T_tile[2] & T_tile[3]
+                    & T_tile[4] & T_tile[5] & T_tile[6] & T_tile[7];
+        if (all_neg < 0) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            continue;
+        }
+
+        float scores[8];
+        float tile_max = -INFINITY;
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 8u; ++j) {
+            if (T_tile[j] < 0) {
+                scores[j] = -INFINITY;
+                continue;
+            }
+            uint kw = K_data_tile[j][lane];
+            uint km = K_meta_tile[j][g_idx];
+            float k_sc, k_zr;
+            q4_unpack_bf16_pair(km, k_sc, k_zr);
+            float kd = fma(qv0, float(kw & 0xFu),
+                       fma(qv1, float((kw >> 4u) & 0xFu),
+                       fma(qv2, float((kw >> 8u) & 0xFu),
+                       fma(qv3, float((kw >> 12u) & 0xFu),
+                       fma(qv4, float((kw >> 16u) & 0xFu),
+                       fma(qv5, float((kw >> 20u) & 0xFu),
+                       fma(qv6, float((kw >> 24u) & 0xFu),
+                           qv7 * float((kw >> 28u) & 0xFu))))))));
+            float sc = simd_sum(fma(k_sc, kd, k_zr * q_sum));
+            scores[j] = sc;
+            tile_max = max(tile_max, sc);
+        }
+
+        if (tile_max > -INFINITY) {
+            float new_m = max(m_max, tile_max);
+            float alpha = (l_sum > 0.0f) ? exp2(m_max - new_m) : 0.0f;
+            l_sum *= alpha;
+            o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
+            o4 *= alpha; o5 *= alpha; o6 *= alpha; o7 *= alpha;
+            m_max = new_m;
+
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 8u; ++j) {
+                if (T_tile[j] < 0) {
+                    continue;
+                }
+                float w = exp2(scores[j] - new_m);
+                l_sum += w;
+                uint vw = V_data_tile[j][lane];
+                uint vm = V_meta_tile[j][g_idx];
+                float v_sc, v_zr;
+                q4_unpack_bf16_pair(vm, v_sc, v_zr);
+                float w_sc = w * v_sc;
+                float w_zr = w * v_zr;
+                o0 = fma(w_sc, float(vw & 0xFu), o0 + w_zr);
+                o1 = fma(w_sc, float((vw >> 4u) & 0xFu), o1 + w_zr);
+                o2 = fma(w_sc, float((vw >> 8u) & 0xFu), o2 + w_zr);
+                o3 = fma(w_sc, float((vw >> 12u) & 0xFu), o3 + w_zr);
+                o4 = fma(w_sc, float((vw >> 16u) & 0xFu), o4 + w_zr);
+                o5 = fma(w_sc, float((vw >> 20u) & 0xFu), o5 + w_zr);
+                o6 = fma(w_sc, float((vw >> 24u) & 0xFu), o6 + w_zr);
+                o7 = fma(w_sc, float((vw >> 28u) & 0xFu), o7 + w_zr);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device float* acc_row = accum + (size_t(s) * size_t(p.HQ) + size_t(hq)) * 258u;
+    bool is_first = (sp.pass_flags & 1u) != 0u;
+    bool is_last = (sp.pass_flags & 2u) != 0u;
+
+    float prev_m = is_first ? -INFINITY : acc_row[256];
+    float prev_l = is_first ? 0.0f : acc_row[257];
+    float comb_m = max(prev_m, m_max);
+    float a_prev = (prev_l > 0.0f) ? exp2(prev_m - comb_m) : 0.0f;
+    float a_cur = (l_sum > 0.0f) ? exp2(m_max - comb_m) : 0.0f;
+    float comb_l = fma(prev_l, a_prev, l_sum * a_cur);
+
+    float co[8] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    if (is_last) {
+        float inv_l = (comb_l > 0.0f) ? (1.0f / comb_l) : 0.0f;
+        const device bfloat4* g4 = reinterpret_cast<const device bfloat4*>(
+            proj_all + size_t(s) * size_t(p.in_stride) + size_t(hq) * 512u + 256u + d_off
+        );
+        bfloat4 ga = g4[0];
+        bfloat4 gb = g4[1];
+        float g_arr[8] = {
+            float(ga.x), float(ga.y), float(ga.z), float(ga.w),
+            float(gb.x), float(gb.y), float(gb.z), float(gb.w)
+        };
+        float res[8];
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 8u; ++i) {
+            float prev_o = is_first ? 0.0f : acc_row[d_off + i];
+            float comb_o = fma(prev_o, a_prev, co[i] * a_cur);
+            res[i] = (comb_o * inv_l) / (1.0f + exp(-g_arr[i]));
+        }
+        device bfloat4* out4 = reinterpret_cast<device bfloat4*>(
+            out + (size_t(s) * size_t(p.HQ) + size_t(hq)) * 256u + d_off
+        );
+        out4[0] = bfloat4(bfloat(res[0]), bfloat(res[1]), bfloat(res[2]), bfloat(res[3]));
+        out4[1] = bfloat4(bfloat(res[4]), bfloat(res[5]), bfloat(res[6]), bfloat(res[7]));
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 8u; ++i) {
+            float prev_o = is_first ? 0.0f : acc_row[d_off + i];
+            acc_row[d_off + i] = fma(prev_o, a_prev, co[i] * a_cur);
+        }
+        if (lane == 0u) {
+            acc_row[256] = comb_m;
+            acc_row[257] = comb_l;
+        }
+    }
+}

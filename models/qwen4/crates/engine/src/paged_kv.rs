@@ -500,6 +500,171 @@ impl PageTable {
         }
         Ok(RemapOutcome { faulted, evicted })
     }
+    /// Ensures every logical page in `logical_pages` is resident and pinned in the hot pool.
+    ///
+    /// Much faster than calling [`Self::remap_token_indices`] on multi-pass prefill buffers
+    /// because it touches each distinct logical page once (`<= hot_pages` iterations instead of
+    /// `S * sel_k`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidInput`] if a logical page exceeds `num_logical_pages` or all
+    /// hot pages are pinned.
+    pub fn ensure_pages_resident(&mut self, logical_pages: &[u32]) -> Result<RemapOutcome> {
+        let mut faulted = Vec::new();
+        let mut evicted = Vec::new();
+        for &lp in logical_pages {
+            match self.ensure_resident(lp)? {
+                PageAllocOutcome::Hit { .. } => {}
+                PageAllocOutcome::Allocated {
+                    phys_page,
+                    evicted: ev,
+                } => {
+                    if let Some(e) = ev {
+                        evicted.push(e);
+                    }
+                    faulted.push(PageFault {
+                        logical_page: lp,
+                        phys_page,
+                    });
+                }
+            }
+        }
+        Ok(RemapOutcome { faulted, evicted })
+    }
+}
+
+/// Zero-HashSet, L1-cache-resident multi-pass page partitioning plan for NVMe QSA paging.
+///
+/// Groups distinct logical pages referenced by a `[S, sel_k]` token index matrix into the minimum
+/// number of passes (`<= hot_pages` distinct pages per pass), placing already-resident hot pages
+/// into Pass 0 first so they are consumed before any cold eviction occurs.
+#[derive(Debug)]
+pub struct PagePartitionPlan {
+    page_to_pass: Vec<u16>,
+    pass_pages: Vec<Vec<u32>>,
+}
+
+impl PagePartitionPlan {
+    /// Builds a partition plan over `logical_indices` using a flat `O(num_logical_pages)` table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidInput`] if any non-negative token index exceeds
+    /// `page_table.max_ctx()` or the number of passes overflows `u16::MAX`.
+    pub fn build(logical_indices: &[i32], page_table: &PageTable) -> Result<Self> {
+        let num_logical = page_table.num_logical_pages() as usize;
+        let max_ctx = page_table.max_ctx();
+        let cap = (page_table.hot_pages() as usize).max(1);
+        let l2p = page_table.logical_to_phys_slice();
+
+        let mut page_to_pass = vec![u16::MAX; num_logical];
+        let mut resident = Vec::new();
+        let mut cold = Vec::new();
+
+        for &t in logical_indices {
+            if t < 0 {
+                continue;
+            }
+            let tok = t as u32;
+            if tok >= max_ctx {
+                return Err(EngineError::InvalidInput(format!(
+                    "logical token index {tok} >= max_ctx {max_ctx}"
+                )));
+            }
+            let lp = (tok >> PAGE_SHIFT) as usize;
+            if let Some(entry) = page_to_pass.get_mut(lp)
+                && *entry == u16::MAX
+            {
+                *entry = 0;
+                if l2p.get(lp).copied().unwrap_or(-1) >= 0 {
+                    resident.push(lp as u32);
+                } else {
+                    cold.push(lp as u32);
+                }
+            }
+        }
+
+        let total_unique = resident.len().saturating_add(cold.len());
+        if total_unique <= cap {
+            resident.extend_from_slice(&cold);
+            return Ok(Self {
+                page_to_pass,
+                pass_pages: vec![resident],
+            });
+        }
+
+        // Keep already-resident hot pages in Pass 0 so they are consumed before eviction, and
+        // sort cold pages sequentially for better NVMe read locality.
+        cold.sort_unstable();
+        resident.extend_from_slice(&cold);
+
+        let num_passes = resident.len().div_ceil(cap);
+        if num_passes >= usize::from(u16::MAX) {
+            return Err(EngineError::InvalidInput(format!(
+                "page partition pass count {num_passes} exceeds u16::MAX"
+            )));
+        }
+        let mut pass_pages = Vec::with_capacity(num_passes);
+        for (p_idx, chunk) in resident.chunks(cap).enumerate() {
+            let pid = p_idx as u16;
+            for &lp in chunk {
+                if let Some(entry) = page_to_pass.get_mut(lp as usize) {
+                    *entry = pid;
+                }
+            }
+            pass_pages.push(chunk.to_vec());
+        }
+        Ok(Self {
+            page_to_pass,
+            pass_pages,
+        })
+    }
+
+    /// Number of SDPA passes required (`1` when all unique pages fit in `hot_pages`).
+    #[must_use]
+    pub fn num_passes(&self) -> usize {
+        self.pass_pages.len()
+    }
+
+    /// Distinct logical pages needed by `pass_idx`.
+    #[must_use]
+    pub fn pass_pages(&self, pass_idx: usize) -> &[u32] {
+        self.pass_pages.get(pass_idx).map_or(&[], Vec::as_slice)
+    }
+
+    /// Remaps `logical_indices` for `pass_idx` into `dst` (same length), masking pages belonging
+    /// to other passes to `-1` and translating this pass's pages to physical hot-pool token slots.
+    ///
+    /// Caller must have called [`PageTable::ensure_pages_resident`] on `self.pass_pages(pass_idx)`
+    /// beforehand so every page in this pass has a valid non-negative entry in `logical_to_phys`.
+    pub fn fill_pass_remapped(
+        &self,
+        logical_indices: &[i32],
+        pass_idx: u16,
+        logical_to_phys: &[i32],
+        dst: &mut [i32],
+    ) {
+        let p2p = self.page_to_pass.as_slice();
+        for (&t, out) in logical_indices.iter().zip(dst.iter_mut()) {
+            if t < 0 {
+                *out = -1;
+                continue;
+            }
+            let tok = t as u32;
+            let lp = (tok >> PAGE_SHIFT) as usize;
+            if p2p.get(lp).copied() == Some(pass_idx) {
+                let pp = logical_to_phys.get(lp).copied().unwrap_or(-1);
+                *out = if pp >= 0 {
+                    (((pp as u32) << PAGE_SHIFT) | (tok & PAGE_MASK)) as i32
+                } else {
+                    -1
+                };
+            } else {
+                *out = -1;
+            }
+        }
+    }
 }
 
 /// Partitions `logical_indices` into the minimum number of sub-passes such that each pass touches
@@ -513,13 +678,30 @@ pub fn partition_indices_by_hot_pages(
     max_pages_per_pass: usize,
 ) -> Vec<Vec<i32>> {
     let cap = max_pages_per_pass.max(1);
-    let mut seen = std::collections::HashSet::new();
+    let mut max_lp = 0_usize;
+    let mut any_valid = false;
+    for &t in logical_indices {
+        if t >= 0 {
+            any_valid = true;
+            let lp = ((t as u32) >> PAGE_SHIFT) as usize;
+            if lp > max_lp {
+                max_lp = lp;
+            }
+        }
+    }
+    if !any_valid {
+        return vec![logical_indices.to_vec()];
+    }
+    let mut page_to_pass = vec![u16::MAX; max_lp.saturating_add(1)];
     let mut unique_pages = Vec::new();
     for &t in logical_indices {
         if t >= 0 {
-            let lp = (t as u32) >> PAGE_SHIFT;
-            if seen.insert(lp) {
-                unique_pages.push(lp);
+            let lp = ((t as u32) >> PAGE_SHIFT) as usize;
+            if let Some(slot) = page_to_pass.get_mut(lp)
+                && *slot == u16::MAX
+            {
+                *slot = 0;
+                unique_pages.push(lp as u32);
             }
         }
     }
@@ -527,13 +709,27 @@ pub fn partition_indices_by_hot_pages(
         return vec![logical_indices.to_vec()];
     }
     unique_pages.sort_unstable();
-    let mut passes = Vec::with_capacity(unique_pages.len().div_ceil(cap));
-    for chunk in unique_pages.chunks(cap) {
-        let allowed: std::collections::HashSet<u32> = chunk.iter().copied().collect();
+    let num_passes = unique_pages.len().div_ceil(cap);
+    for (p_idx, chunk) in unique_pages.chunks(cap).enumerate() {
+        let pid = u16::try_from(p_idx).unwrap_or(u16::MAX - 1);
+        for &lp in chunk {
+            if let Some(slot) = page_to_pass.get_mut(lp as usize) {
+                *slot = pid;
+            }
+        }
+    }
+    let mut passes = Vec::with_capacity(num_passes);
+    for p_idx in 0..num_passes {
+        let pid = u16::try_from(p_idx).unwrap_or(u16::MAX - 1);
         let masked: Vec<i32> = logical_indices
             .iter()
             .map(|&t| {
-                if t >= 0 && allowed.contains(&((t as u32) >> PAGE_SHIFT)) {
+                if t >= 0
+                    && page_to_pass
+                        .get(((t as u32) >> PAGE_SHIFT) as usize)
+                        .copied()
+                        == Some(pid)
+                {
                     t
                 } else {
                     -1

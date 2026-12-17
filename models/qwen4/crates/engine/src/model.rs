@@ -36,10 +36,7 @@ use crate::{
         GrammarDriver, MtpHead, MtpReport, PromptLookupDrafter, SamplingConfig,
         StreamGenerationStats,
     },
-    paged_kv::{
-        PAGE_MASK, PAGE_SHIFT, PAGE_TOKENS, PagedKvConfig, QsaKvMode,
-        partition_indices_by_hot_pages,
-    },
+    paged_kv::{PAGE_MASK, PAGE_SHIFT, PAGE_TOKENS, PagePartitionPlan, PagedKvConfig, QsaKvMode},
     session::{StreamSession, StreamStepOutcome},
     vocab::{ModelLoadOptions, VocabProjectionMap, build_zh_en_vocab_keep_ids},
 };
@@ -13291,8 +13288,9 @@ pub(crate) fn encode_qsa_block_nvme<B: Backend>(
             return Ok(());
         }
         if pool.placement() == Placement::Host {
-            // Apple Metal unified memory: zero-copy direct `pwrite` from GPU buffer!
+            // Apple Metal unified memory: zero-copy direct (parallel) `pwrite` from GPU buffer!
             let bytes = pool.as_bytes()?;
+            let mut batch_pages: Vec<(u32, &[u8])> = Vec::with_capacity(evicted.len());
             for ev in evicted {
                 if ev.dirty {
                     let off = (ev.phys_page as usize)
@@ -13308,9 +13306,10 @@ pub(crate) fn encode_qsa_block_nvme<B: Backend>(
                     let slice = bytes.get(off..end).ok_or_else(|| {
                         EngineError::InvalidInput("kv_pool page slice out of bounds".to_owned())
                     })?;
-                    cs.write_page(ev.logical_page, slice)?;
+                    batch_pages.push((ev.logical_page, slice));
                 }
             }
+            cs.write_pages_batch(&batch_pages)?;
         } else {
             // NVIDIA CUDA discrete VRAM: 40 KiB D2H DMA via reusable host staging buffer.
             let mut stage = vec![0_u8; page_bytes];
@@ -13338,21 +13337,40 @@ pub(crate) fn encode_qsa_block_nvme<B: Backend>(
             return Ok(());
         }
         if pool.placement() == Placement::Host {
-            // Apple Metal unified memory: zero-copy direct `pread` straight into GPU buffer!
+            // Apple Metal unified memory: zero-copy direct (parallel) `pread` into GPU buffer!
             let bytes = pool.as_mut_bytes()?;
-            for flt in faulted {
-                let off = (flt.phys_page as usize)
-                    .checked_mul(page_bytes)
-                    .ok_or_else(|| {
-                        EngineError::InvalidInput("kv_pool page byte offset overflow".to_owned())
+            if faulted.len() < 8 {
+                for flt in faulted {
+                    let off = (flt.phys_page as usize)
+                        .checked_mul(page_bytes)
+                        .ok_or_else(|| {
+                            EngineError::InvalidInput(
+                                "kv_pool page byte offset overflow".to_owned(),
+                            )
+                        })?;
+                    let end = off.checked_add(page_bytes).ok_or_else(|| {
+                        EngineError::InvalidInput("kv_pool page byte end overflow".to_owned())
                     })?;
-                let end = off.checked_add(page_bytes).ok_or_else(|| {
-                    EngineError::InvalidInput("kv_pool page byte end overflow".to_owned())
-                })?;
-                let slice = bytes.get_mut(off..end).ok_or_else(|| {
-                    EngineError::InvalidInput("kv_pool page slice out of bounds".to_owned())
-                })?;
-                cs.read_page(flt.logical_page, slice)?;
+                    let slice = bytes.get_mut(off..end).ok_or_else(|| {
+                        EngineError::InvalidInput("kv_pool page slice out of bounds".to_owned())
+                    })?;
+                    cs.read_page(flt.logical_page, slice)?;
+                }
+            } else {
+                let mut pp_to_lp: Vec<Option<u32>> = vec![None; bytes.len() / page_bytes];
+                for flt in faulted {
+                    let slot = pp_to_lp.get_mut(flt.phys_page as usize).ok_or_else(|| {
+                        EngineError::InvalidInput("kv_pool phys_page out of bounds".to_owned())
+                    })?;
+                    *slot = Some(flt.logical_page);
+                }
+                let mut jobs: Vec<(u32, &mut [u8])> = Vec::with_capacity(faulted.len());
+                for (pp, slice) in bytes.chunks_exact_mut(page_bytes).enumerate() {
+                    if let Some(lp) = pp_to_lp.get(pp).copied().flatten() {
+                        jobs.push((lp, slice));
+                    }
+                }
+                cs.read_pages_batch(&mut jobs)?;
             }
         } else {
             // NVIDIA CUDA discrete VRAM: `pread` -> 40 KiB stream-ordered H2D DMA into HBM!
@@ -13572,7 +13590,7 @@ pub(crate) fn encode_qsa_block_nvme<B: Backend>(
         .is_none_or(|b| b.len_bytes() < idx_bytes);
     if need_grow_idx {
         // Flush any in-flight GPU work referencing the old `host_tok_idx_buf` before replacing it.
-        let prev = std::mem::replace(batch, ctx.begin_concurrent_batch(false)?);
+        let prev = std::mem::replace(batch, ctx.begin_concurrent_batch(true)?);
         prev.commit_and_wait()?;
         *host_tok_idx_buf = Some(ctx.alloc_buffer(idx_bytes.max(64), Placement::Host)?);
     }
@@ -13609,10 +13627,10 @@ pub(crate) fn encode_qsa_block_nvme<B: Backend>(
 
     // Commit & wait so `kv_pool` (new tail tokens) and `idx_buf` (selected logical indices) are
     // visible to the CPU before paging.
-    let prev = std::mem::replace(batch, ctx.begin_concurrent_batch(false)?);
+    let prev = std::mem::replace(batch, ctx.begin_concurrent_batch(true)?);
     prev.commit_and_wait()?;
 
-    let logical_indices: Vec<i32> = if is_sparse {
+    let mut logical_indices: Vec<i32> = if is_sparse {
         let raw = idx_buf.as_bytes()?;
         let mut out = Vec::with_capacity(n_idx_elems);
         for &chunk in raw
@@ -13637,13 +13655,25 @@ pub(crate) fn encode_qsa_block_nvme<B: Backend>(
         out
     };
 
-    let mut passes =
-        partition_indices_by_hot_pages(&logical_indices, page_table.hot_pages() as usize);
-    if passes.len() == 1 {
-        let outcome = page_table.remap_token_indices(&mut passes[0])?;
+    let plan = PagePartitionPlan::build(&logical_indices, page_table)?;
+    let num_passes = plan.num_passes();
+    if num_passes == 1 {
+        let outcome = page_table.ensure_pages_resident(plan.pass_pages(0))?;
         flush_evicted(&outcome.evicted, kv_pool, cold_store)?;
         load_faulted(&outcome.faulted, kv_pool, cold_store)?;
-        idx_buf.write_slice(&passes[0])?;
+        let l2p = page_table.logical_to_phys_slice();
+        for slot in &mut logical_indices {
+            let t = *slot;
+            if t >= 0 {
+                let tok = t as u32;
+                let lp = (tok >> PAGE_SHIFT) as usize;
+                let pp = l2p.get(lp).copied().unwrap_or(-1);
+                if pp >= 0 {
+                    *slot = (((pp as u32) << PAGE_SHIFT) | (tok & PAGE_MASK)) as i32;
+                }
+            }
+        }
+        idx_buf.write_slice(&logical_indices)?;
         pipes.qsa_indexed_sdpa_q4_with_sel_k(
             batch,
             q_v,
@@ -13661,7 +13691,8 @@ pub(crate) fn encode_qsa_block_nvme<B: Backend>(
         if !dirty_pages.is_empty() {
             if kv_pool.placement() == Placement::Host {
                 let bytes = kv_pool.as_bytes()?;
-                for (lp, pp) in dirty_pages {
+                let mut batch_pages: Vec<(u32, &[u8])> = Vec::with_capacity(dirty_pages.len());
+                for &(lp, pp) in &dirty_pages {
                     let off = (pp as usize).checked_mul(page_bytes).ok_or_else(|| {
                         EngineError::InvalidInput("kv_pool dirty page offset overflow".to_owned())
                     })?;
@@ -13673,7 +13704,10 @@ pub(crate) fn encode_qsa_block_nvme<B: Backend>(
                             "kv_pool dirty page slice out of bounds".to_owned(),
                         )
                     })?;
-                    cold_store.write_page(lp, slice)?;
+                    batch_pages.push((lp, slice));
+                }
+                cold_store.write_pages_batch(&batch_pages)?;
+                for &(_, pp) in &dirty_pages {
                     page_table.mark_clean(pp);
                 }
             } else {
@@ -13703,13 +13737,19 @@ pub(crate) fn encode_qsa_block_nvme<B: Backend>(
             .as_ref()
             .ok_or_else(|| EngineError::InvalidInput("missing q4_accum_buf".to_owned()))?;
 
-        let num_passes = passes.len();
-        for (pass_idx, pass_indices) in passes.iter_mut().enumerate() {
+        let mut pass_buf = vec![-1_i32; n_idx_elems];
+        for pass_idx in 0..num_passes {
             page_table.unpin_all();
-            let outcome = page_table.remap_token_indices(pass_indices)?;
+            let outcome = page_table.ensure_pages_resident(plan.pass_pages(pass_idx))?;
             flush_evicted(&outcome.evicted, kv_pool, cold_store)?;
             load_faulted(&outcome.faulted, kv_pool, cold_store)?;
-            idx_buf.write_slice(pass_indices)?;
+            plan.fill_pass_remapped(
+                &logical_indices,
+                pass_idx as u16,
+                page_table.logical_to_phys_slice(),
+                &mut pass_buf,
+            );
+            idx_buf.write_slice(&pass_buf)?;
             let pass_flags =
                 u32::from(pass_idx == 0) | (u32::from(pass_idx + 1 == num_passes) << 1);
             pipes.qsa_indexed_sdpa_q4_accum(
@@ -13725,7 +13765,7 @@ pub(crate) fn encode_qsa_block_nvme<B: Backend>(
                 pass_flags,
             )?;
             if pass_idx + 1 < num_passes {
-                let step_batch = std::mem::replace(batch, ctx.begin_concurrent_batch(false)?);
+                let step_batch = std::mem::replace(batch, ctx.begin_concurrent_batch(true)?);
                 step_batch.commit_and_wait()?;
             }
         }
