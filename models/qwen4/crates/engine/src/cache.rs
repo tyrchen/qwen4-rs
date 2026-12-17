@@ -1910,36 +1910,148 @@ impl<B: Backend> ModelCache<B> {
             }
         }
 
-        if let Some(LayerCache::Qsa {
-            k_cache: sk,
-            v_cache: sv,
-            pending_k: spk,
-            block_keys: sbk,
-            max_ctx: smax,
-            offset: so,
-        }) = &self.mtp_layer
-        {
-            let mtp_dst_max = (*so)
-                .saturating_add(256)
-                .next_power_of_two()
-                .clamp(512, (*smax).max(512))
-                .max(dst_max_ctx);
-            let mut dm = Self::new_qsa_layer(ctx, cfg, mtp_dst_max)?;
-            if let LayerCache::Qsa {
-                k_cache: dk,
-                v_cache: dv,
-                pending_k: dpk,
-                block_keys: dbk,
-                max_ctx: dmax,
-                offset: doff,
-            } = &mut dm
-            {
-                copy_qsa_active(
-                    &mut batch, sk, sv, spk, sbk, *so, *smax, dk, dv, dpk, dbk, *dmax,
-                )?;
-                *doff = *so;
+        match &self.mtp_layer {
+            Some(LayerCache::Qsa {
+                k_cache: sk,
+                v_cache: sv,
+                pending_k: spk,
+                block_keys: sbk,
+                max_ctx: smax,
+                offset: so,
+            }) => {
+                let mtp_dst_max = (*so)
+                    .saturating_add(256)
+                    .next_power_of_two()
+                    .clamp(512, (*smax).max(512))
+                    .max(dst_max_ctx);
+                let mut dm = Self::new_qsa_layer(ctx, cfg, mtp_dst_max)?;
+                if let LayerCache::Qsa {
+                    k_cache: dk,
+                    v_cache: dv,
+                    pending_k: dpk,
+                    block_keys: dbk,
+                    max_ctx: dmax,
+                    offset: doff,
+                } = &mut dm
+                {
+                    copy_qsa_active(
+                        &mut batch, sk, sv, spk, sbk, *so, *smax, dk, dv, dpk, dbk, *dmax,
+                    )?;
+                    *doff = *so;
+                }
+                dst.mtp_layer = Some(dm);
             }
-            dst.mtp_layer = Some(dm);
+            Some(LayerCache::QsaPaged {
+                k_pool: sk,
+                v_pool: sv,
+                pending_k: spk,
+                block_keys: sbk,
+                page_table: spt,
+                offset: so,
+                ..
+            }) => {
+                let pcfg =
+                    PagedKvConfig::new(spt.max_ctx(), spt.hot_pages(), QsaKvMode::PagedBf16)?;
+                let mut dm = Self::new_qsa_paged_layer(ctx, cfg, &pcfg)?;
+                if let LayerCache::QsaPaged {
+                    k_pool: dk,
+                    v_pool: dv,
+                    pending_k: dpk,
+                    block_keys: dbk,
+                    page_table_buf: dpt_buf,
+                    page_table: dpt,
+                    offset: doff,
+                    ..
+                } = &mut dm
+                {
+                    copy_buf(&mut batch, sk, dk)?;
+                    copy_buf(&mut batch, sv, dv)?;
+                    copy_buf(&mut batch, spk, dpk)?;
+                    let cur_blocks = *so / r;
+                    if cur_blocks > 0 {
+                        let copy_blocks = cur_blocks
+                            .next_multiple_of(4)
+                            .min(spt.max_ctx() / r)
+                            .min(dpt.max_ctx() / r);
+                        pipes.copy_bf16_slice(
+                            &mut batch,
+                            sbk.view(),
+                            dbk.view(),
+                            0,
+                            0,
+                            copy_blocks * idx_d,
+                        )?;
+                    }
+                    *dpt = spt.clone();
+                    dpt_buf.write_slice(dpt.logical_to_phys_slice())?;
+                    *doff = *so;
+                }
+                dst.mtp_layer = Some(dm);
+            }
+            Some(LayerCache::QsaPagedQ4 {
+                kv_pool: skv,
+                pending_k: spk,
+                block_keys_i8: sbk_i8,
+                block_scales: sbk_sc,
+                page_table: spt,
+                cold_store: scs,
+                offset: so,
+                ..
+            }) => {
+                let mode = if scs.is_some() {
+                    QsaKvMode::PagedQ4Nvme
+                } else {
+                    QsaKvMode::PagedQ4
+                };
+                let pcfg = PagedKvConfig::new(spt.max_ctx(), spt.hot_pages(), mode)?;
+                let cow_store = match scs {
+                    Some(cs) => Some(cs.fork_cow()?),
+                    None => None,
+                };
+                let mut dm = Self::new_qsa_paged_layer_with_store(ctx, cfg, &pcfg, cow_store)?;
+                if let LayerCache::QsaPagedQ4 {
+                    kv_pool: dkv,
+                    pending_k: dpk,
+                    block_keys_i8: dbk_i8,
+                    block_scales: dbk_sc,
+                    page_table_buf: dpt_buf,
+                    page_table: dpt,
+                    offset: doff,
+                    ..
+                } = &mut dm
+                {
+                    copy_buf(&mut batch, skv, dkv)?;
+                    copy_buf(&mut batch, spk, dpk)?;
+                    let cur_blocks = *so / r;
+                    if cur_blocks > 0 {
+                        let copy_blocks = cur_blocks
+                            .next_multiple_of(4)
+                            .min(spt.max_ctx() / r)
+                            .min(dpt.max_ctx() / r);
+                        pipes.copy_bf16_slice(
+                            &mut batch,
+                            sbk_i8.view(),
+                            dbk_i8.view(),
+                            0,
+                            0,
+                            copy_blocks * (idx_d / 2),
+                        )?;
+                        pipes.copy_bf16_slice(
+                            &mut batch,
+                            sbk_sc.view(),
+                            dbk_sc.view(),
+                            0,
+                            0,
+                            copy_blocks,
+                        )?;
+                    }
+                    *dpt = spt.clone();
+                    dpt_buf.write_slice(dpt.logical_to_phys_slice())?;
+                    *doff = *so;
+                }
+                dst.mtp_layer = Some(dm);
+            }
+            _ => {}
         }
 
         if let Some(lh) = &self.last_h {
@@ -2042,6 +2154,20 @@ impl<B: Backend> ModelCache<B> {
             .ok(),
             _ => None,
         })
+    }
+
+    /// Allocates an MTP QSA layer matching this cache's QSA storage mode (contiguous BF16,
+    /// paged BF16, paged Q4, or paged Q4 + NVMe).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or GPU allocation errors.
+    pub fn new_mtp_layer(&self, ctx: &B, cfg: &TextConfig) -> Result<LayerCache<B>> {
+        if let Some(pcfg) = self.paged_kv_config() {
+            Self::new_qsa_paged_layer(ctx, cfg, &pcfg)
+        } else {
+            Self::new_qsa_layer(ctx, cfg, self.max_ctx)
+        }
     }
 
     /// Returns a safe prefill chunk size capped so a single chunk never touches more logical pages

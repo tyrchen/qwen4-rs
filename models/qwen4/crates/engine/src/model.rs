@@ -1339,6 +1339,12 @@ impl<B: Backend> Qwen4Model<B> {
         self.lm_head.out_dim()
     }
 
+    /// Returns the configured QSA KV storage mode (`ContiguousBf16` by default).
+    #[must_use]
+    pub const fn paged_kv_mode(&self) -> QsaKvMode {
+        self.paged_kv_mode
+    }
+
     /// Returns the configured storage precision for Gated DeltaNet recurrent states.
     #[must_use]
     pub const fn gdn_state_dtype(&self) -> GdnStateDtype {
@@ -1617,11 +1623,7 @@ impl<B: Backend> Qwen4Model<B> {
 
         let use_mtp = self.mtp.is_some();
         if use_mtp && cache.mtp_layer.is_none() {
-            cache.mtp_layer = Some(if let Some(pcfg) = cache.paged_kv_config() {
-                ModelCache::new_qsa_paged_layer(&*self.ctx, tc, &pcfg)?
-            } else {
-                ModelCache::new_qsa_layer(&*self.ctx, tc, cache.max_ctx)?
-            });
+            cache.mtp_layer = Some(cache.new_mtp_layer(&*self.ctx, tc)?);
         }
 
         let prefill_chunk = cache.max_prefill_chunk(512);
@@ -1688,7 +1690,8 @@ impl<B: Backend> Qwen4Model<B> {
             ) {
                 if had_prev {
                     let first_id_v = ids_buf.slice(0, 4)?;
-                    mtp.encode_step(
+                    mtp.encode_step_nvme(
+                        &*self.ctx,
                         &mut batch,
                         &self.pipes,
                         tc,
@@ -1698,6 +1701,8 @@ impl<B: Backend> Qwen4Model<B> {
                         1,
                         mtp_c,
                         &scratch,
+                        &mut cache.host_tok_idx_buf,
+                        &mut cache.q4_accum_buf,
                         None,
                         None,
                     )?;
@@ -1705,7 +1710,8 @@ impl<B: Backend> Qwen4Model<B> {
                 if cs > 1 {
                     let h_prefix = ph.slice(0, ((cs - 1) as usize) * (hc_d as usize) * 2)?;
                     let ids_shift = ids_buf.slice(4, ((cs - 1) as usize) * 4)?;
-                    mtp.encode_step(
+                    mtp.encode_step_nvme(
+                        &*self.ctx,
                         &mut batch,
                         &self.pipes,
                         tc,
@@ -1715,6 +1721,8 @@ impl<B: Backend> Qwen4Model<B> {
                         cs - 1,
                         mtp_c,
                         &scratch,
+                        &mut cache.host_tok_idx_buf,
+                        &mut cache.q4_accum_buf,
                         None,
                         None,
                     )?;
@@ -10573,7 +10581,7 @@ impl<B: Backend> Qwen4Model<B> {
         let m_verify = u32::try_from(k_depth + 1).unwrap_or(3);
 
         if use_mtp && cache.mtp_layer.is_none() {
-            cache.mtp_layer = Some(ModelCache::new_qsa_layer(&*self.ctx, tc, cache.max_ctx)?);
+            cache.mtp_layer = Some(cache.new_mtp_layer(&*self.ctx, tc)?);
         }
 
         // Track history frequencies for repetition/presence/frequency penalties if enabled.
@@ -10600,8 +10608,8 @@ impl<B: Backend> Qwen4Model<B> {
             .map(|&id| i32::try_from(id).unwrap_or(0))
             .collect();
 
-        const PREFILL_CHUNK: usize = 512;
-        let prefill_max_s = u32::try_from(prompt_i32.len().clamp(1, PREFILL_CHUNK)).unwrap_or(1);
+        let prefill_chunk = cache.max_prefill_chunk(512);
+        let prefill_max_s = u32::try_from(prompt_i32.len().clamp(1, prefill_chunk)).unwrap_or(1);
         let prefill_scratch = self.new_scratch_for_ctx(prefill_max_s, cache.max_ctx)?;
         let mut ids_buf = self
             .ctx
@@ -10633,8 +10641,8 @@ impl<B: Backend> Qwen4Model<B> {
         };
         let mut had_prev_chunk_h = cache.processed_tokens > 0;
 
-        let total_chunks = prompt_i32.chunks(PREFILL_CHUNK).len();
-        for (ci, chunk) in prompt_i32.chunks(PREFILL_CHUNK).enumerate() {
+        let total_chunks = prompt_i32.chunks(prefill_chunk).len();
+        for (ci, chunk) in prompt_i32.chunks(prefill_chunk).enumerate() {
             let is_last_chunk = ci + 1 == total_chunks;
             let cs = u32::try_from(chunk.len()).unwrap_or(1);
             ids_buf.write_slice(chunk)?;
@@ -10691,7 +10699,8 @@ impl<B: Backend> Qwen4Model<B> {
             ) {
                 if had_prev_chunk_h {
                     let first_id_v = ids_buf.slice(0, 4)?;
-                    mtp.encode_step(
+                    mtp.encode_step_nvme(
+                        &*self.ctx,
                         &mut batch,
                         &self.pipes,
                         tc,
@@ -10701,6 +10710,8 @@ impl<B: Backend> Qwen4Model<B> {
                         1,
                         mtp_c,
                         &prefill_scratch,
+                        &mut cache.host_tok_idx_buf,
+                        &mut cache.q4_accum_buf,
                         None,
                         None,
                     )?;
@@ -10708,7 +10719,8 @@ impl<B: Backend> Qwen4Model<B> {
                 if cs > 1 {
                     let h_prefix = ph.slice(0, ((cs - 1) as usize) * (hc_d as usize) * 2)?;
                     let ids_shift = ids_buf.slice(4, ((cs - 1) as usize) * 4)?;
-                    mtp.encode_step(
+                    mtp.encode_step_nvme(
+                        &*self.ctx,
                         &mut batch,
                         &self.pipes,
                         tc,
@@ -10718,6 +10730,8 @@ impl<B: Backend> Qwen4Model<B> {
                         cs - 1,
                         mtp_c,
                         &prefill_scratch,
+                        &mut cache.host_tok_idx_buf,
+                        &mut cache.q4_accum_buf,
                         None,
                         None,
                     )?;
@@ -11006,10 +11020,11 @@ impl<B: Backend> Qwen4Model<B> {
         let mut total_accepted = 0_usize;
         let mut verify_cycles = 0_usize;
         let mut prompt_lookup_cycles = 0_usize;
-        let mut mtp_synced_offset: u32 = match cache.mtp_layer.as_ref() {
-            Some(LayerCache::Qsa { offset, .. }) => *offset,
-            _ => 0,
-        };
+        let mut mtp_synced_offset: u32 = cache
+            .mtp_layer
+            .as_ref()
+            .and_then(LayerCache::qsa_offset)
+            .unwrap_or(0);
         let mut prev_qsa_offsets = vec![0_u32; cache.layers.len()];
         let mut pending_rollback: Option<u32> = None;
         let mut verify_ids_arr = [0_i32; 8];
@@ -11095,7 +11110,8 @@ impl<B: Backend> Qwen4Model<B> {
                 if let Some(mtp_c) = cache.mtp_layer.as_mut() {
                     let h_slice =
                         saved_verify_h.slice(0, (sync_len as usize) * (hc_d as usize) * 2)?;
-                    mtp.encode_step(
+                    mtp.encode_step_nvme(
+                        &*self.ctx,
                         &mut batch,
                         &self.pipes,
                         tc,
@@ -11105,6 +11121,8 @@ impl<B: Backend> Qwen4Model<B> {
                         sync_len,
                         mtp_c,
                         &verify_scratch,
+                        &mut cache.host_tok_idx_buf,
+                        &mut cache.q4_accum_buf,
                         None,
                         None,
                     )?;
@@ -11117,7 +11135,8 @@ impl<B: Backend> Qwen4Model<B> {
                 })?;
 
                 let h_slice = saved_verify_h.slice(0, (sync_len as usize) * (hc_d as usize) * 2)?;
-                mtp.encode_step(
+                mtp.encode_step_nvme(
+                    &*self.ctx,
                     &mut batch,
                     &self.pipes,
                     tc,
@@ -11127,6 +11146,8 @@ impl<B: Backend> Qwen4Model<B> {
                     sync_len,
                     mtp_c,
                     &verify_scratch,
+                    &mut cache.host_tok_idx_buf,
+                    &mut cache.q4_accum_buf,
                     Some(mtp_chain_h[0].view()),
                     Some((
                         draft_tok_bufs[0].view(),
@@ -11147,7 +11168,8 @@ impl<B: Backend> Qwen4Model<B> {
                 for j in 1..cur_k {
                     let prev_h_slot = (j - 1) & 1;
                     let next_h_slot = j & 1;
-                    mtp.encode_step(
+                    mtp.encode_step_nvme(
+                        &*self.ctx,
                         &mut batch,
                         &self.pipes,
                         tc,
@@ -11157,6 +11179,8 @@ impl<B: Backend> Qwen4Model<B> {
                         1,
                         mtp_c,
                         &verify_scratch,
+                        &mut cache.host_tok_idx_buf,
+                        &mut cache.q4_accum_buf,
                         Some(mtp_chain_h[next_h_slot].view()),
                         Some((
                             draft_tok_bufs[j].view(),
@@ -11176,7 +11200,11 @@ impl<B: Backend> Qwen4Model<B> {
             }
 
             // Rewind MTP QSA cache back to `mtp_synced_offset`.
-            if let Some(LayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut() {
+            if let Some(offset) = cache
+                .mtp_layer
+                .as_mut()
+                .and_then(LayerCache::qsa_offset_mut)
+            {
                 *offset = mtp_synced_offset;
             }
 

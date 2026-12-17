@@ -1332,7 +1332,9 @@ fn run_gpu_thread(
                 pack_count += 1;
             }
 
-            if pack_count >= 2 {
+            if pack_count >= 2
+                && model.paged_kv_mode() == qwen4_rs_engine::QsaKvMode::ContiguousBf16
+            {
                 let prefill_t0 = Instant::now();
                 let mut batch_reqs: Vec<GenerateCommand> = Vec::with_capacity(pack_count);
                 let mut batch_caches: Vec<EngineCache> = Vec::with_capacity(pack_count);
@@ -1618,7 +1620,27 @@ fn run_gpu_thread(
             .filter_map(|(i, s)| s.session.is_decode_ready().then_some(i))
             .collect();
 
-        if decode_indices.len() == 1 && active_sessions.len() == 1 {
+        // Paged Q4/NVMe sessions run through native solo `StreamSession::step` (full MTP +
+        // on-demand cold-page paging) rather than contiguous pointer-table batched kernels.
+        let has_paged_decode = decode_indices
+            .iter()
+            .any(|&i| active_sessions[i].cache.paged_kv_config().is_some());
+        if has_paged_decode && decode_indices.len() >= 2 {
+            let idx = decode_indices[0];
+            let mut active = active_sessions.remove(idx);
+            let outcome = step_solo_session(&model, &mut active, 1, &mut prefix_cache);
+            handle_session_outcome(
+                &model,
+                &message_end_tokens,
+                &metrics,
+                &mut peak_gpu_bytes,
+                &mut state_pool,
+                &mut prefix_cache,
+                &mut active_sessions,
+                active,
+                outcome,
+            );
+        } else if decode_indices.len() == 1 && active_sessions.len() == 1 {
             let mut active = active_sessions.remove(0);
             let quantum = if pending_gens.is_empty() {
                 SOLO_DECODE_QUANTUM
