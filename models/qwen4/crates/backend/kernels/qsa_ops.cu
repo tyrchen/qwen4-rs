@@ -73,19 +73,19 @@ __device__ __forceinline__ float dot8(const float* q, F4 a, F4 b) {
 // ---------------------------------------------------------------------------------------------
 // 1. Q/K RMSNorm + partial NeoX RoPE + direct KV-cache write. One warp per (head slot, token).
 // ---------------------------------------------------------------------------------------------
-__device__ __forceinline__ void qk_norm_rope_kv_write(const bfloat* __restrict__ proj_all,
-                                                      const bfloat* __restrict__ q_w,
-                                                      const bfloat* __restrict__ k_w,
-                                                      bfloat* __restrict__ q_out,
-                                                      bfloat* __restrict__ k_cache,
-                                                      bfloat* __restrict__ v_cache,
-                                                      const QsaParams& p, uint lane,
-                                                      uint head_slot, uint s) {
+__device__ __forceinline__ void qk_norm_rope_kv_write_at(const bfloat* __restrict__ proj_all,
+                                                         const bfloat* __restrict__ q_w,
+                                                         const bfloat* __restrict__ k_w,
+                                                         bfloat* __restrict__ q_out,
+                                                         bfloat* __restrict__ k_cache,
+                                                         bfloat* __restrict__ v_cache,
+                                                         const QsaParams& p, uint lane,
+                                                         uint head_slot, uint s, uint rope_pos,
+                                                         uint kv_pos) {
     const usize tok_base = usize(s) * usize(p.in_stride);
-    const uint kv_pos = p.offset + s;
 
     if (head_slot >= p.HQ + p.HK) {
-        // V head: 4-wide bf16 copy into v_cache[vh, offset + s, 0..D].
+        // V head: 4-wide bf16 copy into v_cache[vh, kv_pos, 0..D].
         const uint vh = head_slot - (p.HQ + p.HK);
         const bfloat* v_in = proj_all + tok_base + p.v_off + usize(vh) * usize(p.D);
         bfloat* v_dst = v_cache + (usize(vh) * usize(p.max_ctx) + usize(kv_pos)) * usize(p.D);
@@ -118,7 +118,7 @@ __device__ __forceinline__ void qk_norm_rope_kv_write(const bfloat* __restrict__
         const float inv_rms = rsqrtf(simd_sum(sq) * (1.0f / 256.0f) + p.eps);
         const float x0 = xv[0] * inv_rms * float(w_ptr[lane]);
         const float x1 = xv[1] * inv_rms * float(w_ptr[lane + 32]);
-        const float angle = float(kv_pos) * exp2f(float(lane) * p.log_theta_inv);
+        const float angle = float(rope_pos) * exp2f(float(lane) * p.log_theta_inv);
         float s_val;
         float c_val;
         sincosf(angle, &s_val, &c_val);
@@ -139,7 +139,7 @@ __device__ __forceinline__ void qk_norm_rope_kv_write(const bfloat* __restrict__
     }
     const float inv_rms = rsqrtf(simd_sum(sq) / float(p.D) + p.eps);
 
-    const float pos = float(kv_pos);
+    const float pos = float(rope_pos);
     const uint half_rot = p.rotary_dim >> 1;
     for (uint j = lane; j < half_rot; j += 32) {
         const float x0 = float(in_ptr[j]) * inv_rms * float(w_ptr[j]);
@@ -154,6 +154,19 @@ __device__ __forceinline__ void qk_norm_rope_kv_write(const bfloat* __restrict__
     for (uint d = p.rotary_dim + lane; d < p.D; d += 32) {
         out_ptr[d] = bfloat(float(in_ptr[d]) * inv_rms * float(w_ptr[d]));
     }
+}
+
+__device__ __forceinline__ void qk_norm_rope_kv_write(const bfloat* __restrict__ proj_all,
+                                                      const bfloat* __restrict__ q_w,
+                                                      const bfloat* __restrict__ k_w,
+                                                      bfloat* __restrict__ q_out,
+                                                      bfloat* __restrict__ k_cache,
+                                                      bfloat* __restrict__ v_cache,
+                                                      const QsaParams& p, uint lane,
+                                                      uint head_slot, uint s) {
+    const uint pos = p.offset + s;
+    qk_norm_rope_kv_write_at(proj_all, q_w, k_w, q_out, k_cache, v_cache, p, lane, head_slot, s,
+                             pos, pos);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -666,4 +679,103 @@ Q4_KERNEL qsa_dense_sdpa_gated_batched_native(Q4_GRID_PARAM, const bfloat* __res
         0u,
         make_uint3(0u, tgid.y, 0u)
     );
+}
+
+// 6. Paged Q/K RMSNorm + partial NeoX RoPE + indirect hot-pool KV write.
+Q4_KERNEL qsa_qk_norm_rope_kv_write_paged_native(Q4_GRID_PARAM,
+                                                 const bfloat* __restrict__ proj_all,
+                                                 const bfloat* __restrict__ q_w,
+                                                 const bfloat* __restrict__ k_w,
+                                                 bfloat* __restrict__ q_out,
+                                                 bfloat* __restrict__ k_cache,
+                                                 bfloat* __restrict__ v_cache,
+                                                 const uint* __restrict__ dst_slots,
+                                                 const qsa_ops_detail::QsaParams p) {
+    using namespace qsa_ops_detail;
+    (void)q4_threads_per_grid;
+    const uint3 gid = thread_position_in_grid();
+    const uint head_slot = gid.y;
+    const uint s = gid.z;
+    if (s >= p.S || head_slot >= p.HQ + 2u * p.HK) {
+        return;
+    }
+    const uint phys_pos = dst_slots[s];
+    if (phys_pos >= p.max_ctx) {
+        return;
+    }
+    qk_norm_rope_kv_write_at(proj_all, q_w, k_w, q_out, k_cache, v_cache, p,
+                             thread_index_in_simdgroup(), head_slot, s, p.offset + s, phys_pos);
+}
+
+struct QsaRemapParams {
+    uint n_elems;
+    uint num_logical_pages;
+    uint page_shift;
+    uint page_mask;
+};
+
+// 7. In-place virtual -> physical token index remapping via page table.
+Q4_KERNEL qsa_remap_tok_indices_native(Q4_GRID_PARAM, int* __restrict__ tok_indices,
+                                       const int* __restrict__ logical_to_phys_page,
+                                       const QsaRemapParams p) {
+    (void)q4_threads_per_grid;
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= p.n_elems) {
+        return;
+    }
+    const int t = tok_indices[gid];
+    if (t < 0) {
+        return;
+    }
+    const uint lp = static_cast<uint>(t) >> p.page_shift;
+    if (lp >= p.num_logical_pages) {
+        tok_indices[gid] = -1;
+        return;
+    }
+    const int pp = logical_to_phys_page[lp];
+    if (pp < 0) {
+        tok_indices[gid] = -1;
+        return;
+    }
+    tok_indices[gid] =
+        static_cast<int>((static_cast<uint>(pp) << p.page_shift) | (static_cast<uint>(t) & p.page_mask));
+}
+
+struct QsaDenseIdxParams {
+    uint s;
+    uint sel_k;
+    uint offset;
+    uint num_logical_pages;
+    uint page_shift;
+    uint page_mask;
+};
+
+// 8. Causal dense paged token index builder (fills `tok_indices[s, sel_k]` on GPU).
+Q4_KERNEL qsa_fill_dense_paged_indices_native(Q4_GRID_PARAM, int* __restrict__ tok_indices,
+                                              const int* __restrict__ logical_to_phys_page,
+                                              const QsaDenseIdxParams p) {
+    (void)q4_threads_per_grid;
+    const uint gid = thread_position_in_grid().x;
+    const uint total = p.s * p.sel_k;
+    if (gid >= total) {
+        return;
+    }
+    const uint row = gid / p.sel_k;
+    const uint col = gid - row * p.sel_k;
+    if (col > p.offset + row) {
+        tok_indices[gid] = -1;
+        return;
+    }
+    const uint lp = col >> p.page_shift;
+    if (lp >= p.num_logical_pages) {
+        tok_indices[gid] = -1;
+        return;
+    }
+    const int pp = logical_to_phys_page[lp];
+    if (pp < 0) {
+        tok_indices[gid] = -1;
+        return;
+    }
+    tok_indices[gid] =
+        static_cast<int>((static_cast<uint>(pp) << p.page_shift) | (col & p.page_mask));
 }

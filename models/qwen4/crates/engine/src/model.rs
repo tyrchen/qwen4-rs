@@ -23,19 +23,20 @@ use qwen4_rs_backend::{
     CommandList, DeviceBuffer, DeviceCaps, DeviceView, EmbedParams, GdnParams,
     GdnVarlenPrefillSlotDesc, HcMixParams, HcNormParams, IndexerParams, KernelEncoder,
     MTP_SPARSE_DIST_M, MarlinWeight, MoeParams, PendingWork, Placement, PleGateParams,
-    PleHashParams, QsaParams, QuantWeight, Qwen4Backend, Qwen4Kernels, Qwen4QuantExt,
-    Qwen4WeightsExt, ResidencySet, SafetensorsRepo,
+    PleHashParams, QsaDenseIdxParams, QsaParams, QsaRemapParams, QuantWeight, Qwen4Backend,
+    Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, ResidencySet, SafetensorsRepo,
 };
 use qwen4_rs_core::{DenseBits, PleBits, SamplingParams, VocabFilter};
 
 use crate::{
-    cache::{GdnStateDtype, LayerCache, ModelCache, Scratch, VerifyTrace},
+    cache::{GdnStateDtype, LayerCache, MAX_PAGED_WRITE_SLOTS, ModelCache, Scratch, VerifyTrace},
     config::{NgramLayout, Qwen4Config, TextConfig},
     error::{EngineError, Result},
     mtp::{
         GrammarDriver, MtpHead, MtpReport, PromptLookupDrafter, SamplingConfig,
         StreamGenerationStats,
     },
+    paged_kv::{PAGE_MASK, PAGE_SHIFT},
     session::{StreamSession, StreamStepOutcome},
     vocab::{ModelLoadOptions, VocabProjectionMap, build_zh_en_vocab_keep_ids},
 };
@@ -3217,7 +3218,7 @@ impl<B: Backend> Qwen4Model<B> {
                                 *ple_active = nxt_p;
                             }
                         }
-                        LayerCache::Qsa { offset, .. } => {
+                        LayerCache::Qsa { offset, .. } | LayerCache::QsaPaged { offset, .. } => {
                             *offset += 2;
                         }
                     }
@@ -3254,7 +3255,7 @@ impl<B: Backend> Qwen4Model<B> {
                                 *ple_active = 1 - *ple_active;
                             }
                         }
-                        LayerCache::Qsa { offset, .. } => {
+                        LayerCache::Qsa { offset, .. } | LayerCache::QsaPaged { offset, .. } => {
                             *offset += 1;
                         }
                     }
@@ -4892,7 +4893,7 @@ impl<B: Backend> Qwen4Model<B> {
                                 *ple_active = nxt_p;
                             }
                         }
-                        LayerCache::Qsa { offset, .. } => {
+                        LayerCache::Qsa { offset, .. } | LayerCache::QsaPaged { offset, .. } => {
                             *offset += 3;
                         }
                     }
@@ -4943,7 +4944,7 @@ impl<B: Backend> Qwen4Model<B> {
                                 *ple_active = nxt_p;
                             }
                         }
-                        LayerCache::Qsa { offset, .. } => {
+                        LayerCache::Qsa { offset, .. } | LayerCache::QsaPaged { offset, .. } => {
                             *offset += 2;
                         }
                     }
@@ -4980,7 +4981,7 @@ impl<B: Backend> Qwen4Model<B> {
                                 *ple_active = 1 - *ple_active;
                             }
                         }
-                        LayerCache::Qsa { offset, .. } => {
+                        LayerCache::Qsa { offset, .. } | LayerCache::QsaPaged { offset, .. } => {
                             *offset += 1;
                         }
                     }
@@ -6600,7 +6601,7 @@ impl<B: Backend> Qwen4Model<B> {
                             *ple_active = nxt_p;
                         }
                     }
-                    LayerCache::Qsa { offset, .. } => {
+                    LayerCache::Qsa { offset, .. } | LayerCache::QsaPaged { offset, .. } => {
                         *offset += accept_level + 1;
                     }
                 }
@@ -8176,6 +8177,22 @@ impl<B: Backend> Qwen4Model<B> {
                         batch.use_buffer_rw(v_cache.view())?;
                         batch.use_buffer_rw(pending_k.view())?;
                         batch.use_buffer_rw(block_keys.view())?;
+                    }
+                    LayerCache::QsaPaged {
+                        k_pool,
+                        v_pool,
+                        pending_k,
+                        block_keys,
+                        dst_slots_buf,
+                        page_table_buf,
+                        ..
+                    } => {
+                        batch.use_buffer_rw(k_pool.view())?;
+                        batch.use_buffer_rw(v_pool.view())?;
+                        batch.use_buffer_rw(pending_k.view())?;
+                        batch.use_buffer_rw(block_keys.view())?;
+                        batch.use_buffer_rw(dst_slots_buf.view())?;
+                        batch.use_buffer_rw(page_table_buf.view())?;
                     }
                 }
             }
@@ -10936,10 +10953,7 @@ impl<B: Backend> Qwen4Model<B> {
             let cur_m_usize = cur_m as usize;
 
             for (dst, l) in prev_qsa_offsets.iter_mut().zip(cache.layers.iter()) {
-                *dst = match l {
-                    LayerCache::Qsa { offset, .. } => *offset,
-                    LayerCache::DeltaNet { .. } => 0,
-                };
+                *dst = l.qsa_offset().unwrap_or(0);
             }
             let prev_processed = cache.processed_tokens;
 
@@ -11356,8 +11370,8 @@ impl<B: Backend> Qwen4Model<B> {
         committed_len: u32,
     ) {
         for (li, lcache) in cache.layers.iter_mut().enumerate() {
-            if let (LayerCache::Qsa { offset, .. }, Some(&prev_off)) =
-                (lcache, prev_qsa_offsets.get(li))
+            if let (Some(offset), Some(&prev_off)) =
+                (lcache.qsa_offset_mut(), prev_qsa_offsets.get(li))
             {
                 *offset = prev_off.saturating_add(committed_len);
             }
@@ -12489,125 +12503,335 @@ pub(crate) fn encode_qsa_block<B: Backend>(
     scratch: &Scratch<B>,
     s: u32,
 ) -> Result<()> {
-    let LayerCache::Qsa {
-        k_cache,
-        v_cache,
-        pending_k,
-        block_keys,
-        max_ctx,
-        offset,
-    } = qcache
-    else {
-        return Err(EngineError::InvalidInput(
+    match qcache {
+        LayerCache::Qsa {
+            k_cache,
+            v_cache,
+            pending_k,
+            block_keys,
+            max_ctx,
+            offset,
+        } => {
+            if *offset + s > *max_ctx {
+                return Err(EngineError::InvalidInput(format!(
+                    "QSA KV cache overflow: offset={} + s={s} > max_ctx={}",
+                    *offset, *max_ctx
+                )));
+            }
+            let a = &scratch.arena;
+            let mixed_v = a.view(scratch.mixed_in)?;
+            let in_proj_v = a.view(scratch.in_proj_all)?;
+            let q_v = a.view(scratch.q_buf)?;
+            let attn_gated_v = a.view(scratch.attn_gated)?;
+            let block_out_v = a.view(scratch.block_out)?;
+
+            qsa.in_proj
+                .encode_matmul(pipes, batch, mixed_v, in_proj_v, s)?;
+            batch.barrier()?;
+
+            let rotary_dim = tc.rotary_dim();
+            let log_theta_inv =
+                -2.0_f32 * tc.rope_parameters.rope_theta.log2() / (rotary_dim as f32);
+            let qsa_p = QsaParams {
+                s,
+                hq: tc.num_attention_heads,
+                hk: tc.num_key_value_heads,
+                d: tc.head_dim,
+                in_stride: qsa.in_proj.out_dim(),
+                k_off: qsa.splits[0],
+                v_off: qsa.splits[1],
+                rotary_dim,
+                offset: *offset,
+                max_ctx: *max_ctx,
+                eps: tc.rms_norm_eps,
+                log_theta_inv,
+                scale: (tc.head_dim as f32).sqrt().recip(),
+            };
+
+            let r = tc.indexer_compress_ratio.max(1);
+            let new_offset = *offset + s;
+            let n_blocks = new_offset / r;
+            let idx_p = IndexerParams {
+                s,
+                in_stride: qsa.in_proj.out_dim(),
+                idx_off: qsa.splits[2],
+                n_heads: tc.indexer_n_heads,
+                head_dim: tc.indexer_head_dim,
+                rotary_dim,
+                r,
+                prev_offset: *offset,
+                n_blocks,
+                block_topk: tc.indexer_budget / r,
+                eps: tc.rms_norm_eps,
+                log_theta_inv,
+                scale: (tc.indexer_head_dim as f32).sqrt().recip(),
+            };
+
+            // Always maintain compact block keys (`~2 us`), so long contexts (> 2048) are ready
+            // immediately.
+            pipes.qsa_indexer_update(
+                batch,
+                in_proj_v,
+                qsa.idx_k_norm.view(),
+                pending_k.view(),
+                block_keys.view(),
+                idx_p,
+            )?;
+
+            if new_offset > tc.indexer_budget && n_blocks <= scratch.max_idx_blocks {
+                let q_idx_v = a.view(scratch.k_buf)?;
+                let scores_v = a.view(scratch.idx_scores)?;
+                let tok_idx_v = a.view(scratch.idx_tok_ids)?;
+                pipes.qsa_indexed_gated(
+                    batch,
+                    in_proj_v,
+                    qsa.q_norm.view(),
+                    qsa.k_norm.view(),
+                    qsa.idx_q_norm.view(),
+                    q_v,
+                    q_idx_v,
+                    k_cache.view(),
+                    v_cache.view(),
+                    block_keys.view(),
+                    scores_v,
+                    tok_idx_v,
+                    attn_gated_v,
+                    qsa_p,
+                    idx_p,
+                )?;
+            } else {
+                pipes.qsa_dense_gated(
+                    batch,
+                    in_proj_v,
+                    qsa.q_norm.view(),
+                    qsa.k_norm.view(),
+                    q_v,
+                    k_cache.view(),
+                    v_cache.view(),
+                    attn_gated_v,
+                    qsa_p,
+                )?;
+            }
+
+            *offset = new_offset;
+            batch.barrier()?;
+            qsa.o_proj
+                .encode_matmul(pipes, batch, attn_gated_v, block_out_v, s)?;
+            batch.barrier()?;
+            Ok(())
+        }
+        LayerCache::QsaPaged {
+            k_pool,
+            v_pool,
+            pending_k,
+            block_keys,
+            dst_slots_buf,
+            page_table_buf,
+            page_table,
+            offset,
+        } => {
+            if (s as usize) > MAX_PAGED_WRITE_SLOTS {
+                return Err(EngineError::InvalidInput(format!(
+                    "paged QSA step width s={s} exceeds \
+                     MAX_PAGED_WRITE_SLOTS={MAX_PAGED_WRITE_SLOTS}"
+                )));
+            }
+            let new_offset = offset.checked_add(s).ok_or_else(|| {
+                EngineError::InvalidInput("paged QSA KV offset + s overflow".to_owned())
+            })?;
+            if new_offset > page_table.max_ctx() {
+                return Err(EngineError::InvalidInput(format!(
+                    "paged QSA KV overflow: offset={} + s={s} > max_ctx={}",
+                    *offset,
+                    page_table.max_ctx()
+                )));
+            }
+
+            page_table.unpin_all();
+            let (dst_slots, evicted) = page_table.prepare_write_slots(*offset, s)?;
+            if !evicted.is_empty() {
+                return Err(EngineError::InvalidInput(format!(
+                    "paged BF16 hot pool exhausted ({} pages) without cold store; increase \
+                     hot_pages or enable NVMe spill",
+                    page_table.hot_pages()
+                )));
+            }
+            dst_slots_buf.write_slice(&dst_slots)?;
+            page_table_buf.write_slice(page_table.logical_to_phys_slice())?;
+
+            let a = &scratch.arena;
+            let mixed_v = a.view(scratch.mixed_in)?;
+            let in_proj_v = a.view(scratch.in_proj_all)?;
+            let q_v = a.view(scratch.q_buf)?;
+            let attn_gated_v = a.view(scratch.attn_gated)?;
+            let block_out_v = a.view(scratch.block_out)?;
+            let tok_idx_v = a.view(scratch.idx_tok_ids)?;
+
+            qsa.in_proj
+                .encode_matmul(pipes, batch, mixed_v, in_proj_v, s)?;
+            batch.barrier()?;
+
+            let rotary_dim = tc.rotary_dim();
+            let log_theta_inv =
+                -2.0_f32 * tc.rope_parameters.rope_theta.log2() / (rotary_dim as f32);
+            let qsa_p = QsaParams {
+                s,
+                hq: tc.num_attention_heads,
+                hk: tc.num_key_value_heads,
+                d: tc.head_dim,
+                in_stride: qsa.in_proj.out_dim(),
+                k_off: qsa.splits[0],
+                v_off: qsa.splits[1],
+                rotary_dim,
+                offset: *offset,
+                max_ctx: page_table.hot_tokens(),
+                eps: tc.rms_norm_eps,
+                log_theta_inv,
+                scale: (tc.head_dim as f32).sqrt().recip(),
+            };
+
+            let r = tc.indexer_compress_ratio.max(1);
+            let n_blocks = new_offset / r;
+            let idx_p = IndexerParams {
+                s,
+                in_stride: qsa.in_proj.out_dim(),
+                idx_off: qsa.splits[2],
+                n_heads: tc.indexer_n_heads,
+                head_dim: tc.indexer_head_dim,
+                rotary_dim,
+                r,
+                prev_offset: *offset,
+                n_blocks,
+                block_topk: tc.indexer_budget / r,
+                eps: tc.rms_norm_eps,
+                log_theta_inv,
+                scale: (tc.indexer_head_dim as f32).sqrt().recip(),
+            };
+
+            pipes.qsa_indexer_update(
+                batch,
+                in_proj_v,
+                qsa.idx_k_norm.view(),
+                pending_k.view(),
+                block_keys.view(),
+                idx_p,
+            )?;
+
+            if new_offset > tc.indexer_budget {
+                if n_blocks > scratch.max_idx_blocks {
+                    return Err(EngineError::InvalidInput(format!(
+                        "paged QSA scratch max_idx_blocks={} < required n_blocks={n_blocks}",
+                        scratch.max_idx_blocks
+                    )));
+                }
+                let q_idx_v = a.view(scratch.k_buf)?;
+                let scores_v = a.view(scratch.idx_scores)?;
+                pipes.qsa_qk_rope_kv_paged(
+                    batch,
+                    in_proj_v,
+                    qsa.q_norm.view(),
+                    qsa.k_norm.view(),
+                    q_v,
+                    k_pool.view(),
+                    v_pool.view(),
+                    dst_slots_buf.view(),
+                    qsa_p,
+                )?;
+                pipes.qsa_indexer_prep_q(
+                    batch,
+                    in_proj_v,
+                    qsa.idx_q_norm.view(),
+                    q_idx_v,
+                    idx_p,
+                )?;
+                batch.barrier()?;
+                pipes.qsa_indexer_score(batch, q_idx_v, block_keys.view(), scores_v, idx_p)?;
+                batch.barrier()?;
+                pipes.qsa_indexer_topk(batch, scores_v, tok_idx_v, idx_p)?;
+                batch.barrier()?;
+                let sel_k = idx_p
+                    .block_topk
+                    .checked_add(1)
+                    .and_then(|v| v.checked_mul(idx_p.r))
+                    .ok_or_else(|| {
+                        EngineError::InvalidInput("paged QSA sel_k overflow".to_owned())
+                    })?;
+                let n_elems = s.checked_mul(sel_k).ok_or_else(|| {
+                    EngineError::InvalidInput("paged QSA remap n_elems overflow".to_owned())
+                })?;
+                pipes.qsa_remap_tok_indices(
+                    batch,
+                    tok_idx_v,
+                    page_table_buf.view(),
+                    QsaRemapParams {
+                        n_elems,
+                        num_logical_pages: page_table.num_logical_pages(),
+                        page_shift: PAGE_SHIFT,
+                        page_mask: PAGE_MASK,
+                    },
+                )?;
+                batch.barrier()?;
+                pipes.qsa_indexed_sdpa_only(
+                    batch,
+                    q_v,
+                    k_pool.view(),
+                    v_pool.view(),
+                    in_proj_v,
+                    tok_idx_v,
+                    attn_gated_v,
+                    qsa_p,
+                    idx_p,
+                )?;
+            } else {
+                pipes.qsa_qk_rope_kv_paged(
+                    batch,
+                    in_proj_v,
+                    qsa.q_norm.view(),
+                    qsa.k_norm.view(),
+                    q_v,
+                    k_pool.view(),
+                    v_pool.view(),
+                    dst_slots_buf.view(),
+                    qsa_p,
+                )?;
+                pipes.qsa_fill_dense_paged_indices(
+                    batch,
+                    tok_idx_v,
+                    page_table_buf.view(),
+                    QsaDenseIdxParams {
+                        s,
+                        sel_k: new_offset,
+                        offset: *offset,
+                        num_logical_pages: page_table.num_logical_pages(),
+                        page_shift: PAGE_SHIFT,
+                        page_mask: PAGE_MASK,
+                    },
+                )?;
+                batch.barrier()?;
+                pipes.qsa_indexed_sdpa_with_sel_k(
+                    batch,
+                    q_v,
+                    k_pool.view(),
+                    v_pool.view(),
+                    in_proj_v,
+                    tok_idx_v,
+                    attn_gated_v,
+                    qsa_p,
+                    new_offset,
+                )?;
+            }
+
+            *offset = new_offset;
+            batch.barrier()?;
+            qsa.o_proj
+                .encode_matmul(pipes, batch, attn_gated_v, block_out_v, s)?;
+            batch.barrier()?;
+            Ok(())
+        }
+        LayerCache::DeltaNet { .. } => Err(EngineError::InvalidInput(
             "expected QSA cache slot for QSA layer".to_owned(),
-        ));
-    };
-    if *offset + s > *max_ctx {
-        return Err(EngineError::InvalidInput(format!(
-            "QSA KV cache overflow: offset={} + s={s} > max_ctx={}",
-            *offset, *max_ctx
-        )));
+        )),
     }
-    let a = &scratch.arena;
-    let mixed_v = a.view(scratch.mixed_in)?;
-    let in_proj_v = a.view(scratch.in_proj_all)?;
-    let q_v = a.view(scratch.q_buf)?;
-    let attn_gated_v = a.view(scratch.attn_gated)?;
-    let block_out_v = a.view(scratch.block_out)?;
-
-    qsa.in_proj
-        .encode_matmul(pipes, batch, mixed_v, in_proj_v, s)?;
-    batch.barrier()?;
-
-    let rotary_dim = tc.rotary_dim();
-    let log_theta_inv = -2.0_f32 * tc.rope_parameters.rope_theta.log2() / (rotary_dim as f32);
-    let qsa_p = QsaParams {
-        s,
-        hq: tc.num_attention_heads,
-        hk: tc.num_key_value_heads,
-        d: tc.head_dim,
-        in_stride: qsa.in_proj.out_dim(),
-        k_off: qsa.splits[0],
-        v_off: qsa.splits[1],
-        rotary_dim,
-        offset: *offset,
-        max_ctx: *max_ctx,
-        eps: tc.rms_norm_eps,
-        log_theta_inv,
-        scale: (tc.head_dim as f32).sqrt().recip(),
-    };
-
-    let r = tc.indexer_compress_ratio.max(1);
-    let new_offset = *offset + s;
-    let n_blocks = new_offset / r;
-    let idx_p = IndexerParams {
-        s,
-        in_stride: qsa.in_proj.out_dim(),
-        idx_off: qsa.splits[2],
-        n_heads: tc.indexer_n_heads,
-        head_dim: tc.indexer_head_dim,
-        rotary_dim,
-        r,
-        prev_offset: *offset,
-        n_blocks,
-        block_topk: tc.indexer_budget / r,
-        eps: tc.rms_norm_eps,
-        log_theta_inv,
-        scale: (tc.indexer_head_dim as f32).sqrt().recip(),
-    };
-
-    // Always maintain compact block keys (`~2 us`), so long contexts (> 2048) are ready
-    // immediately.
-    pipes.qsa_indexer_update(
-        batch,
-        in_proj_v,
-        qsa.idx_k_norm.view(),
-        pending_k.view(),
-        block_keys.view(),
-        idx_p,
-    )?;
-
-    if new_offset > tc.indexer_budget && n_blocks <= scratch.max_idx_blocks {
-        let q_idx_v = a.view(scratch.k_buf)?;
-        let scores_v = a.view(scratch.idx_scores)?;
-        let tok_idx_v = a.view(scratch.idx_tok_ids)?;
-        pipes.qsa_indexed_gated(
-            batch,
-            in_proj_v,
-            qsa.q_norm.view(),
-            qsa.k_norm.view(),
-            qsa.idx_q_norm.view(),
-            q_v,
-            q_idx_v,
-            k_cache.view(),
-            v_cache.view(),
-            block_keys.view(),
-            scores_v,
-            tok_idx_v,
-            attn_gated_v,
-            qsa_p,
-            idx_p,
-        )?;
-    } else {
-        pipes.qsa_dense_gated(
-            batch,
-            in_proj_v,
-            qsa.q_norm.view(),
-            qsa.k_norm.view(),
-            q_v,
-            k_cache.view(),
-            v_cache.view(),
-            attn_gated_v,
-            qsa_p,
-        )?;
-    }
-
-    *offset = new_offset;
-    batch.barrier()?;
-    qsa.o_proj
-        .encode_matmul(pipes, batch, attn_gated_v, block_out_v, s)?;
-    batch.barrier()?;
-    Ok(())
 }
 
 /// Encodes one end-to-end fused 256-expert MoE + shared expert block (reused by both the 40 main

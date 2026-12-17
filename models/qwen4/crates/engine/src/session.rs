@@ -1195,10 +1195,7 @@ impl<B: Backend> StreamSession<B> {
                     let cur_m = u32::try_from(cur_k + 1).unwrap_or(3);
                     let cur_m_usize = cur_m as usize;
                     for (dst, l) in st.prev_qsa_offsets.iter_mut().zip(cache.layers.iter()) {
-                        *dst = match l {
-                            LayerCache::Qsa { offset, .. } => *offset,
-                            LayerCache::DeltaNet { .. } => 0,
-                        };
+                        *dst = l.qsa_offset().unwrap_or(0);
                     }
                     let prev_processed = cache.processed_tokens;
 

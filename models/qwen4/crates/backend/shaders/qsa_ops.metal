@@ -953,3 +953,194 @@ kernel void qsa_dense_sdpa_gated_batched_native(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 6. Paged Q/K RMSNorm + partial NeoX RoPE + Indirect Hot-Pool KV Write
+//    Identical math to `qsa_qk_norm_rope_kv_write_native`, decoupling logical
+//    RoPE position (`rope_pos = p.offset + s`) from physical hot-pool slot
+//    (`phys_pos = dst_slots[s]`, stride `p.max_ctx = hot_tokens`).
+//    Grid: (32, HQ + 2 * HK, S), Threadgroup: (32, 1, 1).
+// ---------------------------------------------------------------------------
+
+kernel void qsa_qk_norm_rope_kv_write_paged_native(
+    const device bfloat* proj_all [[buffer(0)]],
+    const device bfloat* q_w [[buffer(1)]],
+    const device bfloat* k_w [[buffer(2)]],
+    device bfloat* q_out [[buffer(3)]],
+    device bfloat* k_cache [[buffer(4)]],
+    device bfloat* v_cache [[buffer(5)]],
+    const device uint* dst_slots [[buffer(6)]],
+    constant QsaParams& p [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint head_slot = gid.y;
+    uint s = gid.z;
+    if (s >= p.S || head_slot >= p.HQ + 2u * p.HK) {
+        return;
+    }
+
+    size_t tok_base = size_t(s) * size_t(p.in_stride);
+    uint rope_pos = p.offset + s;
+    uint phys_pos = dst_slots[s];
+    if (phys_pos >= p.max_ctx) {
+        return;
+    }
+
+    if (head_slot >= p.HQ + p.HK) {
+        uint vh = head_slot - (p.HQ + p.HK);
+        const device bfloat* v_in = proj_all + tok_base + p.v_off + size_t(vh) * size_t(p.D);
+        device bfloat* v_dst =
+            v_cache + (size_t(vh) * size_t(p.max_ctx) + size_t(phys_pos)) * size_t(p.D);
+        uint d4 = p.D >> 2;
+        const device bfloat4* vs4 = reinterpret_cast<const device bfloat4*>(v_in);
+        device bfloat4* vd4 = reinterpret_cast<device bfloat4*>(v_dst);
+        for (uint i = lane; i < d4; i += 32u) {
+            vd4[i] = vs4[i];
+        }
+        return;
+    }
+
+    bool is_q = (head_slot < p.HQ);
+    uint h_idx = is_q ? head_slot : (head_slot - p.HQ);
+    const device bfloat* in_ptr = is_q
+        ? (proj_all + tok_base + size_t(h_idx) * size_t(2u * p.D))
+        : (proj_all + tok_base + p.k_off + size_t(h_idx) * size_t(p.D));
+    const device bfloat* w_ptr = is_q ? q_w : k_w;
+    device bfloat* out_ptr = is_q
+        ? (q_out + (size_t(s) * size_t(p.HQ) + size_t(h_idx)) * size_t(p.D))
+        : (k_cache + (size_t(h_idx) * size_t(p.max_ctx) + size_t(phys_pos)) * size_t(p.D));
+
+    if (p.D == 256u && p.rotary_dim == 64u) {
+        float xv[8];
+        float sq = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 8u; ++i) {
+            float v = float(in_ptr[lane + i * 32u]);
+            xv[i] = v;
+            sq = fma(v, v, sq);
+        }
+        float inv_rms = rsqrt(simd_sum(sq) * (1.0f / 256.0f) + p.eps);
+        float x0 = xv[0] * inv_rms * float(w_ptr[lane]);
+        float x1 = xv[1] * inv_rms * float(w_ptr[lane + 32u]);
+        float angle = float(rope_pos) * exp2(float(lane) * p.log_theta_inv);
+        float c_val;
+        float s_val = sincos(angle, c_val);
+        out_ptr[lane] = bfloat(x0 * c_val - x1 * s_val);
+        out_ptr[lane + 32u] = bfloat(x0 * s_val + x1 * c_val);
+        #pragma clang loop unroll(full)
+        for (uint i = 2u; i < 8u; ++i) {
+            uint d = lane + i * 32u;
+            out_ptr[d] = bfloat(xv[i] * inv_rms * float(w_ptr[d]));
+        }
+        return;
+    }
+
+    float sq = 0.0f;
+    for (uint d = lane; d < p.D; d += 32u) {
+        float v = float(in_ptr[d]);
+        sq = fma(v, v, sq);
+    }
+    float inv_rms = rsqrt(simd_sum(sq) / float(p.D) + p.eps);
+
+    float pos = float(rope_pos);
+    uint half_rot = p.rotary_dim >> 1;
+    for (uint j = lane; j < half_rot; j += 32u) {
+        float x0 = float(in_ptr[j]) * inv_rms * float(w_ptr[j]);
+        float x1 = float(in_ptr[j + half_rot]) * inv_rms * float(w_ptr[j + half_rot]);
+        float angle = pos * exp2(float(j) * p.log_theta_inv);
+        float c_val;
+        float s_val = sincos(angle, c_val);
+        out_ptr[j] = bfloat(x0 * c_val - x1 * s_val);
+        out_ptr[j + half_rot] = bfloat(x0 * s_val + x1 * c_val);
+    }
+    for (uint d = p.rotary_dim + lane; d < p.D; d += 32u) {
+        out_ptr[d] = bfloat(float(in_ptr[d]) * inv_rms * float(w_ptr[d]));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. In-Place Virtual -> Physical Token Index Remapping via Page Table
+//    Rewrites logical token IDs emitted by `qsa_indexer_select_topk_native`
+//    into physical hot-pool slots `(phys_page << page_shift) | (t & page_mask)`.
+//    Grid: (ceil(n_elems / 256), 1, 1) * (256, 1, 1).
+// ---------------------------------------------------------------------------
+
+struct QsaRemapParams {
+    uint n_elems;
+    uint num_logical_pages;
+    uint page_shift;
+    uint page_mask;
+};
+
+kernel void qsa_remap_tok_indices_native(
+    device int* tok_indices [[buffer(0)]],
+    const device int* logical_to_phys_page [[buffer(1)]],
+    constant QsaRemapParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.n_elems) {
+        return;
+    }
+    int t = tok_indices[gid];
+    if (t < 0) {
+        return;
+    }
+    uint lp = uint(t) >> p.page_shift;
+    if (lp >= p.num_logical_pages) {
+        tok_indices[gid] = -1;
+        return;
+    }
+    int pp = logical_to_phys_page[lp];
+    if (pp < 0) {
+        tok_indices[gid] = -1;
+        return;
+    }
+    tok_indices[gid] = int((uint(pp) << p.page_shift) | (uint(t) & p.page_mask));
+}
+
+// ---------------------------------------------------------------------------
+// 8. Causal Dense Paged Token Index Builder
+//    Fills `tok_indices[s, sel_k]` with physical hot-pool slot indices for
+//    causal dense attention (`new_offset <= indexer_budget`) so paged QSA
+//    can reuse `qsa_indexed_sdpa_*` with zero host-side index construction.
+//    Grid: (ceil(s * sel_k / 256), 1, 1) * (256, 1, 1).
+// ---------------------------------------------------------------------------
+
+struct QsaDenseIdxParams {
+    uint s;
+    uint sel_k;
+    uint offset;
+    uint num_logical_pages;
+    uint page_shift;
+    uint page_mask;
+};
+
+kernel void qsa_fill_dense_paged_indices_native(
+    device int* tok_indices [[buffer(0)]],
+    const device int* logical_to_phys_page [[buffer(1)]],
+    constant QsaDenseIdxParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total = p.s * p.sel_k;
+    if (gid >= total) {
+        return;
+    }
+    uint row = gid / p.sel_k;
+    uint col = gid - row * p.sel_k;
+    if (col > p.offset + row) {
+        tok_indices[gid] = -1;
+        return;
+    }
+    uint lp = col >> p.page_shift;
+    if (lp >= p.num_logical_pages) {
+        tok_indices[gid] = -1;
+        return;
+    }
+    int pp = logical_to_phys_page[lp];
+    if (pp < 0) {
+        tok_indices[gid] = -1;
+        return;
+    }
+    tok_indices[gid] = int((uint(pp) << p.page_shift) | (col & p.page_mask));
+}
