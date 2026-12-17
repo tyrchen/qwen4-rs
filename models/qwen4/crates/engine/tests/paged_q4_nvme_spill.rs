@@ -120,8 +120,8 @@ mod metal_tests {
             num_logical_pages,
             DEFAULT_MAX_SPILL_BYTES,
         )?;
-        let spill_path = cold_store.spill_path().to_path_buf();
-        assert!(spill_path.exists());
+        // Lazy spill file guarantee: zero files created on disk before first cold eviction!
+        assert!(cold_store.spill_path().is_none());
 
         // Prefill 8,190 tokens in 192-token chunks (3 pages per chunk <= 4 hot pages),
         // spilling 124+ pages to NVMe, then run 2 sparse decode steps (8190 -> 8191 -> 8192).
@@ -220,6 +220,10 @@ mod metal_tests {
             offset = new_offset;
         }
         assert!(pt_nvme.has_spilled());
+        let spill_path = cold_store
+            .spill_path()
+            .expect("spill file lazily created on first eviction");
+        assert!(spill_path.exists());
         assert!(
             cold_store.allocated_slots() >= 120,
             "expected >= 120 spilled cold pages, got {}",
@@ -471,18 +475,19 @@ mod metal_tests {
         let paged_cfg = PagedKvConfig::new(1_048_576, 256, QsaKvMode::PagedQ4Nvme)?;
         let cache = ModelCache::new_paged(&ctx, &cfg, &paged_cfg, 0, GdnStateDtype::Fp16)?;
 
-        let spill_path = cache
-            .layers
-            .iter()
-            .find_map(|l| match l {
-                LayerCache::QsaPagedQ4 {
-                    cold_store: Some(cs),
-                    ..
-                } => Some(cs.spill_path().to_path_buf()),
-                _ => None,
-            })
-            .expect("expected NvmeColdStore on QSA layers");
-        assert!(spill_path.exists());
+        // Lazy spill file guarantee: allocating a 1M PagedQ4Nvme cache creates ZERO files on disk
+        // until an eviction actually occurs!
+        let initial_spill_path = cache.layers.iter().find_map(|l| match l {
+            LayerCache::QsaPagedQ4 {
+                cold_store: Some(cs),
+                ..
+            } => cs.spill_path(),
+            _ => None,
+        });
+        assert!(
+            initial_spill_path.is_none(),
+            "1M PagedQ4Nvme allocation must not create spill files before first eviction"
+        );
 
         let mem_bytes = cache.memory_bytes();
         // 30 GDN (Fp16) + 10 QSA (256 hot pages * 40 KiB + 262,144 INT8 block_keys + page tables)
@@ -492,9 +497,33 @@ mod metal_tests {
             "1M PagedQ4Nvme ModelCache allocated {mem_bytes} bytes (expected < 600 MiB < 1 GiB)"
         );
 
-        // CoW fork (`clone_on_gpu`) shares the exact same backing spill file without duplicating
-        // disk storage, and cleans up once BOTH parent and fork drop!
+        // CoW fork (`clone_on_gpu`) before any spill still creates zero disk files; writing a page
+        // lazily creates ONE shared file, which survives until BOTH parent and fork drop!
+        let mut cache = cache;
         let forked = cache.clone_on_gpu(&ctx, &pipes, &cfg, 0)?;
+        if let Some(LayerCache::QsaPagedQ4 {
+            cold_store: Some(cs),
+            page_bytes,
+            ..
+        }) = cache
+            .layers
+            .iter_mut()
+            .find(|l| matches!(l, LayerCache::QsaPagedQ4 { .. }))
+        {
+            cs.write_page(0, &vec![0x5A_u8; *page_bytes])?;
+        }
+        let spill_path = cache
+            .layers
+            .iter()
+            .find_map(|l| match l {
+                LayerCache::QsaPagedQ4 {
+                    cold_store: Some(cs),
+                    ..
+                } => cs.spill_path(),
+                _ => None,
+            })
+            .expect("spill file created lazily on first write");
+        assert!(spill_path.exists());
         let fork_spill_path = forked
             .layers
             .iter()
@@ -502,10 +531,10 @@ mod metal_tests {
                 LayerCache::QsaPagedQ4 {
                     cold_store: Some(cs),
                     ..
-                } => Some(cs.spill_path().to_path_buf()),
+                } => cs.spill_path(),
                 _ => None,
             })
-            .expect("forked cold store");
+            .expect("fork shares lazily created cold store");
         assert_eq!(fork_spill_path, spill_path);
 
         drop(cache);

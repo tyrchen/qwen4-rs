@@ -3,6 +3,9 @@
 //!
 //! Stores evicted `40 KiB` (10 × 4 KiB sector aligned) Group-32 Q4 KV pages in a private (`0600`)
 //! session spill file with:
+//! - **Lazy file creation**: zero directories or temp files are touched on disk until the very
+//!   first cold page is actually evicted (zero FD/disk overhead for sessions fitting in the hot
+//!   pool).
 //! - Lock-free positional `pread`/`pwrite` (`std::os::unix::fs::FileExt` on Unix) inside the
 //!   synchronous GPU forward loop — zero `unsafe`, zero per-page heap allocations on read.
 //! - Refcounted Copy-on-Write (`CoW`) snapshot sharing via [`NvmeColdStore::fork_cow`] so
@@ -37,189 +40,42 @@ pub const DEFAULT_MAX_SPILL_BYTES: u64 = 16_u64 * 1024 * 1024 * 1024;
 static SPILL_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
-struct ColdStoreBacking {
+struct OpenedSpillFile {
     path: PathBuf,
     #[cfg(unix)]
     file: File,
     #[cfg(not(unix))]
     file: Mutex<File>,
+}
+
+#[derive(Debug)]
+struct ColdStoreBacking {
+    spill_dir: PathBuf,
+    opened: Mutex<Option<Arc<OpenedSpillFile>>>,
     page_bytes: usize,
     max_slots: u64,
     next_slot: AtomicU64,
 }
 
 impl ColdStoreBacking {
-    fn alloc_slot(&self) -> Result<u64> {
-        let slot = self.next_slot.fetch_add(1, Ordering::Relaxed);
-        if slot >= self.max_slots {
-            return Err(EngineError::InvalidInput(format!(
-                "NVMe cold KV store reached max capacity ({} slots × {} B)",
-                self.max_slots, self.page_bytes
-            )));
-        }
-        Ok(slot)
-    }
-
-    fn slot_offset(&self, slot: u64) -> Result<u64> {
-        slot.checked_mul(self.page_bytes as u64).ok_or_else(|| {
-            EngineError::InvalidInput("NVMe cold KV store file offset overflow".to_owned())
-        })
-    }
-
-    fn write_slot(&self, slot: u64, data: &[u8]) -> Result<()> {
-        if data.len() != self.page_bytes {
-            return Err(EngineError::InvalidInput(format!(
-                "cold store page write size mismatch: got {}, expected {}",
-                data.len(),
-                self.page_bytes
-            )));
-        }
-        let off = self.slot_offset(slot)?;
-        #[cfg(unix)]
-        {
-            self.file.write_all_at(data, off).map_err(|e| {
-                EngineError::InvalidInput(format!(
-                    "NVMe cold store write_all_at(off={off}) failed: {e}"
-                ))
-            })?;
-        }
-        #[cfg(not(unix))]
-        {
-            let mut guard = self.file.lock().map_err(|_| {
-                EngineError::InvalidInput("NVMe cold store mutex poisoned".to_owned())
-            })?;
-            guard
-                .seek(SeekFrom::Start(off))
-                .and_then(|_| guard.write_all(data))
-                .map_err(|e| {
-                    EngineError::InvalidInput(format!("NVMe cold store write failed: {e}"))
-                })?;
-        }
-        Ok(())
-    }
-
-    fn read_slot(&self, slot: u64, dst: &mut [u8]) -> Result<()> {
-        if dst.len() != self.page_bytes {
-            return Err(EngineError::InvalidInput(format!(
-                "cold store page read size mismatch: got {}, expected {}",
-                dst.len(),
-                self.page_bytes
-            )));
-        }
-        let off = self.slot_offset(slot)?;
-        #[cfg(unix)]
-        {
-            self.file.read_exact_at(dst, off).map_err(|e| {
-                EngineError::InvalidInput(format!(
-                    "NVMe cold store read_exact_at(off={off}) failed: {e}"
-                ))
-            })?;
-        }
-        #[cfg(not(unix))]
-        {
-            let mut guard = self.file.lock().map_err(|_| {
-                EngineError::InvalidInput("NVMe cold store mutex poisoned".to_owned())
-            })?;
-            guard
-                .seek(SeekFrom::Start(off))
-                .and_then(|_| guard.read_exact(dst))
-                .map_err(|e| {
-                    EngineError::InvalidInput(format!("NVMe cold store read failed: {e}"))
-                })?;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for ColdStoreBacking {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ColdSlot {
-    file_slot: u64,
-    /// When `true`, this slot is shared with a CoW fork and must be copied to a fresh slot on
-    /// write.
-    shared: bool,
-}
-
-/// Per-layer Copy-on-Write NVMe cold page store handle.
-///
-/// Multiple [`NvmeColdStore`] handles (across QSA layers of one session, or across forked
-/// `/v1/state/fork` snapshots) share ONE backing temp file via `Arc<ColdStoreBacking>`. The temp
-/// file is unlinked automatically when the final handle drops.
-#[derive(Debug)]
-pub struct NvmeColdStore {
-    backing: Arc<ColdStoreBacking>,
-    /// Logical page -> backing file slot map (`None` if never spilled). Wrapped in an uncontended
-    /// `Mutex` so [`Self::fork_cow`] can mark slots shared through `&self` (e.g., `clone_on_gpu`).
-    slots: Mutex<Vec<Option<ColdSlot>>>,
-}
-
-/// Validates a caller-supplied spill directory path against NUL bytes and parent traversal (`..`).
-fn validate_spill_dir(dir: &Path) -> Result<()> {
-    let raw = dir.to_string_lossy();
-    if raw.is_empty() || raw.contains('\0') {
-        return Err(EngineError::InvalidConfig(
-            "NVMe spill directory must be non-empty and contain no NUL bytes".to_owned(),
-        ));
-    }
-    for comp in dir.components() {
-        if matches!(comp, Component::ParentDir) {
-            return Err(EngineError::InvalidConfig(format!(
-                "NVMe spill directory must not contain '..': {}",
-                dir.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Returns the default temporary spill directory (`std::env::temp_dir().join("tensa-qwen4-kv")`).
-#[must_use]
-pub fn default_spill_dir() -> PathBuf {
-    std::env::temp_dir().join("tensa-qwen4-kv")
-}
-
-impl NvmeColdStore {
-    /// Creates a new session backing spill file under `spill_dir` and returns `num_layers`
-    /// independent per-layer [`NvmeColdStore`] handles sharing that backing file.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EngineError::InvalidConfig`] on invalid directory/sizes or IO failure.
-    pub fn create_session_stores(
-        spill_dir: &Path,
-        page_bytes: usize,
-        num_logical_pages: u32,
-        num_layers: usize,
-        max_file_bytes: u64,
-    ) -> Result<Vec<Self>> {
-        validate_spill_dir(spill_dir)?;
-        if page_bytes == 0 || !page_bytes.is_multiple_of(4096) {
-            return Err(EngineError::InvalidConfig(format!(
-                "NVMe cold store page_bytes ({page_bytes}) must be a positive multiple of 4096"
-            )));
-        }
-        let max_slots = max_file_bytes / (page_bytes as u64);
-        if max_slots == 0 {
-            return Err(EngineError::InvalidConfig(
-                "NVMe cold store max_file_bytes too small for a single page".to_owned(),
-            ));
+    fn ensure_file(&self) -> Result<Arc<OpenedSpillFile>> {
+        let mut guard = self.opened.lock().map_err(|_| {
+            EngineError::InvalidInput("NVMe cold store file mutex poisoned".to_owned())
+        })?;
+        if let Some(ref existing) = *guard {
+            return Ok(Arc::clone(existing));
         }
 
-        fs::create_dir_all(spill_dir).map_err(|e| {
+        fs::create_dir_all(&self.spill_dir).map_err(|e| {
             EngineError::InvalidConfig(format!(
                 "failed to create NVMe spill dir {}: {e}",
-                spill_dir.display()
+                self.spill_dir.display()
             ))
         })?;
-        let canonical_dir = fs::canonicalize(spill_dir).map_err(|e| {
+        let canonical_dir = fs::canonicalize(&self.spill_dir).map_err(|e| {
             EngineError::InvalidConfig(format!(
                 "failed to canonicalize NVMe spill dir {}: {e}",
-                spill_dir.display()
+                self.spill_dir.display()
             ))
         })?;
 
@@ -260,12 +116,199 @@ impl NvmeColdStore {
             ));
         };
 
-        let backing = Arc::new(ColdStoreBacking {
+        let opened = Arc::new(OpenedSpillFile {
             path,
             #[cfg(unix)]
             file,
             #[cfg(not(unix))]
             file: Mutex::new(file),
+        });
+        *guard = Some(Arc::clone(&opened));
+        Ok(opened)
+    }
+
+    fn current_file(&self) -> Result<Option<Arc<OpenedSpillFile>>> {
+        let guard = self.opened.lock().map_err(|_| {
+            EngineError::InvalidInput("NVMe cold store file mutex poisoned".to_owned())
+        })?;
+        Ok(guard.as_ref().map(Arc::clone))
+    }
+
+    fn alloc_slot(&self) -> Result<u64> {
+        let slot = self.next_slot.fetch_add(1, Ordering::Relaxed);
+        if slot >= self.max_slots {
+            return Err(EngineError::InvalidInput(format!(
+                "NVMe cold KV store reached max capacity ({} slots × {} B)",
+                self.max_slots, self.page_bytes
+            )));
+        }
+        Ok(slot)
+    }
+
+    fn slot_offset(&self, slot: u64) -> Result<u64> {
+        slot.checked_mul(self.page_bytes as u64).ok_or_else(|| {
+            EngineError::InvalidInput("NVMe cold KV store file offset overflow".to_owned())
+        })
+    }
+
+    fn write_slot(&self, slot: u64, data: &[u8]) -> Result<()> {
+        if data.len() != self.page_bytes {
+            return Err(EngineError::InvalidInput(format!(
+                "cold store page write size mismatch: got {}, expected {}",
+                data.len(),
+                self.page_bytes
+            )));
+        }
+        let opened = self.ensure_file()?;
+        let off = self.slot_offset(slot)?;
+        #[cfg(unix)]
+        {
+            opened.file.write_all_at(data, off).map_err(|e| {
+                EngineError::InvalidInput(format!(
+                    "NVMe cold store write_all_at(off={off}) failed: {e}"
+                ))
+            })?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut guard = opened.file.lock().map_err(|_| {
+                EngineError::InvalidInput("NVMe cold store mutex poisoned".to_owned())
+            })?;
+            guard
+                .seek(SeekFrom::Start(off))
+                .and_then(|_| guard.write_all(data))
+                .map_err(|e| {
+                    EngineError::InvalidInput(format!("NVMe cold store write failed: {e}"))
+                })?;
+        }
+        Ok(())
+    }
+
+    fn read_slot(&self, slot: u64, dst: &mut [u8]) -> Result<()> {
+        if dst.len() != self.page_bytes {
+            return Err(EngineError::InvalidInput(format!(
+                "cold store page read size mismatch: got {}, expected {}",
+                dst.len(),
+                self.page_bytes
+            )));
+        }
+        let Some(opened) = self.current_file()? else {
+            return Err(EngineError::InvalidInput(
+                "NVMe cold store read attempted before any page was spilled".to_owned(),
+            ));
+        };
+        let off = self.slot_offset(slot)?;
+        #[cfg(unix)]
+        {
+            opened.file.read_exact_at(dst, off).map_err(|e| {
+                EngineError::InvalidInput(format!(
+                    "NVMe cold store read_exact_at(off={off}) failed: {e}"
+                ))
+            })?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut guard = opened.file.lock().map_err(|_| {
+                EngineError::InvalidInput("NVMe cold store mutex poisoned".to_owned())
+            })?;
+            guard
+                .seek(SeekFrom::Start(off))
+                .and_then(|_| guard.read_exact(dst))
+                .map_err(|e| {
+                    EngineError::InvalidInput(format!("NVMe cold store read failed: {e}"))
+                })?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ColdStoreBacking {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.opened.lock()
+            && let Some(opened) = guard.take()
+        {
+            let _ = fs::remove_file(&opened.path);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ColdSlot {
+    file_slot: u64,
+    /// When `true`, this slot is shared with a CoW fork and must be copied to a fresh slot on
+    /// write.
+    shared: bool,
+}
+
+/// Per-layer Copy-on-Write NVMe cold page store handle.
+///
+/// Multiple [`NvmeColdStore`] handles (across QSA layers of one session, or across forked
+/// `/v1/state/fork` snapshots) share ONE lazily created backing temp file via
+/// `Arc<ColdStoreBacking>`. Zero files are created on disk unless a page actually spills; once
+/// created, the temp file is unlinked automatically when the final handle drops.
+#[derive(Debug)]
+pub struct NvmeColdStore {
+    backing: Arc<ColdStoreBacking>,
+    /// Logical page -> backing file slot map (`None` if never spilled). Wrapped in an uncontended
+    /// `Mutex` so [`Self::fork_cow`] can mark slots shared through `&self` (e.g., `clone_on_gpu`).
+    slots: Mutex<Vec<Option<ColdSlot>>>,
+}
+
+/// Validates a caller-supplied spill directory path against NUL bytes and parent traversal (`..`).
+fn validate_spill_dir(dir: &Path) -> Result<()> {
+    let raw = dir.to_string_lossy();
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(EngineError::InvalidConfig(
+            "NVMe spill directory must be non-empty and contain no NUL bytes".to_owned(),
+        ));
+    }
+    for comp in dir.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(EngineError::InvalidConfig(format!(
+                "NVMe spill directory must not contain '..': {}",
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Returns the default temporary spill directory (`std::env::temp_dir().join("tensa-qwen4-kv")`).
+#[must_use]
+pub fn default_spill_dir() -> PathBuf {
+    std::env::temp_dir().join("tensa-qwen4-kv")
+}
+
+impl NvmeColdStore {
+    /// Creates `num_layers` per-layer [`NvmeColdStore`] handles sharing one lazily created backing
+    /// spill file under `spill_dir` (zero disk IO until the first cold page is written).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidConfig`] on invalid directory/sizes.
+    pub fn create_session_stores(
+        spill_dir: &Path,
+        page_bytes: usize,
+        num_logical_pages: u32,
+        num_layers: usize,
+        max_file_bytes: u64,
+    ) -> Result<Vec<Self>> {
+        validate_spill_dir(spill_dir)?;
+        if page_bytes == 0 || !page_bytes.is_multiple_of(4096) {
+            return Err(EngineError::InvalidConfig(format!(
+                "NVMe cold store page_bytes ({page_bytes}) must be a positive multiple of 4096"
+            )));
+        }
+        let max_slots = max_file_bytes / (page_bytes as u64);
+        if max_slots == 0 {
+            return Err(EngineError::InvalidConfig(
+                "NVMe cold store max_file_bytes too small for a single page".to_owned(),
+            ));
+        }
+
+        let backing = Arc::new(ColdStoreBacking {
+            spill_dir: spill_dir.to_path_buf(),
+            opened: Mutex::new(None),
             page_bytes,
             max_slots,
             next_slot: AtomicU64::new(0),
@@ -280,12 +323,11 @@ impl NvmeColdStore {
             .collect())
     }
 
-    /// Creates a single-layer [`NvmeColdStore`] backed by its own spill file (convenience for
-    /// tests and single-layer MTP caches).
+    /// Creates a single-layer [`NvmeColdStore`] backed by its own lazily created spill file.
     ///
     /// # Errors
     ///
-    /// Propagates directory validation or file creation errors.
+    /// Propagates directory validation or size errors.
     pub fn create_single(
         spill_dir: &Path,
         page_bytes: usize,
@@ -304,10 +346,20 @@ impl NvmeColdStore {
         })
     }
 
-    /// Path of the underlying spill file (for diagnostics and cleanup tests).
+    /// Configured spill directory path.
     #[must_use]
-    pub fn spill_path(&self) -> &Path {
-        &self.backing.path
+    pub fn spill_dir(&self) -> &Path {
+        &self.backing.spill_dir
+    }
+
+    /// Path of the underlying spill file once lazily created (`None` if no page has spilled yet).
+    #[must_use]
+    pub fn spill_path(&self) -> Option<PathBuf> {
+        self.backing
+            .opened
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|o| o.path.clone()))
     }
 
     /// Exact byte size per cold page (`40,960` for Qwen4 Group-32 Q4).
@@ -378,8 +430,8 @@ impl NvmeColdStore {
         })
     }
 
-    /// Persists `data` (exact length `page_bytes`) for `logical_page`, honoring Copy-on-Write
-    /// semantics if the existing slot is shared with a fork.
+    /// Persists `data` (exact length `page_bytes`) for `logical_page`, lazily creating the spill
+    /// file on first write and honoring Copy-on-Write semantics if the existing slot is shared.
     ///
     /// # Errors
     ///
@@ -435,14 +487,14 @@ mod tests {
     use super::{DEFAULT_MAX_SPILL_BYTES, NvmeColdStore, default_spill_dir};
 
     #[test]
-    fn test_should_roundtrip_pages_isolate_cow_forks_and_cleanup_on_drop() {
+    fn test_should_lazily_create_roundtrip_isolate_cow_forks_and_cleanup_on_drop() {
         let dir = default_spill_dir();
         let page_bytes = 40_960;
         let mut parent =
             NvmeColdStore::create_single(&dir, page_bytes, 16, DEFAULT_MAX_SPILL_BYTES)
                 .expect("create cold store");
-        let spill_path = parent.spill_path().to_path_buf();
-        assert!(spill_path.exists());
+        // Lazy guarantee: zero spill files created before the first cold page is evicted!
+        assert!(parent.spill_path().is_none());
 
         let page0: Vec<u8> = (0..page_bytes)
             .map(|i| (i.wrapping_mul(31) & 0xFF) as u8)
@@ -451,6 +503,10 @@ mod tests {
             .map(|i| (i.wrapping_mul(17) & 0xFF) as u8)
             .collect();
         parent.write_page(0, &page0).expect("write page 0");
+        let spill_path = parent
+            .spill_path()
+            .expect("spill file created on first write");
+        assert!(spill_path.exists());
         parent.write_page(3, &page3).expect("write page 3");
 
         let mut buf = vec![0_u8; page_bytes];
@@ -461,6 +517,7 @@ mod tests {
 
         // CoW fork: zero disk copies, both see identical pages.
         let mut child = parent.fork_cow().expect("cow fork");
+        assert_eq!(child.spill_path(), Some(spill_path.clone()));
         child.read_page(0, &mut buf).expect("child read page 0");
         assert_eq!(buf, page0);
 

@@ -26,7 +26,7 @@ use qwen4_rs_backend::{
     PleHashParams, QsaDenseIdxParams, QsaParams, QsaRemapParams, QuantWeight, Qwen4Backend,
     Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, ResidencySet, SafetensorsRepo,
 };
-use qwen4_rs_core::{DenseBits, PleBits, SamplingParams, VocabFilter};
+use qwen4_rs_core::{DenseBits, PagedKvPolicy, PleBits, SamplingParams, VocabFilter};
 
 use crate::{
     cache::{GdnStateDtype, LayerCache, MAX_PAGED_WRITE_SLOTS, ModelCache, Scratch, VerifyTrace},
@@ -701,6 +701,8 @@ pub struct Qwen4Model<B: Backend> {
     pub(crate) mtp: Option<MtpHead<B>>,
     eos_token_id: i32,
     gdn_state_dtype: GdnStateDtype,
+    paged_kv_policy: PagedKvPolicy,
+    paged_kv_threshold: u32,
     paged_kv_mode: QsaKvMode,
     paged_kv_hot_tokens: u32,
     paged_kv_spill_dir: Option<std::path::PathBuf>,
@@ -1267,19 +1269,33 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             _ => GdnStateDtype::Fp32,
         };
 
-        let paged_kv_mode = if opts.paged_kv_mode != QsaKvMode::ContiguousBf16 {
-            opts.paged_kv_mode
-        } else if let Ok(v) = std::env::var("TENSA_QWEN4_PAGED_KV") {
+        let (paged_kv_policy, paged_kv_mode) = if let Ok(v) = std::env::var("TENSA_QWEN4_PAGED_KV")
+        {
             let low = v.trim().to_ascii_lowercase();
             match low.as_str() {
-                "bf16" | "paged_bf16" => QsaKvMode::PagedBf16,
-                "q4" | "paged_q4" => QsaKvMode::PagedQ4,
-                "1" | "true" | "yes" | "nvme" | "paged_q4_nvme" => QsaKvMode::PagedQ4Nvme,
-                _ => QsaKvMode::ContiguousBf16,
+                "off" | "0" | "false" | "no" | "disabled" => {
+                    (PagedKvPolicy::Off, QsaKvMode::ContiguousBf16)
+                }
+                "auto" => (PagedKvPolicy::Auto, QsaKvMode::PagedQ4Nvme),
+                "bf16" | "paged_bf16" => (PagedKvPolicy::On, QsaKvMode::PagedBf16),
+                "q4" | "paged_q4" => (PagedKvPolicy::On, QsaKvMode::PagedQ4),
+                "1" | "true" | "yes" | "on" | "enabled" | "nvme" | "paged_q4_nvme" => {
+                    (PagedKvPolicy::On, QsaKvMode::PagedQ4Nvme)
+                }
+                _ => (opts.paged_kv_policy, opts.paged_kv_mode),
             }
         } else {
-            QsaKvMode::ContiguousBf16
+            let mode = if opts.paged_kv_mode == QsaKvMode::ContiguousBf16 {
+                QsaKvMode::PagedQ4Nvme
+            } else {
+                opts.paged_kv_mode
+            };
+            (opts.paged_kv_policy, mode)
         };
+        let paged_kv_threshold = std::env::var("TENSA_QWEN4_PAGED_KV_THRESHOLD")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(opts.paged_kv_threshold);
         let paged_kv_hot_tokens = std::env::var("TENSA_QWEN4_KV_HOT_TOKENS")
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -1296,6 +1312,8 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             marlin_repack_ms = format_args!("{marlin_repack_ms:.1}"),
             dense_bits = %dense_bits,
             gdn_state_dtype = ?gdn_state_dtype,
+            paged_kv_policy = %paged_kv_policy,
+            paged_kv_threshold,
             paged_kv_mode = ?paged_kv_mode,
             paged_kv_hot_tokens,
             vocab_filter = %opts.vocab_filter,
@@ -1324,6 +1342,8 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             mtp,
             eos_token_id,
             gdn_state_dtype,
+            paged_kv_policy,
+            paged_kv_threshold,
             paged_kv_mode,
             paged_kv_hot_tokens,
             paged_kv_spill_dir,
@@ -1339,7 +1359,30 @@ impl<B: Backend> Qwen4Model<B> {
         self.lm_head.out_dim()
     }
 
-    /// Returns the configured QSA KV storage mode (`ContiguousBf16` by default).
+    /// Returns the configured paged KV activation policy (`Auto` by default: `> 32K` -> paged Q4 +
+    /// NVMe, `<= 32K` -> lossless contiguous BF16).
+    #[must_use]
+    pub const fn paged_kv_policy(&self) -> PagedKvPolicy {
+        self.paged_kv_policy
+    }
+
+    /// Returns `true` when paged KV is forced on for all context lengths (`PagedKvPolicy::On`).
+    #[must_use]
+    pub const fn always_uses_paged_kv(&self) -> bool {
+        matches!(self.paged_kv_policy, PagedKvPolicy::On)
+    }
+
+    /// Returns `true` when a session sized for `max_ctx` tokens should use paged Q4 + NVMe KV.
+    #[must_use]
+    pub const fn should_use_paged_kv(&self, max_ctx: u32) -> bool {
+        match self.paged_kv_policy {
+            PagedKvPolicy::Off => false,
+            PagedKvPolicy::On => true,
+            PagedKvPolicy::Auto => max_ctx > self.paged_kv_threshold,
+        }
+    }
+
+    /// Returns the configured QSA KV storage mode used when paged KV is active.
     #[must_use]
     pub const fn paged_kv_mode(&self) -> QsaKvMode {
         self.paged_kv_mode
@@ -1512,6 +1555,10 @@ impl<B: Backend> Qwen4Model<B> {
     ///
     /// Propagates GPU memset or capacity-growth errors.
     pub fn reset_cache(&self, cache: &mut ModelCache<B>, required_ctx: u32) -> Result<()> {
+        if self.should_use_paged_kv(required_ctx) != cache.is_paged() {
+            *cache = self.new_cache(required_ctx)?;
+            return Ok(());
+        }
         cache.reset_in_place(
             &*self.ctx,
             &self.pipes,
@@ -1749,7 +1796,7 @@ impl<B: Backend> Qwen4Model<B> {
     ///
     /// Propagates GPU allocation errors.
     pub fn new_cache(&self, max_ctx: u32) -> Result<ModelCache<B>> {
-        if self.paged_kv_mode != QsaKvMode::ContiguousBf16 {
+        if self.should_use_paged_kv(max_ctx) {
             let hot_pages = self.paged_kv_hot_tokens.div_ceil(PAGE_TOKENS).max(1);
             let mut pcfg =
                 PagedKvConfig::new(max_ctx.max(PAGE_TOKENS), hot_pages, self.paged_kv_mode)?;
@@ -13240,7 +13287,11 @@ pub(crate) fn encode_qsa_block_nvme<B: Backend>(
                          pool: &B::Buffer,
                          cs: &mut crate::nvme_store::NvmeColdStore|
      -> Result<()> {
-        if evicted.iter().any(|e| e.dirty) {
+        if !evicted.iter().any(|e| e.dirty) {
+            return Ok(());
+        }
+        if pool.placement() == Placement::Host {
+            // Apple Metal unified memory: zero-copy direct `pwrite` from GPU buffer!
             let bytes = pool.as_bytes()?;
             for ev in evicted {
                 if ev.dirty {
@@ -13260,6 +13311,22 @@ pub(crate) fn encode_qsa_block_nvme<B: Backend>(
                     cs.write_page(ev.logical_page, slice)?;
                 }
             }
+        } else {
+            // NVIDIA CUDA discrete VRAM: 40 KiB D2H DMA via reusable host staging buffer.
+            let mut stage = vec![0_u8; page_bytes];
+            for ev in evicted {
+                if ev.dirty {
+                    let off = (ev.phys_page as usize)
+                        .checked_mul(page_bytes)
+                        .ok_or_else(|| {
+                            EngineError::InvalidInput(
+                                "kv_pool page byte offset overflow".to_owned(),
+                            )
+                        })?;
+                    ctx.read_device_bytes_at(pool, off, &mut stage)?;
+                    cs.write_page(ev.logical_page, &stage)?;
+                }
+            }
         }
         Ok(())
     };
@@ -13267,7 +13334,11 @@ pub(crate) fn encode_qsa_block_nvme<B: Backend>(
                         pool: &mut B::Buffer,
                         cs: &crate::nvme_store::NvmeColdStore|
      -> Result<()> {
-        if !faulted.is_empty() {
+        if faulted.is_empty() {
+            return Ok(());
+        }
+        if pool.placement() == Placement::Host {
+            // Apple Metal unified memory: zero-copy direct `pread` straight into GPU buffer!
             let bytes = pool.as_mut_bytes()?;
             for flt in faulted {
                 let off = (flt.phys_page as usize)
@@ -13282,6 +13353,18 @@ pub(crate) fn encode_qsa_block_nvme<B: Backend>(
                     EngineError::InvalidInput("kv_pool page slice out of bounds".to_owned())
                 })?;
                 cs.read_page(flt.logical_page, slice)?;
+            }
+        } else {
+            // NVIDIA CUDA discrete VRAM: `pread` -> 40 KiB stream-ordered H2D DMA into HBM!
+            let mut stage = vec![0_u8; page_bytes];
+            for flt in faulted {
+                let off = (flt.phys_page as usize)
+                    .checked_mul(page_bytes)
+                    .ok_or_else(|| {
+                        EngineError::InvalidInput("kv_pool page byte offset overflow".to_owned())
+                    })?;
+                cs.read_page(flt.logical_page, &mut stage)?;
+                ctx.write_device_bytes_at(pool, off, &stage)?;
             }
         }
         Ok(())
@@ -13576,19 +13659,33 @@ pub(crate) fn encode_qsa_block_nvme<B: Backend>(
         // multi-pass eviction cycles across the hot pool.
         let dirty_pages = page_table.dirty_resident_pages();
         if !dirty_pages.is_empty() {
-            let bytes = kv_pool.as_bytes()?;
-            for (lp, pp) in dirty_pages {
-                let off = (pp as usize).checked_mul(page_bytes).ok_or_else(|| {
-                    EngineError::InvalidInput("kv_pool dirty page offset overflow".to_owned())
-                })?;
-                let end = off.checked_add(page_bytes).ok_or_else(|| {
-                    EngineError::InvalidInput("kv_pool dirty page end overflow".to_owned())
-                })?;
-                let slice = bytes.get(off..end).ok_or_else(|| {
-                    EngineError::InvalidInput("kv_pool dirty page slice out of bounds".to_owned())
-                })?;
-                cold_store.write_page(lp, slice)?;
-                page_table.mark_clean(pp);
+            if kv_pool.placement() == Placement::Host {
+                let bytes = kv_pool.as_bytes()?;
+                for (lp, pp) in dirty_pages {
+                    let off = (pp as usize).checked_mul(page_bytes).ok_or_else(|| {
+                        EngineError::InvalidInput("kv_pool dirty page offset overflow".to_owned())
+                    })?;
+                    let end = off.checked_add(page_bytes).ok_or_else(|| {
+                        EngineError::InvalidInput("kv_pool dirty page end overflow".to_owned())
+                    })?;
+                    let slice = bytes.get(off..end).ok_or_else(|| {
+                        EngineError::InvalidInput(
+                            "kv_pool dirty page slice out of bounds".to_owned(),
+                        )
+                    })?;
+                    cold_store.write_page(lp, slice)?;
+                    page_table.mark_clean(pp);
+                }
+            } else {
+                let mut stage = vec![0_u8; page_bytes];
+                for (lp, pp) in dirty_pages {
+                    let off = (pp as usize).checked_mul(page_bytes).ok_or_else(|| {
+                        EngineError::InvalidInput("kv_pool dirty page offset overflow".to_owned())
+                    })?;
+                    ctx.read_device_bytes_at(kv_pool, off, &mut stage)?;
+                    cold_store.write_page(lp, &stage)?;
+                    page_table.mark_clean(pp);
+                }
             }
         }
         let accum_bytes = (s as usize)

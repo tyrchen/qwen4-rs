@@ -997,11 +997,8 @@ fn run_gpu_thread(
         ple_resident: cfg.ple_resident,
         tokenizer_path: cfg.tokenizer_path.clone(),
         include_mtp: cfg.mtp_enabled,
-        paged_kv_mode: if cfg.qwen4_paged_kv {
-            qwen4_rs_engine::QsaKvMode::PagedQ4Nvme
-        } else {
-            qwen4_rs_engine::QsaKvMode::ContiguousBf16
-        },
+        paged_kv_policy: cfg.qwen4_paged_kv,
+        paged_kv_threshold: cfg.qwen4_paged_kv_threshold,
         paged_kv_hot_tokens: cfg.qwen4_kv_hot_tokens,
         paged_kv_spill_dir: cfg.qwen4_kv_spill_dir.clone(),
         ..ModelLoadOptions::default()
@@ -1332,9 +1329,7 @@ fn run_gpu_thread(
                 pack_count += 1;
             }
 
-            if pack_count >= 2
-                && model.paged_kv_mode() == qwen4_rs_engine::QsaKvMode::ContiguousBf16
-            {
+            if pack_count >= 2 && !model.always_uses_paged_kv() {
                 let prefill_t0 = Instant::now();
                 let mut batch_reqs: Vec<GenerateCommand> = Vec::with_capacity(pack_count);
                 let mut batch_caches: Vec<EngineCache> = Vec::with_capacity(pack_count);
@@ -2549,7 +2544,7 @@ fn dispatch_or_enqueue(
                 let init_ctx = u32::try_from(token_ids.len() + 64)
                     .unwrap_or(4096)
                     .next_power_of_two()
-                    .clamp(2048, 131_072);
+                    .clamp(2048, 1_048_576);
                 let mut cache = model.new_cache(init_ctx).map_err(|e| e.to_string())?;
                 let completed = model
                     .prefill_only(&token_ids, &mut cache, &cancel)
@@ -2699,15 +2694,19 @@ fn resolve_initial_cache(
             }
         }
     } else {
+        let expected_ctx =
+            u32::try_from(req.prompt_ids.len() + req.params.max_tokens.min(512) + 64)
+                .unwrap_or(4096)
+                .next_power_of_two()
+                .clamp(512, 1_048_576);
+        let want_paged = model.should_use_paged_kv(expected_ctx);
         match prefix_cache.match_longest(model, &req.prompt_ids) {
-            Ok(Some((forked, hit_len))) => Some((forked, hit_len, hit_len)),
-            Ok(None) => {
+            Ok(Some((forked, hit_len))) if forked.is_paged() || !want_paged => {
+                Some((forked, hit_len, hit_len))
+            }
+            Ok(Some(_) | None) => {
                 prefix_cache.make_room_for(req.prompt_ids.len());
-                let init_ctx =
-                    u32::try_from(req.prompt_ids.len() + req.params.max_tokens.min(512) + 64)
-                        .unwrap_or(4096)
-                        .next_power_of_two()
-                        .clamp(512, 131_072);
+                let init_ctx = expected_ctx;
                 let cache_res = match prefix_cache.pop_recycled() {
                     Some(mut c) => model.reset_cache(&mut c, init_ctx).map(|()| c),
                     None => model.new_cache(init_ctx),

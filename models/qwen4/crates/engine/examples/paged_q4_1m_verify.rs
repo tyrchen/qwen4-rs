@@ -12,8 +12,8 @@ use std::{ops::ControlFlow, path::PathBuf, time::Instant};
 use anyhow::{Context, Result, bail};
 use qwen4_rs_backend::Backend;
 use qwen4_rs_engine::{
-    DefaultBackend, GdnStateDtype, LayerCache, ModelCache, ModelLoadOptions, PAGE_TOKENS,
-    PagedKvConfig, QsaKvMode, Qwen4Model, SamplingConfig,
+    DefaultBackend, LayerCache, ModelCache, ModelLoadOptions, PAGE_TOKENS, PagedKvConfig,
+    QsaKvMode, Qwen4Model, SamplingConfig,
 };
 use tokenizers::Tokenizer;
 
@@ -207,6 +207,10 @@ fn main() -> Result<()> {
         eos_id_i32,
         model.gdn_state_dtype(),
     )?;
+    let t_pf = Instant::now();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    model.prefill_only(&prefix_ids, &mut spill_cache, &cancel)?;
+    let pf_dt = t_pf.elapsed().as_secs_f64();
     let spill_path = spill_cache
         .layers
         .iter()
@@ -214,15 +218,10 @@ fn main() -> Result<()> {
             LayerCache::QsaPagedQ4 {
                 cold_store: Some(cs),
                 ..
-            } => Some(cs.spill_path().to_path_buf()),
+            } => cs.spill_path(),
             _ => None,
         })
-        .context("missing NVMe cold store")?;
-
-    let t_pf = Instant::now();
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    model.prefill_only(&prefix_ids, &mut spill_cache, &cancel)?;
-    let pf_dt = t_pf.elapsed().as_secs_f64();
+        .context("missing lazily created NVMe spill file after eviction")?;
     let spilled_slots = spill_cache
         .layers
         .iter()
@@ -318,13 +317,33 @@ fn main() -> Result<()> {
     );
     println!("     CoW spill cleanup verified: 0 temp files leaked.");
 
-    // 4. Real 1,048,576-token (1M) ModelCache allocation on GPU
-    let pcfg_1m = PagedKvConfig::new(1_048_576, 256, QsaKvMode::PagedQ4Nvme)?;
-    let cache_1m =
-        ModelCache::new_paged(model.ctx(), tc, &pcfg_1m, eos_id_i32, GdnStateDtype::Fp16)?;
+    // 4. Default Auto policy (> 32K threshold) + Real 1,048,576-token (1M) ModelCache allocation
+    let cache_32k = model.new_cache(32_768)?;
+    assert!(
+        !cache_32k.is_paged(),
+        "default Auto policy must keep <= 32,768 tokens on ContiguousBf16"
+    );
+    drop(cache_32k);
+
+    let cache_1m = model.new_cache(1_048_576)?;
+    assert!(
+        cache_1m.is_paged(),
+        "default Auto policy must automatically activate PagedQ4Nvme for > 32,768 tokens"
+    );
+    let lazy_spill_created = cache_1m.layers.iter().any(|l| {
+        matches!(
+            l,
+            LayerCache::QsaPagedQ4 { cold_store: Some(cs), .. } if cs.spill_path().is_some()
+        )
+    });
+    assert!(
+        !lazy_spill_created,
+        "lazy NVMe cold store must not create any spill files before eviction"
+    );
     let mem_1m_mib = (cache_1m.memory_bytes() as f64) / (1024.0 * 1024.0);
     println!(
-        "\n[4] 1,048,576-token (1M) Real GPU ModelCache (hot=16,384 tok): {:.1} MiB (< 1024 MiB!)",
+        "\n[4] Default Auto (>32K) 1,048,576-token (1M) Real GPU ModelCache (hot=16,384 tok): \
+         {:.1} MiB (< 1024 MiB, 0 disk spill files before eviction!)",
         mem_1m_mib
     );
     assert!(cache_1m.memory_bytes() < 1024 * 1024 * 1024);

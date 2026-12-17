@@ -6,7 +6,8 @@
 //! recurrent/conv/KV/indexer state lives in pre-allocated `Placement::Device` GPU buffers.
 
 use qwen4_rs_backend::{
-    ArenaSlot, Backend, CommandList, DeviceBuffer, Placement, Qwen4Kernels, ScratchArena,
+    ArenaSlot, Backend, CommandList, DeviceBuffer, DeviceKind, Placement, Qwen4Kernels,
+    ScratchArena,
 };
 
 use crate::{
@@ -898,7 +899,15 @@ impl<B: Backend> ModelCache<B> {
                     .checked_add(align256(bk_scale_bytes)?)
                     .ok_or_else(overflow)?;
 
-                let pool_placement = if cold_store.is_some() {
+                // Backend-optimal hot-pool placement:
+                // - Apple Metal (unified memory): `Placement::Host`
+                //   (`MTLResourceStorageModeShared`) enables zero-copy direct `pread`/`pwrite`
+                //   between NVMe and GPU memory.
+                // - NVIDIA CUDA (discrete VRAM): `Placement::DeviceUntracked` keeps hot pages in
+                //   full-bandwidth HBM with zero UVM page faults, using 40 KiB async PCIe DMA
+                //   (`cuMemcpyDtoH` / `cuMemcpyHtoDAsync`) only on cold-page evictions/faults.
+                let pool_placement = if cold_store.is_some() && ctx.caps().kind == DeviceKind::Metal
+                {
                     Placement::Host
                 } else {
                     Placement::DeviceUntracked
@@ -1694,9 +1703,14 @@ impl<B: Backend> ModelCache<B> {
                         },
                     ) = (s_l, d_l)
                     {
+                        let pool_placement = if ctx.caps().kind == DeviceKind::Metal {
+                            Placement::Host
+                        } else {
+                            Placement::DeviceUntracked
+                        };
                         *dkv = ctx.alloc_buffer(
                             (dpt.hot_pages() as usize) * (*page_bytes),
-                            Placement::Host,
+                            pool_placement,
                         )?;
                         *dcs = Some(scs.fork_cow()?);
                     }
@@ -2126,6 +2140,12 @@ impl<B: Backend> ModelCache<B> {
             total += b.len_bytes();
         }
         total
+    }
+
+    /// Returns `true` if this cache uses paged QSA storage (`QsaPaged` or `QsaPagedQ4`).
+    #[must_use]
+    pub fn is_paged(&self) -> bool {
+        self.paged_kv_config().is_some()
     }
 
     /// Returns the effective paged KV configuration if this cache uses paged QSA layers.
