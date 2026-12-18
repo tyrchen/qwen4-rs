@@ -586,6 +586,29 @@ impl NvmeColdStore {
         }
     }
 
+    /// Creates an empty sibling handle sharing the same underlying session spill file backing
+    /// (used for lazily-created auxiliary layers such as the 1-layer Lightning MTP cache so all
+    /// layers remain in one session spill file and qualify for zero-copy APFS/reflink snapshot
+    /// export).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidInput`] if the internal slot-table lock is poisoned.
+    pub fn new_sibling(&self) -> Result<Self> {
+        let len = self
+            .slots
+            .lock()
+            .map_err(|_| {
+                EngineError::InvalidInput("NVMe cold store slot mutex poisoned".to_owned())
+            })?
+            .len();
+        Ok(Self {
+            base: None,
+            backing: Arc::clone(&self.backing),
+            slots: Mutex::new(vec![None; len]),
+        })
+    }
+
     /// Creates a zero-copy Copy-on-Write (`CoW`) fork of this cold store handle.
     ///
     /// Both `self` and the returned child mark all existing cold slots as `shared = true`, so any

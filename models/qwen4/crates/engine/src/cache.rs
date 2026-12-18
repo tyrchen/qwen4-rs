@@ -2225,6 +2225,18 @@ impl<B: Backend> ModelCache<B> {
     /// Propagates validation or GPU allocation errors.
     pub fn new_mtp_layer(&self, ctx: &B, cfg: &TextConfig) -> Result<LayerCache<B>> {
         if let Some(pcfg) = self.paged_kv_config() {
+            if pcfg.mode == QsaKvMode::PagedQ4Nvme
+                && let Some(sibling_cs) = self.layers.iter().find_map(|l| match l {
+                    LayerCache::QsaPagedQ4 {
+                        cold_store: Some(cs),
+                        ..
+                    } => Some(cs),
+                    _ => None,
+                })
+            {
+                let mtp_cs = sibling_cs.new_sibling()?;
+                return Self::new_qsa_paged_layer_with_store(ctx, cfg, &pcfg, Some(mtp_cs));
+            }
             Self::new_qsa_paged_layer(ctx, cfg, &pcfg)
         } else {
             Self::new_qsa_layer(ctx, cfg, self.max_ctx)
